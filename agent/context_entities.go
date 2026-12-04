@@ -262,15 +262,3 @@ func writeEntityClose(buf *strings.Builder, normalized normalizedEntity, htmlFor
 	default:
 	}
 }
-
-// getTextSubstring safely extracts a substring using UTF-16 offsets (like Telegram entities)
-// This is needed because Telegram entities use UTF-16 code unit offsets, not byte offsets
-func getTextSubstring(text string, start, end int) string {
-	runes := []rune(text)
-	startIndex := utf16OffsetToRuneIndex(runes, start)
-	endIndex := utf16OffsetToRuneIndex(runes, end)
-	if startIndex >= endIndex {
-		return ""
-	}
-	return string(runes[startIndex:endIndex])
-}

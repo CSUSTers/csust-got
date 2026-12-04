@@ -11,6 +11,7 @@ import (
 	"net/url"
 	"os"
 	"strings"
+	"sync/atomic"
 	"time"
 	"unicode/utf8"
 
@@ -40,6 +41,7 @@ type RemoteRuntimeClient struct {
 	HTTPClient     *http.Client
 	CommandTimeout time.Duration
 	MaxOutputChars int
+	envCapEndpoint atomic.Pointer[string]
 }
 
 type runtimeCommonRequest struct {
@@ -232,6 +234,9 @@ func (c *RemoteRuntimeClient) Bash(ctx context.Context, req runtimeBashRequest) 
 		}
 	}
 	err := c.postWithProtection(ctx, "/v1/bash", req, &out, protected)
+	if protected && (err != nil || out.BashEnvVersion != agentV3BashEnvVersion) {
+		c.envCapEndpoint.Store(nil)
+	}
 	if protected && err == nil && out.BashEnvVersion != agentV3BashEnvVersion {
 		return runtimeBashResponse{}, errRuntimeEnvCapability
 	}
@@ -249,6 +254,9 @@ func (c *RemoteRuntimeClient) Bash(ctx context.Context, req runtimeBashRequest) 
 func (c *RemoteRuntimeClient) checkRuntimeEnvCapability(ctx context.Context) error {
 	if c == nil || c.Endpoint == "" {
 		return errRuntimeEnvCapability
+	}
+	if verified := c.envCapEndpoint.Load(); verified != nil && *verified == c.Endpoint {
+		return nil
 	}
 	u, err := url.JoinPath(c.Endpoint, "v1/status")
 	if err != nil {
@@ -283,6 +291,8 @@ func (c *RemoteRuntimeClient) checkRuntimeEnvCapability(ctx context.Context) err
 	if err := json.Unmarshal(body, &status); err != nil || !status.OK || !status.RuntimeEnv || status.BashEnvVersion != agentV3BashEnvVersion {
 		return errRuntimeEnvCapability
 	}
+	endpoint := c.Endpoint
+	c.envCapEndpoint.Store(&endpoint)
 	return nil
 }
 
@@ -500,13 +510,16 @@ func buildAgentV3Tools(_ *config.AgentConfig, cfg *config.AgentV3Config, catalog
 	if len(catalog.Sorted) > 0 {
 		tools = append(tools, &loadSkillTool{})
 	}
+	if cfg != nil && cfg.Memory.Enable {
+		tools = append(tools, &groupMemoryRecallTool{}, &groupMemoryManageTool{})
+	}
 	if cfg != nil && cfg.CronConfig().RunnerAgent != "" {
 		tools = append(tools, &cronTool{}, &cronTool{manage: true})
 	}
 	return tools
 }
 
-func agentV3ToolDefinitionsText(includeLoadSkill, fetchEnabled, searxngEnabled bool, cronEnabled ...bool) string {
+func agentV3ToolDefinitionsText(includeLoadSkill, fetchEnabled, searxngEnabled, cronEnabled, memoryEnabled bool) string {
 	infos := []map[string]any{
 		{agentV3ToolNameField: agentV3ToolRead, agentV3ToolArgsField: agentV3ToolPathField, agentV3ToolDescField: "Read a file from /workspace."},
 		{agentV3ToolNameField: agentV3ToolGrep, agentV3ToolArgsField: "pattern,path?", agentV3ToolDescField: "Search literal or regex text in /workspace."},
@@ -528,12 +541,17 @@ func agentV3ToolDefinitionsText(includeLoadSkill, fetchEnabled, searxngEnabled b
 			agentV3ToolDescField: "Activate an available skill if not already restored. Visible full bodies may be reused without repetition. Rich-message always requires this agent's explicit load in the current turn before rich output; finish with one <telegram_rich_message> envelope.",
 		})
 	}
-	if len(cronEnabled) > 0 && cronEnabled[0] {
-		for _, t := range []*cronTool{{}, {manage: true}} {
-			info, _ := t.Info(context.Background())
-			params, _ := info.ParamsOneOf.ToJSONSchema()
-			infos = append(infos, map[string]any{agentV3ToolNameField: info.Name, agentV3ToolDescField: info.Desc, agentV3ToolArgsField: params})
-		}
+	var optional []tool.BaseTool
+	if memoryEnabled {
+		optional = append(optional, &groupMemoryRecallTool{}, &groupMemoryManageTool{})
+	}
+	if cronEnabled {
+		optional = append(optional, &cronTool{}, &cronTool{manage: true})
+	}
+	for _, t := range optional {
+		info, _ := t.Info(context.Background())
+		params, _ := info.ParamsOneOf.ToJSONSchema()
+		infos = append(infos, map[string]any{agentV3ToolNameField: info.Name, agentV3ToolDescField: info.Desc, agentV3ToolArgsField: params})
 	}
 	data, _ := json.Marshal(infos)
 	return string(data)

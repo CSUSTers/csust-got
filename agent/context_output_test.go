@@ -11,29 +11,15 @@ import (
 	"time"
 	"unicode/utf8"
 
-	"csust-got/config"
 	"csust-got/orm"
 
-	"github.com/alicebob/miniredis/v2"
 	"github.com/stretchr/testify/require"
 	tb "gopkg.in/telebot.v3"
 )
 
 func contextOutputFixture(t *testing.T, messages ...*tb.Message) context.Context {
 	t.Helper()
-	oldConfig := config.BotConfig
-	cfg := config.NewBotConfig()
-	server := miniredis.RunT(t)
-	cfg.RedisConfig.RedisAddr = server.Addr()
-	cfg.RedisConfig.KeyPrefix = "context-output:"
-	config.BotConfig = cfg
-	orm.InitRedis()
-	t.Cleanup(func() {
-		config.BotConfig = oldConfig
-		if oldConfig != nil && oldConfig.RedisConfig != nil {
-			orm.InitRedis()
-		}
-	})
+	setupReplySessionRedis(t)
 	chat := &tb.Chat{ID: -100}
 	for _, message := range messages {
 		message.Chat = chat

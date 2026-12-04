@@ -2,6 +2,7 @@ package agentv3
 
 import (
 	"context"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -217,4 +218,26 @@ func TestBlankModelResponse(t *testing.T) {
 			assert.Equal(t, tt.want, blankModelResponse(tt.msg))
 		})
 	}
+}
+
+func TestLoopDirectivesAndGuidancePreserveBackingHistory(t *testing.T) {
+	ctx := WithTurnContext(t.Context(), &TurnContext{Config: &config.AgentConfig{}, V3: &AgentV3TurnState{}})
+	stable := []*schema.Message{schema.SystemMessage(buildAgentV3StablePrefix("", "", false)), schema.UserMessage("request")}
+	got := injectLoopDirectives(ctx, stable)
+	require.Len(t, got, len(stable))
+	assert.Same(t, stable[0], got[0])
+	assert.Equal(t, 1, strings.Count(got[0].Content, agentV3LoopDirectiveText))
+	assert.Contains(t, injectLoopDirectives(ctx, []*schema.Message{schema.SystemMessage("custom")})[0].Content, agentV3LoopDirectiveText)
+	assert.Contains(t, injectLoopDirectives(t.Context(), []*schema.Message{schema.SystemMessage("custom")})[0].Content, loopDirectiveText)
+
+	backing := []*schema.Message{schema.UserMessage("request"), nil, schema.AssistantMessage("reserved", nil)}
+	history := backing[:2]
+	before := append([]*schema.Message(nil), backing...)
+	assert.Equal(t, history, appendLoopGuidance(history, " \n\t"))
+	withGuidance := appendLoopGuidance(history, finalTurnGuidance)
+	require.Len(t, withGuidance, 3)
+	assert.Equal(t, schema.User, withGuidance[2].Role)
+	assert.Contains(t, withGuidance[2].Content, "<agent_runtime_guidance>")
+	withGuidance[0] = schema.UserMessage("mutated")
+	assert.Equal(t, before, backing)
 }

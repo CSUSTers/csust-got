@@ -313,3 +313,64 @@ func TestAgentV3SessionFreshQuoteHonorsRenderCancellation(t *testing.T) {
 	require.ErrorIs(t, err, context.Canceled)
 	require.Nil(t, messages)
 }
+
+func TestGetContextUsesTrustedLifecycleBeforeSelection(t *testing.T) {
+	for _, final := range []bool{false, true} {
+		t.Run(map[bool]string{false: "process", true: "final"}[final], func(t *testing.T) {
+			setupReplySessionRedis(t)
+			d := newDeliveryTelegram(t)
+			parent := sessionMessage(10, 7, 0, "retained ancestor")
+			process, err := d.bot.Send(parent.Chat, "...")
+			require.NoError(t, err)
+			RecordProcessMessage(d.bot, process, parent)
+			if final {
+				process.Text = "trusted delivered answer"
+				require.NoError(t, SaveResponse(process, parent))
+			}
+			stale := *process
+			stale.Chat = nil
+			stale.Text = "stale process body"
+			stale.ReplyTo = parent
+			current := sessionMessage(process.ID+1, 7, 1, "followup")
+			current.ReplyTo = &stale
+			cached := *process
+			cached.Text = "stale process body"
+			require.NoError(t, orm.PushMessageToStream(&cached))
+			tc := &TurnContext{Bot: d.bot, Message: current, ChatID: current.Chat.ID}
+			ctx := WithTurnContext(t.Context(), tc)
+			for _, args := range []string{`{"limit":1}`, `{"limit":1,"limit_from":"latest"}`} {
+				output, err := (&getContextTool{}).InvokableRun(ctx, args)
+				require.NoError(t, err)
+				require.NotContains(t, output, "stale process body")
+				if final {
+					require.Contains(t, output, "trusted delivered answer")
+				} else {
+					require.Contains(t, output, "retained ancestor")
+				}
+			}
+		})
+	}
+}
+
+func TestProgressSendRegistersTrustedProcessIdentityAndGetContextHonorsCancellation(t *testing.T) {
+	setupReplySessionRedis(t)
+	setupDeliveryConfig(t)
+	d := newDeliveryTelegram(t)
+	parent := sessionMessage(10, 7, 0, "request")
+	tc := &TurnContext{Bot: d.bot, Message: parent, Config: configWithProgressSummary(), ChatID: parent.Chat.ID}
+	require.Equal(t, "ok", updateProgressMessage(WithTurnContext(t.Context(), tc), updateProgressArgs{}, "working", wholeTextTypePlain))
+	require.NotNil(t, tc.progressMsg)
+	_, excluded, err := resolveContextMessage(t.Context(), tc.ChatID, tc.progressMsg)
+	require.NoError(t, err)
+	require.True(t, excluded)
+
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	current := sessionMessage(20, 7, 0, "current")
+	ctx = WithTurnContext(ctx, &TurnContext{Message: current, ChatID: current.Chat.ID})
+	for _, args := range []string{`{"limit":1}`, `{"limit":1,"limit_from":"latest"}`} {
+		output, err := (&getContextTool{}).InvokableRun(ctx, args)
+		require.ErrorIs(t, err, context.Canceled)
+		require.Empty(t, output)
+	}
+}

@@ -88,7 +88,7 @@ func TestBuildAgentV3UserMessageSkipsRawHistoryImageRefs(t *testing.T) {
 	userMsg, err := buildAgentV3UserMessage(&CompiledAgent{}, tc, history, rawTurns)
 	require.NoError(t, err)
 	assert.Empty(t, tc.V3.ImageRefs)
-	messages := buildAgentV3TurnMessages("prefix", "", "", nil, rawTurns, userMsg)
+	messages := buildAgentV3TurnMessages(nil, "", nil, rawTurns, userMsg)
 	contents := make([]string, 0, len(messages))
 	for _, message := range messages {
 		contents = append(contents, message.Content)
@@ -232,4 +232,28 @@ func TestAgentV3TurnsWithoutImageRefsKeepExistingText(t *testing.T) {
 		{Role: string(schema.User), Content: "plain user"},
 		{Role: string(schema.Assistant), Content: "plain assistant"},
 	}, 100))
+}
+
+func TestSaveAgentV3TurnPairPersistsImageRefsForNextTurn(t *testing.T) {
+	setupReplySessionRedis(t)
+	config.BotConfig.AgentV3.ContextCache = config.AgentV3ContextCacheConfig{RawTurns: 12, SummaryTurns: 12, RedisTTL: "1h"}
+
+	tc := &TurnContext{
+		Message: &tb.Message{ID: 42},
+		V3: &AgentV3TurnState{
+			Scope: orm.AgentV3Scope{Bot: "bot", Platform: agentV3Platform, ChatID: -100},
+			ImageRefs: []orm.AgentV3ImageRef{
+				{MessageID: 42, FileID: "telegram-file-id"},
+			},
+		},
+	}
+	require.NoError(t, saveAgentV3TurnPair(t.Context(), tc, "inspect this", "done", 99))
+
+	turns, err := orm.AgentV3LoadTurns(t.Context(), tc.V3.Scope, 12)
+	require.NoError(t, err)
+	require.Len(t, turns, 2)
+	assert.Equal(t, tc.V3.ImageRefs, turns[0].ImageRefs)
+	nextTurnMessages := agentV3TurnsToMessages(turns)
+	require.Len(t, nextTurnMessages, 2)
+	assert.Contains(t, nextTurnMessages[0].Content, "file_id: telegram-file-id")
 }

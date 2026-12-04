@@ -52,9 +52,6 @@ func readAgentV3SkillEnvironment(root *os.Root, name string, hooks *agentV3Files
 	if opened.Size() > agentV3SkillEnvMaxBytes {
 		return nil, errAgentV3SkillEnvInvalid
 	}
-	if hooks != nil && hooks.beforeEnvRead != nil {
-		hooks.beforeEnvRead(name)
-	}
 	data, err := io.ReadAll(io.LimitReader(file, agentV3SkillEnvMaxBytes+1))
 	if err != nil || len(data) > agentV3SkillEnvMaxBytes {
 		return nil, errAgentV3SkillEnvInvalid
@@ -93,9 +90,9 @@ func parseAgentV3SkillDotenv(data []byte) (map[string]string, error) {
 			return nil, errAgentV3SkillEnvInvalid
 		}
 		values[name] = value
-		if err := config.ValidateAgentV3RuntimeEnv(values); err != nil {
-			return nil, errAgentV3SkillEnvInvalid
-		}
+	}
+	if err := config.ValidateAgentV3RuntimeEnv(values); err != nil {
+		return nil, errAgentV3SkillEnvInvalid
 	}
 	return values, nil
 }

@@ -3,14 +3,10 @@ package util
 import (
 	"errors"
 	"html"
-	"io"
 	"math/rand"
-	"net/http"
-	"regexp"
 	"strconv"
 	"strings"
 	"time"
-	"unicode"
 	"unicode/utf16"
 
 	"csust-got/config"
@@ -124,11 +120,6 @@ func DeleteMessage(m *tb.Message) {
 	}
 }
 
-// GetFile get file from telegram.
-func GetFile(file *tb.File) (io.ReadCloser, error) {
-	return config.BotConfig.Bot.File(file)
-}
-
 // GetName can get user's name.
 func GetName(user *tb.User) string {
 	name := user.FirstName
@@ -136,25 +127,6 @@ func GetName(user *tb.User) string {
 		name += " " + user.LastName
 	}
 	return name
-}
-
-// GetUserNameFromString can get userName from message text.
-func GetUserNameFromString(s string) (string, bool) {
-	if len(s) > 1 && strings.HasPrefix(s, "@") {
-		return strings.Trim(s, "@"), true
-	}
-	return "", false
-}
-
-// GetAdminList can get admin list from chat.
-func GetAdminList(chatID int64) []tb.ChatMember {
-	chat := &tb.Chat{ID: chatID}
-	admins, err := config.BotConfig.Bot.AdminsOf(chat)
-	if err != nil {
-		log.Error("Can't get admin list", zap.Int64("chatID", chatID), zap.Error(err))
-		return []tb.ChatMember{}
-	}
-	return admins
 }
 
 // CanRestrictMembers can check if someone can restrict members.
@@ -221,74 +193,6 @@ func GroupCommandCtx(fn tb.HandlerFunc) tb.HandlerFunc {
 		}
 		return fn(ctx)
 	}
-}
-
-// IsNumber check rune is number.
-func IsNumber(r rune) bool {
-	return unicode.IsNumber(r)
-}
-
-// IsUpper check rune is upper.
-func IsUpper(r rune) bool {
-	return unicode.IsUpper(r)
-}
-
-// IsLower check rune is lower.
-func IsLower(r rune) bool {
-	return unicode.IsLower(r)
-}
-
-// ReplaceSpace replace all empty chars in a string with the escape char
-func ReplaceSpace(in string) string {
-	patt := regexp.MustCompile(`[\s\n]`)
-	return patt.ReplaceAllStringFunc(in, func(s string) string {
-		var r string
-		switch s {
-		case " ":
-			r = " "
-		case "\n":
-			r = `\n`
-		case "\t":
-			r = `\t`
-		default:
-			r = " "
-		}
-		return r
-	})
-}
-
-// CheckUrl checks if the url is valid (http 404, etc)
-func CheckUrl(url string) bool {
-	resp, err := http.Get(url)
-	if err != nil {
-		return false
-	}
-	err = resp.Body.Close()
-	if err != nil {
-		return false
-	}
-	return resp.StatusCode == http.StatusOK
-}
-
-// DeleteSlice 删除slice中的某个元素
-func DeleteSlice(a []string, subSlice string) []string {
-	ret := make([]string, 0, len(a))
-	for _, val := range a {
-		if val != subSlice {
-			ret = append(ret, val)
-		}
-	}
-	return ret
-}
-
-// GetAllReplyMessagesText get all reply messages text.
-func GetAllReplyMessagesText(m *tb.Message) string {
-	var sb strings.Builder
-	for m.ReplyTo != nil {
-		sb.WriteString(m.ReplyTo.Text + "\n")
-		m = m.ReplyTo
-	}
-	return sb.String()
 }
 
 var reservedChars = []string{"\\", "_", "*", "[", "]", "(", ")", "~", "`", ">", "#", "+", "-", "=", "|", "{", "}", ".", "!"}
