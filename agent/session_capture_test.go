@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"reflect"
 	"strings"
 	"sync"
 	"testing"
@@ -552,4 +553,33 @@ func readSessionCaptureStream(reader *schema.StreamReader[*schema.Message]) ([]*
 		}
 		chunks = append(chunks, chunk)
 	}
+}
+
+func TestSessionCaptureModelResponsesCountsCompletedCalls(t *testing.T) {
+	var nilCapture *SessionCapture
+	require.Zero(t, nilCapture.ModelResponses())
+	capture := NewSessionCapture()
+	require.Zero(t, capture.ModelResponses())
+	capture.record(schema.UserMessage("guidance"), true)
+	require.Zero(t, capture.ModelResponses(), "guidance is not a model response")
+	capture.record(&schema.Message{Role: schema.Assistant, ToolCalls: []schema.ToolCall{lookupToolCall("call", `{}`)}}, false)
+	capture.record(schema.ToolMessage("result", "call", schema.WithToolName("lookup")), false)
+	require.Equal(t, 1, capture.ModelResponses())
+	capture.record(schema.AssistantMessage("final", nil), false)
+	require.Equal(t, 2, capture.ModelResponses())
+}
+
+func TestSessionCaptureFastPathStructFieldGuardAndGuidanceIsolation(t *testing.T) {
+	require.Equal(t, 12, reflect.TypeFor[schema.Message]().NumField(), "update cloneSessionCaptureMessage when schema.Message fields change")
+	require.Equal(t, 5, reflect.TypeFor[schema.ToolCall]().NumField(), "update cloneSessionCaptureMessage when schema.ToolCall fields change")
+	require.Equal(t, 2, reflect.TypeFor[schema.FunctionCall]().NumField(), "update cloneSessionCaptureMessage when schema.FunctionCall fields change")
+
+	capture := NewSessionCapture()
+	capture.record(schema.UserMessage("guidance"), true)
+	snap := capture.Snapshot()
+	require.Len(t, snap.Messages, 1)
+	require.Len(t, snap.Guidance, 1)
+	require.NotSame(t, snap.Messages[0], snap.Guidance[0].Message)
+	snap.Messages[0].Content = "mutated"
+	require.Equal(t, "guidance", snap.Guidance[0].Message.Content)
 }

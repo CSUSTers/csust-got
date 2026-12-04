@@ -133,12 +133,12 @@ func (s *agentCronStore) ClaimReport(ctx context.Context, request cronjob.ClaimR
 		stored.Task.Report.LeaseToken = token
 		stored.Task.Report.LeaseExpiresAt = expiresAt
 		stored.Task.UpdatedAt = request.Now
-		data, err := marshalAgentCron(stored)
+		data, err := json.Marshal(stored)
 		if err != nil {
 			return err
 		}
 		record := agentCronReportLease{Token: token, Scope: scope, TaskID: stored.Task.ID, TaskVersion: stored.Task.Version, RunID: stored.Task.Report.RunID, Attempt: stored.Task.Report.Attempt, ExpiresAt: expiresAt}
-		recordData, err := marshalAgentCron(record)
+		recordData, err := json.Marshal(record)
 		if err != nil {
 			return err
 		}
@@ -357,7 +357,7 @@ func (s *agentCronStore) saveReportState(ctx context.Context, pipe redis.Pipelin
 	default:
 		pipe.ZRem(ctx, key, member)
 	}
-	data, err := marshalAgentCron(stored)
+	data, err := json.Marshal(stored)
 	if err != nil {
 		return err
 	}

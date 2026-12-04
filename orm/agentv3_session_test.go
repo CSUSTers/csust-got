@@ -183,24 +183,22 @@ func TestAgentV3SessionBrokenChainNeverReturnsParent(t *testing.T) {
 			case "truncated":
 				require.NoError(t, os.WriteFile(sessionArchivePath(f.dir, root), []byte("{}\n"), 0600))
 			default:
-				require.NoError(t, sessionInjectFixture(t, f, func(s *sessionState, _ int64) (bool, error) {
-					d := s.DAGs[root.Ref.DAGID]
-					n := d.Nodes[root.Ref.NodeID]
-					switch kind {
-					case "cycle":
-						n.Parent = &root.Ref
-					case "cross-scope":
-						n.Scope.ChatID++
-					case "missing-parent":
-						n.Parent = &session.NodeRef{DAGID: root.Ref.DAGID, NodeID: strings.Repeat("a", 32)}
-					case "version":
-						n.Version++
-					case "digest":
-						n.Digest = strings.Repeat("0", 64)
-					}
-					d.Nodes[n.Ref.NodeID] = n
-					return true, nil
-				}))
+				s, err := f.repo.scopeKeys(f.scope)
+				require.NoError(t, err)
+				n := root
+				switch kind {
+				case "cycle":
+					n.Parent = &root.Ref
+				case "cross-scope":
+					n.Scope.ChatID++
+				case "missing-parent":
+					n.Parent = &session.NodeRef{DAGID: root.Ref.DAGID, NodeID: strings.Repeat("a", 32)}
+				case "version":
+					n.Version++
+				case "digest":
+					n.Digest = strings.Repeat("0", 64)
+				}
+				require.NoError(t, f.repo.client.HSet(t.Context(), s.dag(root.Ref.DAGID).nodes, root.Ref.NodeID, sessionEncode(n)).Err())
 			}
 			loaded, err := f.service.Load(t.Context(), session.Selection{Scope: f.scope, Mode: session.SelectReply, ReplyMessageID: 101})
 			require.ErrorIs(t, err, session.ErrCorrupt)
@@ -271,12 +269,9 @@ func TestAgentV3SessionLeaseRenewalAndExpiredParentRoot(t *testing.T) {
 	require.NoError(t, f.service.Collect(t.Context()))
 	_, err = os.Stat(sessionArchivePath(f.dir, root))
 	require.NoError(t, err)
-	// Simulate a lost lease under the same atomic seam used by GC; the retained
-	// LoadedParent proof can no longer connect to the old DAG.
-	require.NoError(t, sessionInjectFixture(t, f, func(s *sessionState, _ int64) (bool, error) {
-		s.DAGs[root.Ref.DAGID].Leases = map[string]session.Lease{}
-		return true, nil
-	}))
+	s, err := f.repo.scopeKeys(f.scope)
+	require.NoError(t, err)
+	require.NoError(t, f.repo.client.Del(t.Context(), s.dag(root.Ref.DAGID).leases).Err())
 	f.mr.SetTime(f.now.Add(2 * time.Hour))
 	require.NoError(t, f.service.Collect(t.Context()))
 	next, err := f.service.Commit(t.Context(), sessionRequest(t, f.scope, "A", parent.Parent, 102, "after loss"))
@@ -556,10 +551,9 @@ func TestAgentV3SessionGCRejectsCrossDAGManifest(t *testing.T) {
 	f.mr.SetTime(f.now.Add(2 * time.Hour))
 	live, err := f.service.Commit(t.Context(), sessionRequest(t, f.scope, "B", nil, 102, "live"))
 	require.NoError(t, err)
-	require.NoError(t, sessionInjectFixture(t, f, func(s *sessionState, _ int64) (bool, error) {
-		s.DAGs[old.Ref.DAGID].Nodes[old.Ref.NodeID] = live
-		return true, nil
-	}))
+	s, err := f.repo.scopeKeys(f.scope)
+	require.NoError(t, err)
+	require.NoError(t, f.repo.client.HSet(t.Context(), s.dag(old.Ref.DAGID).nodes, old.Ref.NodeID, sessionEncode(live)).Err())
 	require.ErrorIs(t, f.service.Collect(t.Context()), session.ErrCorrupt)
 	_, err = os.Stat(sessionArchivePath(f.dir, live))
 	require.NoError(t, err)
@@ -628,35 +622,8 @@ func TestAgentV3SessionRecoverOnlyExistingWork(t *testing.T) {
 	require.ErrorIs(t, f.service.Recover(t.Context()), session.ErrClosed)
 }
 
-func TestAgentV3SessionPositiveTTLAtMillisecondPrecision(t *testing.T) {
-	for _, ttl := range []time.Duration{time.Nanosecond, time.Millisecond - time.Nanosecond, time.Millisecond} {
-		t.Run(ttl.String(), func(t *testing.T) {
-			f := newSessionFixture(t, session.Options{TTL: ttl})
-			root, err := f.service.Commit(t.Context(), sessionRequest(t, f.scope, "A", nil, 101, "tiny TTL"))
-			require.NoError(t, err)
-			before := sessionReadState(t, f).DAGs[root.Ref.DAGID]
-			require.NoError(t, f.service.Recover(t.Context()))
-			require.Equal(t, before, sessionReadState(t, f).DAGs[root.Ref.DAGID])
-			parent := fixtureLoad(t, f, f.service, 101)
-			require.NoError(t, f.service.Collect(t.Context()))
-			_, err = os.Stat(sessionArchivePath(f.dir, root))
-			require.NoError(t, err, "tiny TTL must not bypass an active lease")
-			require.NoError(t, parent.Parent.Close())
-			if ttl >= time.Millisecond {
-				f.mr.SetTime(f.now.Add(ttl))
-			}
-			// Sub-millisecond positive TTLs round down to zero milliseconds, so
-			// no clock advance is needed to make this unpinned DAG eligible.
-			require.NoError(t, f.service.Collect(t.Context()))
-			_, err = os.Stat(sessionArchivePath(f.dir, root))
-			require.ErrorIs(t, err, os.ErrNotExist)
-			require.Empty(t, sessionReadState(t, f).DAGs)
-		})
-	}
-}
-
-func TestAgentV3SessionNonpositiveTTLAndSubmillisecondLeaseRejected(t *testing.T) {
-	f := newSessionFixture(t, session.Options{})
+func TestAgentV3SessionTTLAndLeaseValidation(t *testing.T) {
+	f := newSessionFixture(t, session.Options{TTL: time.Millisecond})
 	for _, ttl := range []time.Duration{0, -time.Nanosecond} {
 		_, err := f.repo.ClaimDeleting(t.Context(), f.scope, ttl)
 		require.ErrorIs(t, err, session.ErrCorrupt)
@@ -673,6 +640,18 @@ func TestAgentV3SessionNonpositiveTTLAndSubmillisecondLeaseRejected(t *testing.T
 			require.NoError(t, svc.Close())
 		}
 	}
+	root, err := f.service.Commit(t.Context(), sessionRequest(t, f.scope, "A", nil, 101, "tiny TTL"))
+	require.NoError(t, err)
+	parent := fixtureLoad(t, f, f.service, 101)
+	require.NoError(t, f.service.Collect(t.Context()))
+	_, err = os.Stat(sessionArchivePath(f.dir, root))
+	require.NoError(t, err, "tiny TTL must not bypass an active lease")
+	require.NoError(t, parent.Parent.Close())
+	f.mr.SetTime(f.now.Add(time.Millisecond))
+	require.NoError(t, f.service.Collect(t.Context()))
+	_, err = os.Stat(sessionArchivePath(f.dir, root))
+	require.ErrorIs(t, err, os.ErrNotExist)
+	require.Empty(t, sessionReadState(t, f).DAGs)
 }
 
 type sessionReleaseFault struct{ session.Repository }

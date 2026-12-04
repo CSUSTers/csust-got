@@ -65,7 +65,7 @@ func main() {
 	registerAgentConfigHandler(bot)
 
 	// inline mode
-	inline.RegisterInlineHandler(bot, config.BotConfig)
+	inline.RegisterInlineHandler(bot)
 
 	base.Init()
 
@@ -312,11 +312,8 @@ func registerAgentConfigHandler(bot *Bot) {
 	for _, agentConfig := range *config.BotConfig.Agents {
 		for _, trigger := range agentConfig.Trigger {
 			if trigger.Command != "" {
-				// 创建局部副本以避免闭包捕获循环变量
-				agentConfigCopy := agentConfig
-				triggerCopy := *trigger
-				bot.Handle("/"+triggerCopy.Command, func(ctx Context) error {
-					return handleAgentConfig(ctx, agentConfigCopy, agentInvocationTrigger(&triggerCopy, agentTriggerCommand))
+				bot.Handle("/"+trigger.Command, func(ctx Context) error {
+					return handleAgentConfig(ctx, agentConfig, agentInvocationTrigger(trigger, agentTriggerCommand))
 				})
 			}
 		}
@@ -353,18 +350,15 @@ func initAgentRegexHandlers(agents config.AgentV3Configs) {
 	for _, agentConfig := range agents {
 		for _, trigger := range agentConfig.Trigger {
 			if trigger.Regex != "" {
-				agentConfigCopy := agentConfig
-				triggerCopy := *trigger
 				regexHandlers = append(regexHandlers, struct {
 					Regex *regexp.Regexp
 					Func  func(Context) error
-				}{Regex: regexp.MustCompile(triggerCopy.Regex), Func: func(ctx Context) error {
-					return handleAgentConfig(ctx, agentConfigCopy, agentInvocationTrigger(&triggerCopy, agentTriggerRegex))
+				}{Regex: regexp.MustCompile(trigger.Regex), Func: func(ctx Context) error {
+					return handleAgentConfig(ctx, agentConfig, agentInvocationTrigger(trigger, agentTriggerRegex))
 				}})
 			}
 		}
 	}
-
 }
 
 func loggerMiddleware(next HandlerFunc) HandlerFunc {

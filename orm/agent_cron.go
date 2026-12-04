@@ -274,10 +274,6 @@ func loadAgentCronTask(ctx context.Context, cmd redis.Cmdable, key string) (*sto
 	return &stored, nil
 }
 
-func marshalAgentCron(value any) ([]byte, error) {
-	return json.Marshal(value)
-}
-
 func agentCronTimeScore(value time.Time) float64 {
 	return float64(value.UnixMilli())
 }

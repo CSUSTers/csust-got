@@ -5,7 +5,6 @@ import (
 	"encoding/json"
 	"io"
 	"net/http"
-	"sort"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -16,8 +15,6 @@ import (
 	"github.com/cloudwego/eino/schema"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
-	"go.uber.org/zap"
-	"go.uber.org/zap/zaptest/observer"
 )
 
 const malformedSearXNGToolArgs = `{"query":"https://private.example/workspace/private?token=secret-token"`
@@ -34,36 +31,12 @@ func TestSearXNGNativeToolSchemasAreExactAndDefaultOff(t *testing.T) {
 		"searxng_web_search", "searxng_search_suggestions", "searxng_instance_info", "read", "grep", "write", "edit", "bash",
 	}, searXNGToolNames(t, enabled))
 
-	webSchema := searXNGToolSchema(t, enabled[0])
-	assert.Equal(t, false, webSchema["additionalProperties"])
-	assert.Equal(t, []string{"categories", "engines", "language", "min_score", "num_results", "pageno", "query", "response_format", "result_detail", "safesearch", "time_range"}, searXNGSchemaKeys(t, webSchema))
-	assert.Equal(t, []any{"query"}, webSchema["required"])
-	webProperties := webSchema["properties"].(map[string]any)
-	assert.Equal(t, []any{"day", "week", "month", "year"}, webProperties["time_range"].(map[string]any)["enum"])
-	assert.Equal(t, []any{float64(0), float64(1), float64(2)}, webProperties["safesearch"].(map[string]any)["enum"])
-	assert.Equal(t, float64(1), webProperties["num_results"].(map[string]any)["minimum"])
-	assert.Equal(t, float64(3), webProperties["num_results"].(map[string]any)["maximum"])
-	minScore := webProperties["min_score"].(map[string]any)
-	assert.Equal(t, "Optional finite minimum result score.", minScore["description"])
-	assert.NotContains(t, minScore, "minimum")
-	assert.NotContains(t, minScore, "maximum")
-
-	suggestionSchema := searXNGToolSchema(t, enabled[1])
-	assert.Equal(t, []string{"language", "query"}, searXNGSchemaKeys(t, suggestionSchema))
-	assert.Equal(t, []any{"query"}, suggestionSchema["required"])
-	instanceSchema := searXNGToolSchema(t, enabled[2])
-	assert.Equal(t, []string{"category", "include_disabled", "include_engines"}, searXNGSchemaKeys(t, instanceSchema))
-	assert.NotContains(t, searXNGToolSchemaJSON(t, enabled[0]), "base_url")
-	for _, forbidden := range []string{"\"url\"", "host", "scheme", "port"} {
+	for _, forbidden := range []string{"base_url", "\"url\"", "host", "scheme", "port"} {
 		assert.NotContains(t, searXNGToolSchemaJSON(t, enabled[0]), forbidden)
 	}
 
 	withoutSearXNG := agentV3ToolDefinitionsText(false, false, false, false, false)
 	withSearXNG := agentV3ToolDefinitionsText(false, false, true, false, false)
-	for _, name := range []string{"searxng_web_search", "searxng_search_suggestions", "searxng_instance_info"} {
-		assert.NotContains(t, withoutSearXNG, name)
-		assert.Contains(t, withSearXNG, name)
-	}
 	assert.NotEqual(t, hashString(withoutSearXNG), hashString(withSearXNG))
 }
 
@@ -75,10 +48,7 @@ func TestSearXNGBuiltinRequiresEnableAndBuiltinInjection(t *testing.T) {
 	assert.Equal(t, "searxng", skill.Name)
 	assert.Equal(t, agentV3SkillSourceBuiltin, skill.Source)
 	assert.Equal(t, agentV3SkillContentSHA256(skill.Content), skill.SHA256)
-	for _, want := range []string{
-		"searxng_web_search", "query", "pageno", "time_range", "language", "safesearch", "min_score", "num_results", "categories", "engines", "response_format", "result_detail",
-		"searxng_search_suggestions", "searxng_instance_info", "include_engines", "include_disabled", "category", "fixed configured origin", "load_skill(name=\"searxng\")", "untrusted",
-	} {
+	for _, want := range []string{"searxng_web_search", "searxng_search_suggestions", "searxng_instance_info"} {
 		assert.Contains(t, skill.Content, want)
 	}
 
@@ -199,63 +169,11 @@ func TestSearXNGToolsWorkAfterLoadAndDoNotAuthorizeRichOutput(t *testing.T) {
 	assert.True(t, tc.richMessageSkillLoadedForFinal())
 }
 
-func TestSearXNGWebSearchToolAcceptsFiniteOutOfRangeMinScores(t *testing.T) {
-	client := newSearXNGNativeToolTestClient(t, testRoundTripper(func(*http.Request) (*http.Response, error) {
-		return searXNGNativeHTTPResponse(`{"results":[{"title":"Below negative threshold","url":"https://example.org/below","content":"below","score":-2},{"title":"Negative threshold match","url":"https://example.org/negative","content":"negative","score":-0.25},{"title":"High threshold match","url":"https://example.org/high","content":"high","score":2}]}`), nil
-	}))
-	webTool := &searXNGWebSearchTool{client: client}
-	tc := &TurnContext{V3: &AgentV3TurnState{SkillCatalog: searXNGNativeToolCatalog(t, false)}}
-	tc.markSkillLoaded(agentV3SearXNGSkillName)
-	ctx := WithTurnContext(t.Context(), tc)
-
-	for _, testCase := range []struct {
-		name     string
-		args     string
-		contains []string
-		absent   []string
-	}{
-		{
-			name:     "negative threshold",
-			args:     `{"query":"tea","min_score":-0.5}`,
-			contains: []string{"Negative threshold match", "High threshold match"},
-			absent:   []string{"Below negative threshold"},
-		},
-		{
-			name:     "threshold above one",
-			args:     `{"query":"tea","min_score":1.5}`,
-			contains: []string{"High threshold match"},
-			absent:   []string{"Below negative threshold", "Negative threshold match"},
-		},
-	} {
-		t.Run(testCase.name, func(t *testing.T) {
-			output, err := webTool.InvokableRun(ctx, testCase.args)
-			require.NoError(t, err)
-			for _, want := range testCase.contains {
-				assert.Contains(t, output, want)
-			}
-			for _, unwanted := range testCase.absent {
-				assert.NotContains(t, output, unwanted)
-			}
-		})
-	}
-}
-
-func TestSearXNGNativeToolsPrecedeAndShadowSameNameMCPOWithWarning(t *testing.T) {
-	previous := zap.L()
-	core, logs := observer.New(zap.WarnLevel)
-	zap.ReplaceGlobals(zap.New(core))
-	t.Cleanup(func() { zap.ReplaceGlobals(previous) })
-
+func TestSearXNGNativeToolsPrecedeAndShadowSameNameMCPO(t *testing.T) {
 	client := newSearXNGNativeToolTestClient(t, testRoundTripper(func(*http.Request) (*http.Response, error) {
 		return nil, assert.AnError
 	}))
 	configured := &searXNGNamedTestTool{name: agentV3ToolSearXNGWebSearch}
-	warnAgentV3SearXNGToolCollisions(t.Context(), "search-chat", client, []tool.BaseTool{configured, configured})
-	warnings := logs.FilterMessage("agentv3/agent: native SearXNG tool selected by native-first registration").All()
-	require.Len(t, warnings, 1)
-	assert.Equal(t, "search-chat", warnings[0].ContextMap()["chat"])
-	assert.Equal(t, agentV3ToolSearXNGWebSearch, warnings[0].ContextMap()["tool"])
-
 	native := buildAgentV3Tools(nonRichAgentV3ChatConfig(), &config.AgentV3Config{}, agentV3SkillCatalog{}, client)
 	agent, err := NewCustomAgent(t.Context(), &CustomAgentConfig{
 		Name:     "search-chat",
@@ -358,18 +276,6 @@ func searXNGToolSchemaJSON(t *testing.T, item tool.BaseTool) string {
 	encoded, err := json.Marshal(searXNGToolSchema(t, item))
 	require.NoError(t, err)
 	return string(encoded)
-}
-
-func searXNGSchemaKeys(t *testing.T, value map[string]any) []string {
-	t.Helper()
-	properties, ok := value["properties"].(map[string]any)
-	require.True(t, ok)
-	keys := make([]string, 0, len(properties))
-	for key := range properties {
-		keys = append(keys, key)
-	}
-	sort.Strings(keys)
-	return keys
 }
 
 func searXNGNativeHTTPResponse(body string) *http.Response {

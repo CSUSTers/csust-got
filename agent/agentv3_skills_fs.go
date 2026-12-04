@@ -15,13 +15,8 @@ func loadAgentV3FilesystemSkillSnapshot(root string, source agentV3SkillSource) 
 }
 
 type agentV3FilesystemSkillLoadHooks struct {
-	afterRootCheck     func()
-	afterDirectoryRead func(int)
-	afterChildCheck    func(string)
-	afterSkillCheck    func(string)
-	beforeSkillRead    func(string)
-	afterEnvCheck      func(string)
-	beforeEnvRead      func(string)
+	afterSkillCheck func(string)
+	afterEnvCheck   func(string)
 }
 
 func loadAgentV3FilesystemSkillSnapshotWithHooks(root string, source agentV3SkillSource, hooks *agentV3FilesystemSkillLoadHooks) (agentV3SkillSnapshot, error) {
@@ -37,9 +32,6 @@ func loadAgentV3FilesystemSkillSnapshotWithHooks(root string, source agentV3Skil
 	}
 	if err := validateAgentV3FilesystemSkillIdentity("skills root", false, preRootInfo); err != nil {
 		return agentV3SkillSnapshot{}, err
-	}
-	if hooks != nil && hooks.afterRootCheck != nil {
-		hooks.afterRootCheck()
 	}
 	rootHandle, err := os.OpenRoot(root)
 	if err != nil {
@@ -76,9 +68,6 @@ func loadAgentV3FilesystemSkillSnapshotWithHooks(root string, source agentV3Skil
 			}
 			return agentV3SkillSnapshot{}, errAgentV3FilesystemSkillEmptyDirectoryBatch
 		}
-		if hooks != nil && hooks.afterDirectoryRead != nil {
-			hooks.afterDirectoryRead(len(entries))
-		}
 		entry := entries[0]
 		entryInfo, err := rootHandle.Lstat(entry.Name())
 		if err != nil {
@@ -113,9 +102,6 @@ func loadAgentV3FilesystemSkill(root *os.Root, entryName string, preChildInfo os
 	}
 	if name != entryName {
 		return agentV3SkillDescriptor{}, fmt.Errorf("%w: directory name %q must already be canonical", errAgentV3InvalidSkillName, entryName)
-	}
-	if hooks != nil && hooks.afterChildCheck != nil {
-		hooks.afterChildCheck(name)
 	}
 	childRoot, err := root.OpenRoot(entryName)
 	if err != nil {
@@ -186,9 +172,6 @@ func readAgentV3SkillFile(root *os.Root, name string, preSkillInfo os.FileInfo, 
 	}
 	if err := validateAgentV3FilesystemSkillContentBudget(openedSkillInfo.Size(), remainingContentBytes); err != nil {
 		return nil, err
-	}
-	if hooks != nil && hooks.beforeSkillRead != nil {
-		hooks.beforeSkillRead(name)
 	}
 	readLimit := agentV3SkillFileMaxBytes + 1
 	if remainingContentBytes < agentV3SkillFileMaxBytes {

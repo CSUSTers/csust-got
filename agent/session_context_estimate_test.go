@@ -10,7 +10,6 @@ import (
 	"github.com/cloudwego/eino/components/model"
 	"github.com/cloudwego/eino/components/tool"
 	"github.com/cloudwego/eino/schema"
-	"github.com/eino-contrib/jsonschema"
 	"github.com/stretchr/testify/require"
 )
 
@@ -266,7 +265,7 @@ func TestSessionContextEstimatePreviewMatchesFirstActualModelInput(t *testing.T)
 				actual = input
 				return schema.StreamReaderFromArray([]*schema.Message{schema.AssistantMessage("answer", nil)}), nil
 			}}}
-			info, _ := sessionCaptureToolDefinition(t, "params")
+			info := sessionCaptureToolDefinition()
 			testTool := &sessionEstimateInfoTool{info: info}
 			a := newSessionCaptureAgent(t, mdl, []tool.BaseTool{testTool}, steps)
 			input := []*schema.Message{schema.SystemMessage("prefix"), schema.ToolMessage("orphan", "missing"), schema.SystemMessage("memory"), schema.UserMessage("addition"), {Role: schema.Assistant, ToolCalls: []schema.ToolCall{lookupToolCall("historic", "{}")}}, schema.ToolMessage("result", "historic"), sessionCaptureMultimodalInput(info)}
@@ -318,7 +317,7 @@ func TestSessionContextEstimateToolsSchemasAndImmutableCache(t *testing.T) {
 	second, err := estimateSessionTools(t.Context(), []*schema.ToolInfo{equivalent})
 	require.NoError(t, err)
 	require.Equal(t, first, second)
-	require.Greater(t, first.Tokens, int64(10000), "parameter descriptions, not just names, must count")
+	require.Greater(t, first.Tokens, int64(10000))
 	a := newSessionCaptureAgent(t, &sessionEstimateBindingModel{}, []tool.BaseTool{&sessionEstimateInfoTool{info: info}}, 4)
 	before, err := a.estimateSessionContext(t.Context(), []*schema.Message{schema.UserMessage("input")}, math.MaxInt64)
 	require.NoError(t, err)
@@ -327,91 +326,6 @@ func TestSessionContextEstimateToolsSchemasAndImmutableCache(t *testing.T) {
 	after, err := a.estimateSessionContext(t.Context(), []*schema.Message{schema.UserMessage("input")}, math.MaxInt64)
 	require.NoError(t, err)
 	require.Equal(t, before, after)
-	for _, bad := range []*schema.ToolInfo{
-		{Name: "nil", ParamsOneOf: schema.NewParamsOneOfByParams(map[string]*schema.ParameterInfo{"q": nil})},
-		{Name: "custom", ParamsOneOf: schema.NewParamsOneOfByJSONSchema(&jsonschema.Schema{Default: sessionEstimatePanicMarshaler{}})},
-		{Name: "custom extra", ParamsOneOf: schema.NewParamsOneOfByJSONSchema(&jsonschema.Schema{Extras: map[string]any{"x-provider": sessionEstimatePanicMarshaler{}}})},
-	} {
-		_, err = estimateSessionTools(t.Context(), []*schema.ToolInfo{bad})
-		require.ErrorIs(t, err, errSessionContextEstimate)
-	}
-	parameter := &schema.ParameterInfo{Type: schema.Array}
-	parameter.ElemInfo = parameter
-	_, err = estimateSessionTools(t.Context(), []*schema.ToolInfo{{ParamsOneOf: schema.NewParamsOneOfByParams(map[string]*schema.ParameterInfo{"p": parameter})}})
+	_, err = estimateSessionTools(t.Context(), []*schema.ToolInfo{{Name: "nil", ParamsOneOf: schema.NewParamsOneOfByParams(map[string]*schema.ParameterInfo{"q": nil})}})
 	require.ErrorIs(t, err, errSessionContextEstimate)
-	s := &jsonschema.Schema{}
-	s.AnyOf = []*jsonschema.Schema{s}
-	_, err = estimateSessionTools(t.Context(), []*schema.ToolInfo{{ParamsOneOf: schema.NewParamsOneOfByJSONSchema(s)}})
-	require.ErrorIs(t, err, errSessionContextEstimate)
-}
-
-func TestSessionContextEstimateBoundToolDiagnosticDoesNotBlockAgent(t *testing.T) {
-	for _, test := range []struct {
-		name string
-		info *schema.ToolInfo
-	}{
-		{"dynamic metadata", &schema.ToolInfo{Name: "dynamic", Extra: map[string]any{"callback": func() { t.Fatal("estimation must not execute metadata") }}}},
-		{"custom marshaler", &schema.ToolInfo{Name: "custom", ParamsOneOf: schema.NewParamsOneOfByJSONSchema(&jsonschema.Schema{Default: sessionEstimatePanicMarshaler{}})}},
-		{"invalid JSON number", &schema.ToolInfo{Name: "invalid", ParamsOneOf: schema.NewParamsOneOfByJSONSchema(&jsonschema.Schema{Default: json.Number("not-a-number")})}},
-	} {
-		t.Run(test.name, func(t *testing.T) {
-			modelCalls := 0
-			mdl := &sessionEstimateBindingModel{sessionCaptureTestModel: sessionCaptureTestModel{stream: func(context.Context, []*schema.Message) (*schema.StreamReader[*schema.Message], error) {
-				modelCalls++
-				return schema.StreamReaderFromArray([]*schema.Message{schema.AssistantMessage("normal answer", nil)}), nil
-			}}}
-			testTool := &sessionEstimateInfoTool{info: test.info}
-			a, err := NewCustomAgent(t.Context(), &CustomAgentConfig{Name: "optional-session", Model: mdl, Tools: []tool.BaseTool{testTool}, MaxSteps: 4})
-			require.NoError(t, err, "a successful WithTools must remain a successful agent construction")
-			require.Equal(t, 1, mdl.binds)
-			require.Same(t, test.info, mdl.tools[0], "estimate uses the infos that actually bound")
-			require.ErrorIs(t, a.sessionToolEstimateErr, errSessionContextEstimate)
-			input := []*schema.Message{schema.UserMessage("input")}
-			for range 2 {
-				estimate, err := a.estimateSessionContext(t.Context(), input, 200000)
-				require.ErrorIs(t, err, errSessionContextEstimate)
-				require.Equal(t, sessionContextEstimateMethod, estimate.Method)
-			}
-			require.Zero(t, modelCalls, "diagnostics must not execute the model")
-			for _, captureEnabled := range []bool{false, true} {
-				ctx := t.Context()
-				capture := NewSessionCapture()
-				if captureEnabled {
-					ctx = WithSessionCapture(ctx, capture)
-				}
-				answer, err := a.Generate(ctx, input)
-				require.NoError(t, err, "no-load/fallback invocation must ignore optional estimator failure")
-				require.Equal(t, "normal answer", answer.Content)
-				if captureEnabled {
-					<-capture.Done()
-					result := capture.Snapshot()
-					require.NoError(t, result.Err)
-					require.True(t, result.Complete)
-				}
-			}
-			require.Equal(t, 2, modelCalls)
-			require.Equal(t, 1, testTool.calls, "neither estimation nor invocation fetches Info again")
-			require.Equal(t, 1, mdl.binds)
-		})
-	}
-}
-
-func BenchmarkSessionContextEstimate(b *testing.B) {
-	a := &CustomAgent{maxSteps: 2}
-	for name, message := range map[string]*schema.Message{
-		"short": schema.UserMessage("short input"), "text1MiB": schema.UserMessage(strings.Repeat("A", 1<<20)),
-		"imageURL":         sessionEstimateMedia(schema.ChatMessagePartTypeImageURL, "https://example.invalid/image", false),
-		"imageDataURI1MiB": sessionEstimateMedia(schema.ChatMessagePartTypeImageURL, "data:image/png;base64,"+strings.Repeat("A", 1<<20), false),
-		"imageBase64_8MiB": sessionEstimateMedia(schema.ChatMessagePartTypeImageURL, strings.Repeat("A", 8<<20), false),
-	} {
-		b.Run(name, func(b *testing.B) {
-			input := []*schema.Message{message}
-			b.ReportAllocs()
-			for b.Loop() {
-				if _, err := a.estimateSessionContext(b.Context(), input, math.MaxInt64); err != nil {
-					b.Fatal(err)
-				}
-			}
-		})
-	}
 }

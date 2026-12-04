@@ -32,9 +32,9 @@ const (
 var (
 	agentV3TraceSink               = make(chan struct{}, 1)
 	agentV3TraceWriterRef          atomic.Pointer[agentV3TraceWriter]
-	errAgentV3TracePayloadTooLarge = errors.New("agent v3 trace payload is too large")
 	errAgentV3TraceQueueFull       = errors.New("agent v3 trace queue is full")
 	errAgentV3TraceWriterClosed    = errors.New("agent v3 trace writer is closed")
+	errAgentV3TracePayloadTooLarge = errors.New("agent v3 trace payload is too large")
 )
 
 func init() {
@@ -256,6 +256,7 @@ type agentV3TraceWriter struct {
 	done        chan struct{}
 	mu          sync.RWMutex
 	closed      bool
+	prepared    bool
 	dropped     atomic.Int64
 	writeErrors atomic.Int64
 }
@@ -295,10 +296,24 @@ func (w *agentV3TraceWriter) run() {
 }
 
 func (w *agentV3TraceWriter) write(record []byte) error {
-	if err := tightenAgentV3TracePermissions(w.path); err != nil {
+	if !w.prepared {
+		if err := tightenAgentV3TracePermissions(w.path); err != nil {
+			return err
+		}
+		if err := writeAgentV3TraceRecord(w.out, record); err != nil {
+			return err
+		}
+		if err := os.Chmod(w.path, 0o600); err != nil && !errors.Is(err, os.ErrNotExist) {
+			return err
+		}
+		w.prepared = true
+		return nil
+	}
+	if err := writeAgentV3TraceRecord(w.out, record); err != nil {
+		w.prepared = false
 		return err
 	}
-	return writeAgentV3TraceRecord(w.out, record)
+	return nil
 }
 
 // Enqueue hands one JSON payload to the writer goroutine without blocking.
@@ -408,6 +423,13 @@ func tightenAgentV3TracePermissions(path string) error {
 	return nil
 }
 
+func checkedAgentV3TraceRecordSize(payloadSize int) (int, error) {
+	if payloadSize > math.MaxInt-1 {
+		return 0, errAgentV3TracePayloadTooLarge
+	}
+	return payloadSize + 1, nil
+}
+
 func agentV3TraceRecord(payload []byte) ([]byte, error) {
 	recordSize, err := checkedAgentV3TraceRecordSize(len(payload))
 	if err != nil {
@@ -454,13 +476,6 @@ func appendAgentV3TraceJSONLContext(ctx context.Context, path string, payload []
 	writeErr := writeAgentV3TraceRecord(f, record)
 	closeErr := f.Close()
 	return errors.Join(writeErr, closeErr)
-}
-
-func checkedAgentV3TraceRecordSize(payloadSize int) (int, error) {
-	if payloadSize > math.MaxInt-1 {
-		return 0, errAgentV3TracePayloadTooLarge
-	}
-	return payloadSize + 1, nil
 }
 
 func writeAgentV3TraceRecord(w io.Writer, record []byte) error {

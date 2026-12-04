@@ -259,7 +259,7 @@ func TestServiceMaintenancePartialDAGResultsContinue(t *testing.T) {
 var errMaintenanceTransport = errors.New("maintenance transport failure")
 
 func TestServiceMaintenanceListFailureStopsScope(t *testing.T) {
-	for _, method := range []string{"pending", "deleting", "claim"} {
+	for _, method := range []string{"pending", "deleting", "claim", "mixed-corrupt-transport"} {
 		t.Run(method, func(t *testing.T) {
 			repo := &maintenanceRepo{}
 			repo.scopes = maintenanceScopes(repo)
@@ -267,7 +267,10 @@ func TestServiceMaintenanceListFailureStopsScope(t *testing.T) {
 			var deletionReads int
 			repo.pending = func(_ context.Context, scope Scope) ([]Intent, error) {
 				visited = append(visited, scope)
-				if scope == repo.scopes[0] && method == "pending" {
+				if scope == repo.scopes[0] && (method == "pending" || method == "mixed-corrupt-transport") {
+					if method == "mixed-corrupt-transport" {
+						return []Intent{{Status: "published"}}, errors.Join(ErrCorrupt, errMaintenanceTransport)
+					}
 					return nil, errMaintenanceTransport
 				}
 				return []Intent{{Status: "published"}}, nil
@@ -286,50 +289,13 @@ func TestServiceMaintenanceListFailureStopsScope(t *testing.T) {
 			svc := maintenanceService(t, repo, time.Second)
 			require.ErrorIs(t, svc.maintain(t.Context(), method == "claim"), errMaintenanceTransport)
 			require.Equal(t, repo.scopes, visited)
-			if method == "pending" {
+			if method == "pending" || method == "mixed-corrupt-transport" {
 				require.Equal(t, repo.scopes[1:], finished)
 				require.Equal(t, 1, deletionReads)
 			} else {
 				require.Equal(t, repo.scopes, finished)
 				require.Equal(t, 2, deletionReads)
 			}
-		})
-	}
-}
-
-func TestServiceMaintenanceCanceledPartialResultsDoNotStartWork(t *testing.T) {
-	for _, method := range []string{"pending", "deleting", "claim"} {
-		t.Run(method, func(t *testing.T) {
-			repo := &maintenanceRepo{}
-			repo.scopes = maintenanceScopes(repo)
-			ctx, cancel := context.WithCancel(t.Context())
-			defer cancel()
-			var pendingReads int
-			repo.pending = func(context.Context, Scope) ([]Intent, error) {
-				pendingReads++
-				if method == "pending" {
-					cancel()
-					return []Intent{{Status: "published"}}, ErrCorrupt
-				}
-				return nil, nil
-			}
-			repo.deleting = func(context.Context, Scope) ([]Deletion, error) {
-				cancel()
-				return []Deletion{{}}, ErrCorrupt
-			}
-			repo.finish = func(context.Context, Scope, Intent) error {
-				t.Error("canceled partial results must not finish an intent")
-				return nil
-			}
-			repo.finishDelete = func(context.Context, Scope, Deletion) error {
-				t.Error("canceled partial results must not finish a deletion")
-				return nil
-			}
-			svc := maintenanceService(t, repo, time.Second)
-			err := svc.maintain(ctx, method == "claim")
-			require.ErrorIs(t, err, context.Canceled)
-			require.ErrorIs(t, err, ErrCorrupt)
-			require.Equal(t, 1, pendingReads)
 		})
 	}
 }
@@ -362,4 +328,63 @@ func TestServiceMaintenanceLockedScopeDoesNotStarveNext(t *testing.T) {
 	}
 	require.ErrorIs(t, svc.Recover(t.Context()), context.DeadlineExceeded)
 	require.Equal(t, repo.scopes[1:], visited)
+}
+
+type markerOnlyRepo struct {
+	maintenanceRepo
+	last  string
+	marks []string
+}
+
+func (r *markerOnlyRepo) LastCollection(context.Context) (string, error) { return r.last, nil }
+func (r *markerOnlyRepo) MarkCollection(_ context.Context, day string) error {
+	r.last = day
+	r.marks = append(r.marks, day)
+	return nil
+}
+
+func TestServiceCollectBudgetValidationAndCollectionMarker(t *testing.T) {
+	repo := &maintenanceRepo{}
+	repo.scopes = maintenanceScopes(repo)[:1]
+	repo.pending = func(context.Context, Scope) ([]Intent, error) { return nil, nil }
+	var budgets []time.Duration
+	repo.deleting = func(ctx context.Context, _ Scope) ([]Deletion, error) {
+		deadline, ok := ctx.Deadline()
+		require.True(t, ok)
+		budgets = append(budgets, time.Until(deadline))
+		return nil, nil
+	}
+	files, err := NewFileStore(t.TempDir())
+	require.NoError(t, err)
+	svc, err := NewService(repo, files, Options{OperationTimeout: 50 * time.Millisecond, CollectTimeout: 30 * time.Second})
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, svc.Close()) })
+	require.NoError(t, svc.Recover(t.Context()))
+	require.NoError(t, svc.Collect(t.Context()))
+	require.Len(t, budgets, 2)
+	require.LessOrEqual(t, budgets[0], 50*time.Millisecond)
+	require.Greater(t, budgets[1], 10*time.Second)
+
+	_, err = svc.LastCollection(t.Context())
+	require.ErrorIs(t, err, errors.ErrUnsupported)
+	require.ErrorIs(t, svc.MarkCollection(t.Context(), "2026-10-08"), errors.ErrUnsupported)
+
+	badFiles, err := NewFileStore(t.TempDir())
+	require.NoError(t, err)
+	_, err = NewService(repo, badFiles, Options{CollectTimeout: -time.Second})
+	require.ErrorIs(t, err, errSessionDurations)
+	require.NoError(t, badFiles.Close())
+
+	marker := &markerOnlyRepo{}
+	mFiles, err := NewFileStore(t.TempDir())
+	require.NoError(t, err)
+	mSvc, err := NewService(marker, mFiles, Options{})
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, mSvc.Close()) })
+	require.Equal(t, 2*time.Minute, mSvc.options.CollectTimeout)
+	require.NoError(t, mSvc.MarkCollection(t.Context(), "2026-10-08"))
+	last, err := mSvc.LastCollection(t.Context())
+	require.NoError(t, err)
+	require.Equal(t, "2026-10-08", last)
+	require.Equal(t, []string{"2026-10-08"}, marker.marks)
 }

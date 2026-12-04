@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"strconv"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -18,7 +19,6 @@ import (
 	"csust-got/config"
 	"csust-got/orm"
 
-	"github.com/alicebob/miniredis/v2"
 	"github.com/cloudwego/eino/components/tool"
 	"github.com/cloudwego/eino/schema"
 	"github.com/stretchr/testify/assert"
@@ -159,16 +159,6 @@ func TestAppendAgentV3TraceJSONLTightensPermissions(t *testing.T) {
 	assert.Equal(t, fs.FileMode(0o600), mustAgentV3TraceMode(t, tracePath).Perm())
 }
 
-func TestCheckedAgentV3TraceRecordSizeRejectsOverflow(t *testing.T) {
-	size, err := checkedAgentV3TraceRecordSize(math.MaxInt - 1)
-	require.NoError(t, err)
-	assert.Equal(t, math.MaxInt, size)
-
-	size, err = checkedAgentV3TraceRecordSize(math.MaxInt)
-	assert.Zero(t, size)
-	assert.ErrorIs(t, err, errAgentV3TracePayloadTooLarge)
-}
-
 func mustAgentV3TraceMode(t *testing.T, path string) fs.FileMode {
 	t.Helper()
 	info, err := os.Stat(path)
@@ -189,13 +179,9 @@ func (t tracePreviewTestTool) InvokableRun(context.Context, string, ...tool.Opti
 }
 
 func TestAgentV3TracePersistsSensitiveToolPreviewPolicy(t *testing.T) {
-	oldConfig := config.BotConfig
-	testConfig := config.NewBotConfig()
-	miniRedis := miniredis.RunT(t)
-	testConfig.RedisConfig.RedisAddr = miniRedis.Addr()
-	testConfig.RedisConfig.KeyPrefix = "agent-v3-trace-preview:"
+	setupReplySessionRedis(t)
 	tracePath := filepath.Join(t.TempDir(), "agentv3.jsonl")
-	testConfig.AgentV3 = &config.AgentV3Config{
+	config.BotConfig.AgentV3 = &config.AgentV3Config{
 		Observability: config.AgentV3ObservabilityConfig{
 			Enable:         true,
 			JSONLPath:      tracePath,
@@ -203,14 +189,6 @@ func TestAgentV3TracePersistsSensitiveToolPreviewPolicy(t *testing.T) {
 			PreviewChars:   512,
 		},
 	}
-	config.BotConfig = testConfig
-	orm.InitRedis()
-	t.Cleanup(func() {
-		config.BotConfig = oldConfig
-		if oldConfig != nil && oldConfig.RedisConfig != nil {
-			orm.InitRedis()
-		}
-	})
 
 	calls := []struct {
 		name   string
@@ -317,21 +295,9 @@ func (traceErrorTestTool) InvokableRun(context.Context, string, ...tool.Option) 
 func TestBackgroundTraceNeverPersistsPayloadContent(t *testing.T) {
 	for _, capture := range []string{"preview", "full"} {
 		t.Run(capture, func(t *testing.T) {
-			oldConfig := config.BotConfig
-			t.Cleanup(func() {
-				config.BotConfig = oldConfig
-				if oldConfig != nil && oldConfig.RedisConfig != nil {
-					orm.InitRedis()
-				}
-			})
-			miniRedis := miniredis.RunT(t)
-			testConfig := config.NewBotConfig()
-			testConfig.RedisConfig.RedisAddr = miniRedis.Addr()
-			testConfig.RedisConfig.KeyPrefix = "agent-v3-background-trace:"
+			setupReplySessionRedis(t)
 			tracePath := filepath.Join(t.TempDir(), "agentv3.jsonl")
-			testConfig.AgentV3 = &config.AgentV3Config{Observability: config.AgentV3ObservabilityConfig{Enable: true, JSONLPath: tracePath, CaptureContent: capture, PreviewChars: 512}}
-			config.BotConfig = testConfig
-			orm.InitRedis()
+			config.BotConfig.AgentV3 = &config.AgentV3Config{Observability: config.AgentV3ObservabilityConfig{Enable: true, JSONLPath: tracePath, CaptureContent: capture, PreviewChars: 512}}
 
 			trace := NewAgentV3Trace("background-trace", -100, 0)
 			trace.SetContentRedacted(true)
@@ -374,4 +340,108 @@ func persistedAgentV3ToolSpanAttrs(t *testing.T, spans []AgentV3TraceSpan, toolN
 	}
 	t.Fatalf("missing persisted tool trace span for %q", toolName)
 	return nil
+}
+
+func TestAgentV3TraceWriterLifecycleQueueAndRotation(t *testing.T) {
+	tracePath := filepath.Join(t.TempDir(), "traces", "agentv3.jsonl")
+	w := newAgentV3TraceWriter(tracePath, 0, 0, 64)
+	for id := range 32 {
+		require.NoError(t, w.Enqueue([]byte(`{"id":`+strconv.Itoa(id)+`}`)))
+	}
+	require.NoError(t, w.Close(t.Context()))
+	require.Zero(t, w.Dropped())
+	data, err := os.ReadFile(tracePath)
+	require.NoError(t, err)
+	requireCompleteAgentV3TraceJSONL(t, data, 32)
+	if runtime.GOOS != "windows" {
+		assert.Equal(t, fs.FileMode(0o600), mustAgentV3TraceMode(t, tracePath).Perm())
+		assert.Equal(t, fs.FileMode(0o700), mustAgentV3TraceMode(t, filepath.Dir(tracePath)).Perm())
+	}
+	require.ErrorIs(t, w.Enqueue([]byte(`{"id":99}`)), errAgentV3TraceWriterClosed)
+
+	full := &agentV3TraceWriter{path: tracePath, queue: make(chan []byte, 2), done: make(chan struct{})}
+	require.NoError(t, full.Enqueue([]byte(`{"id":1}`)))
+	require.NoError(t, full.Enqueue([]byte(`{"id":2}`)))
+	require.ErrorIs(t, full.Enqueue([]byte(`{"id":3}`)), errAgentV3TraceQueueFull)
+	require.EqualValues(t, 1, full.Dropped())
+	ctx, cancel := context.WithTimeout(t.Context(), 20*time.Millisecond)
+	defer cancel()
+	require.ErrorIs(t, full.Close(ctx), context.DeadlineExceeded)
+
+	rotatePath := filepath.Join(t.TempDir(), "agentv3.jsonl")
+	rw := newAgentV3TraceWriter(rotatePath, 1, 2, 1024)
+	payload := []byte(`{"blob":"` + string(make([]byte, 300*1024)) + `"}`)
+	for range 8 {
+		require.NoError(t, rw.Enqueue(payload))
+	}
+	require.NoError(t, rw.Close(t.Context()))
+	entries, err := os.ReadDir(filepath.Dir(rotatePath))
+	require.NoError(t, err)
+	require.Greater(t, len(entries), 1)
+	require.LessOrEqual(t, len(entries), 3)
+}
+
+func TestEnqueueAgentV3TraceJSONLUsesWriterWhenPathMatches(t *testing.T) {
+	tracePath := filepath.Join(t.TempDir(), "agentv3.jsonl")
+	withAgentV3Config(t, &config.AgentV3Config{Observability: config.AgentV3ObservabilityConfig{Enable: true, JSONLPath: tracePath, TraceQueue: 8}})
+	t.Cleanup(func() { closeAgentV3TraceWriter(t.Context()) })
+
+	initAgentV3TraceWriter()
+	w := agentV3TraceWriterRef.Load()
+	require.NotNil(t, w)
+	require.Equal(t, tracePath, w.path)
+
+	require.NoError(t, enqueueAgentV3TraceJSONL(t.Context(), tracePath, []byte(`{"id":0}`)))
+	otherPath := filepath.Join(t.TempDir(), "other.jsonl")
+	require.NoError(t, enqueueAgentV3TraceJSONL(t.Context(), otherPath, []byte(`{"id":0}`)))
+	closeAgentV3TraceWriter(t.Context())
+	require.Nil(t, agentV3TraceWriterRef.Load())
+
+	data, err := os.ReadFile(tracePath)
+	require.NoError(t, err)
+	requireCompleteAgentV3TraceJSONL(t, data, 1)
+	other, err := os.ReadFile(otherPath)
+	require.NoError(t, err)
+	requireCompleteAgentV3TraceJSONL(t, other, 1)
+}
+
+func TestAgentV3TracePreviewCompactionUsageAndDetachedContext(t *testing.T) {
+	withAgentV3Config(t, &config.AgentV3Config{Observability: config.AgentV3ObservabilityConfig{CaptureContent: "preview", PreviewChars: 5}})
+	preview, ok := agentV3TracePreview("hello world")
+	require.True(t, ok)
+	assert.Equal(t, "hello\n[truncated]", preview)
+
+	spans := compactAgentV3TraceSpans([]AgentV3TraceSpan{
+		{Name: "context_cache", DurationMS: 12, Attrs: map[string]any{"cache_hit": true, "long": strings.Repeat("x", 300)}},
+		{Name: "tool_call", DurationMS: 7, Error: "failed", Attrs: map[string]any{"tool": "bash"}},
+	})
+	require.Len(t, spans, 2)
+	assert.Contains(t, spans[0].Attrs["long"], "[truncated]")
+	assert.Equal(t, "failed", spans[1].Error)
+
+	trace := NewAgentV3Trace("run_test", -100, 1)
+	trace.RecordUsage(&schema.Message{ResponseMeta: &schema.ResponseMeta{Usage: &schema.TokenUsage{PromptTokens: 10, PromptTokenDetails: schema.PromptTokenDetails{CachedTokens: 4}}}})
+	trace.RecordUsage(&schema.Message{ResponseMeta: &schema.ResponseMeta{Usage: &schema.TokenUsage{PromptTokens: 7, PromptTokenDetails: schema.PromptTokenDetails{CachedTokens: 2}}}})
+	assert.Equal(t, 17, trace.PromptTokens)
+	assert.Equal(t, 6, trace.CachedTokens)
+
+	type ctxKey struct{}
+	parent, cancelParent := context.WithTimeout(context.WithValue(t.Context(), ctxKey{}, "trace-value"), time.Minute)
+	cancelParent()
+	saveCtx, cancelSave := agentV3TraceSaveContext(parent)
+	t.Cleanup(cancelSave)
+	require.NoError(t, saveCtx.Err())
+	assert.Equal(t, "trace-value", saveCtx.Value(ctxKey{}))
+	cancelSave()
+	assert.ErrorIs(t, saveCtx.Err(), context.Canceled)
+}
+
+func TestCheckedAgentV3TraceRecordSizeRejectsOverflow(t *testing.T) {
+	size, err := checkedAgentV3TraceRecordSize(math.MaxInt - 1)
+	require.NoError(t, err)
+	assert.Equal(t, math.MaxInt, size)
+
+	size, err = checkedAgentV3TraceRecordSize(math.MaxInt)
+	assert.Zero(t, size)
+	assert.ErrorIs(t, err, errAgentV3TracePayloadTooLarge)
 }

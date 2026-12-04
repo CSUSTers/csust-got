@@ -181,3 +181,11 @@ func TestBuildSubAgentToolRejectsNonCanonicalSkill(t *testing.T) {
 	}, nil)
 	require.ErrorIs(t, err, errAgentV3InvalidSkillName)
 }
+
+func TestBuildConfiguredAgentToolsSkipsNullSubAgent(t *testing.T) {
+	require.NotPanics(t, func() {
+		got, err := buildConfiguredAgentTools(t.Context(), "v3", &config.AgentOptions{SubAgents: []*config.SubAgentConfig{nil}}, nil)
+		require.NoError(t, err)
+		require.Empty(t, got)
+	})
+}

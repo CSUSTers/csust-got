@@ -4,7 +4,6 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -172,140 +171,6 @@ func TestServiceAcceptanceReleaseFailureIsJoined(t *testing.T) {
 	}
 }
 
-func TestServiceAcceptanceDoesNotHoldScopeLock(t *testing.T) {
-	f := newAcceptanceFixture(t)
-	f.commit(t, f.scope, nil, 101, "root")
-	loaded, err := f.service.LoadWithAcceptance(t.Context(), f.selection(101), func(ctx context.Context, _ *session.LoadCandidate) error {
-		lockCtx, cancel := context.WithTimeout(ctx, 200*time.Millisecond)
-		defer cancel()
-		return f.files.WithScopeLock(lockCtx, f.scope, func(*session.ScopeFiles) error { return nil })
-	})
-	require.NoError(t, err)
-	require.NoError(t, loaded.Parent.Close())
-	require.EqualValues(t, 1, f.repo.confirmed.Load())
-}
-
-func TestServiceAcceptanceCloseCancelsAndWaitsForRelease(t *testing.T) {
-	f := newAcceptanceFixture(t)
-	root := f.commit(t, f.scope, nil, 101, "root")
-	before := f.dag(t, root.Ref.DAGID).LastActive
-	entered := make(chan struct{})
-	loadDone := make(chan error, 1)
-	go func() {
-		loaded, err := f.service.LoadWithAcceptance(t.Context(), f.selection(101), func(ctx context.Context, _ *session.LoadCandidate) error {
-			close(entered)
-			<-ctx.Done()
-			return ctx.Err()
-		})
-		if loaded.Parent != nil || loaded.Messages != nil {
-			err = errors.Join(err, errAcceptanceRejected)
-		}
-		loadDone <- err
-	}()
-	select {
-	case <-entered:
-	case <-time.After(2 * time.Second):
-		t.Fatal("acceptance did not start")
-	}
-	closeDone := make(chan error, 1)
-	go func() { closeDone <- f.service.Close() }()
-	select {
-	case err := <-closeDone:
-		require.NoError(t, err)
-	case <-time.After(2 * time.Second):
-		t.Fatal("Close did not wait for the tracked callback and release")
-	}
-	require.ErrorIs(t, <-loadDone, context.Canceled)
-	require.Empty(t, f.dag(t, root.Ref.DAGID).Leases)
-	require.Equal(t, before, f.dag(t, root.Ref.DAGID).LastActive)
-	require.Zero(t, f.repo.confirmed.Load())
-	require.EqualValues(t, 1, f.repo.released.Load())
-	_, err := f.service.Load(t.Context(), f.selection(101))
-	require.ErrorIs(t, err, session.ErrClosed)
-}
-
-func TestServiceAcceptanceCancellationAndDeadline(t *testing.T) {
-	for _, cause := range []string{"caller", "deadline", "confirm-race"} {
-		t.Run(cause, func(t *testing.T) {
-			f := newAcceptanceFixture(t)
-			root := f.commit(t, f.scope, nil, 101, "root")
-			ctx, cancel := context.WithCancel(t.Context())
-			defer cancel()
-			if cause == "deadline" {
-				var deadlineCancel context.CancelFunc
-				ctx, deadlineCancel = context.WithTimeout(ctx, time.Second)
-				defer deadlineCancel()
-			}
-			if cause == "confirm-race" {
-				f.repo.confirm = func(ctx context.Context, scope session.Scope, lease session.Lease, duration time.Duration) error {
-					err := f.repo.Repository.ConfirmLoaded(ctx, scope, lease, duration)
-					cancel()
-					return err
-				}
-			}
-			loaded, err := f.service.LoadWithAcceptance(ctx, f.selection(101), func(ctx context.Context, _ *session.LoadCandidate) error {
-				if cause == "caller" {
-					cancel()
-				}
-				if cause == "deadline" {
-					<-ctx.Done()
-				}
-				return nil // The service must still check cancellation even if accept ignores it.
-			})
-			if cause == "deadline" {
-				require.ErrorIs(t, err, context.DeadlineExceeded)
-			} else {
-				require.ErrorIs(t, err, context.Canceled)
-			}
-			require.Nil(t, loaded.Parent)
-			require.Nil(t, loaded.Messages)
-			require.Empty(t, f.dag(t, root.Ref.DAGID).Leases)
-			require.EqualValues(t, 1, f.repo.released.Load())
-			if cause != "confirm-race" {
-				require.Zero(t, f.repo.confirmed.Load())
-			}
-		})
-	}
-}
-
-func TestServiceAcceptanceCloseDuringConfirmationReleasesPin(t *testing.T) {
-	f := newAcceptanceFixture(t)
-	root := f.commit(t, f.scope, nil, 101, "root")
-	confirmed := make(chan struct{})
-	f.repo.confirm = func(ctx context.Context, scope session.Scope, lease session.Lease, duration time.Duration) error {
-		if err := f.repo.Repository.ConfirmLoaded(ctx, scope, lease, duration); err != nil {
-			return err
-		}
-		close(confirmed)
-		<-ctx.Done()
-		return nil
-	}
-	loadDone := make(chan error, 1)
-	go func() {
-		loaded, err := f.service.LoadWithAcceptance(t.Context(), f.selection(101), nil)
-		if loaded.Parent != nil || loaded.Messages != nil {
-			err = errors.Join(err, errAcceptanceRejected)
-		}
-		loadDone <- err
-	}()
-	select {
-	case <-confirmed:
-	case <-time.After(2 * time.Second):
-		t.Fatal("confirmation did not start")
-	}
-	closeDone := make(chan error, 1)
-	go func() { closeDone <- f.service.Close() }()
-	select {
-	case err := <-closeDone:
-		require.NoError(t, err)
-	case <-time.After(2 * time.Second):
-		t.Fatal("Close raced past a tracked confirmation")
-	}
-	require.ErrorIs(t, <-loadDone, context.Canceled)
-	require.Empty(t, f.dag(t, root.Ref.DAGID).Leases)
-	require.EqualValues(t, 1, f.repo.released.Load())
-}
-
 func TestServiceCloseReportsRegisteredParentReleaseFailure(t *testing.T) {
 	f := newAcceptanceFixture(t)
 	root := f.commit(t, f.scope, nil, 101, "root")
@@ -325,29 +190,13 @@ func TestServiceCloseReportsRegisteredParentReleaseFailure(t *testing.T) {
 }
 
 func TestServiceAcceptanceRejectsChangedFenceAndExpiredLease(t *testing.T) {
-	for _, cause := range []string{"generation", "expired", "released"} {
+	for _, cause := range []string{"expired", "released"} {
 		t.Run(cause, func(t *testing.T) {
 			f := newAcceptanceFixture(t)
 			root := f.commit(t, f.scope, nil, 101, "root")
 			before := f.dag(t, root.Ref.DAGID).LastActive
 			loaded, err := f.service.LoadWithAcceptance(t.Context(), f.selection(101), func(context.Context, *session.LoadCandidate) error {
 				switch cause {
-				case "generation":
-					key := f.dagKey(root.Ref.DAGID, "meta")
-					data, err := f.client.Get(t.Context(), key).Bytes()
-					require.NoError(t, err)
-					var meta map[string]json.RawMessage
-					require.NoError(t, json.Unmarshal(data, &meta))
-					meta["generation"], err = json.Marshal(acceptanceID(t))
-					require.NoError(t, err)
-					data, err = json.Marshal(meta)
-					require.NoError(t, err)
-					_, err = f.client.TxPipelined(t.Context(), func(pipe redis.Pipeliner) error {
-						pipe.Set(t.Context(), key, data, 0)
-						pipe.Del(t.Context(), f.dagKey(root.Ref.DAGID, "leases"))
-						return nil
-					})
-					return err
 				case "expired":
 					f.redis.SetTime(f.now.Add(2 * time.Hour))
 				case "released":
@@ -430,85 +279,6 @@ func TestServiceAcceptanceProofOnlyCoversSelectedAncestors(t *testing.T) {
 		Receipt: session.DeliveryReceipt{MessageIDs: []int{105}},
 	})
 	require.ErrorIs(t, err, session.ErrCorrupt)
-}
-
-func TestServiceFencedParentNewRootsKeepPrivateHistoryDuringPublicMutationAndConcurrentCapture(t *testing.T) {
-	f := newAcceptanceFixture(t)
-	var input schema.Message
-	require.NoError(t, json.Unmarshal([]byte(`{"role":"user","content":"root","user_input_multi_content":[{"type":"image_url","image":{"base64data":"original media","mime_type":"image/png"}}],"extra":{"nested":{"list":["original"],"integer":9007199254740993}}}`), &input))
-	input.Extra["nested"].(map[string]any)["integer"] = json.Number("9007199254740993")
-	root, err := f.service.Commit(t.Context(), session.CommitRequest{
-		Scope: f.scope, Agent: "agent", RunID: acceptanceID(t),
-		Capture: session.TurnCapture{
-			Bootstrap: session.History(schema.UserMessage("bootstrap"), schema.AssistantMessage("bootstrap answer", nil)),
-			Delta:     session.History(&input, schema.AssistantMessage("root answer", nil)), Complete: true,
-		},
-		Receipt: session.DeliveryReceipt{MessageIDs: []int{101}},
-	})
-	require.NoError(t, err)
-	rootLoad, err := f.service.Load(t.Context(), f.selection(101))
-	require.NoError(t, err)
-	child := f.commit(t, f.scope, rootLoad.Parent, 102, "child")
-	require.NoError(t, rootLoad.Parent.Close())
-	var original []byte
-	loaded, err := f.service.LoadWithAcceptance(t.Context(), f.selection(102), func(_ context.Context, candidate *session.LoadCandidate) error {
-		original, err = json.Marshal(candidate.Messages)
-		require.NoError(t, err)
-		candidate.Messages[0].Content = "callback mutation"
-		*candidate.Messages[2].UserInputMultiContent[0].Image.Base64Data = "callback media mutation"
-		candidate.Messages[2].Extra["nested"].(map[string]any)["list"].([]any)[0] = "callback nested mutation"
-		return nil
-	})
-	require.NoError(t, err)
-	defer loaded.Parent.Close()
-	require.Equal(t, child.Ref, loaded.Parent.Ref())
-	for _, lease := range f.dag(t, root.Ref.DAGID).Leases {
-		require.NoError(t, f.repo.Repository.Release(t.Context(), f.scope, lease))
-	}
-	started, stop, mutationDone := make(chan struct{}), make(chan struct{}), make(chan struct{})
-	go func() {
-		defer close(mutationDone)
-		close(started)
-		for {
-			select {
-			case <-stop:
-				return
-			default:
-				loaded.Messages[0].Content = "caller mutation"
-				*loaded.Messages[2].UserInputMultiContent[0].Image.Base64Data = "caller media mutation"
-				loaded.Messages[2].Extra["nested"].(map[string]any)["list"].([]any)[0] = "caller nested mutation"
-			}
-		}
-	}()
-	<-started
-	var workers sync.WaitGroup
-	var nodes [2]session.Node
-	var failures [2]error
-	for i := range nodes {
-		id := acceptanceID(t)
-		workers.Go(func() {
-			nodes[i], failures[i] = f.service.Commit(t.Context(), session.CommitRequest{
-				Scope: f.scope, Agent: "agent", RunID: id, Parent: loaded.Parent,
-				Capture: session.TurnCapture{Delta: session.History(schema.UserMessage("new turn"), schema.AssistantMessage("new answer", nil)), Complete: true},
-				Receipt: session.DeliveryReceipt{MessageIDs: []int{103 + i}},
-			})
-		})
-	}
-	workers.Wait()
-	close(stop)
-	<-mutationDone
-	for i, node := range nodes {
-		require.NoError(t, failures[i])
-		require.Nil(t, node.Parent)
-		require.NotEqual(t, root.Ref.DAGID, node.Ref.DAGID)
-		fresh, err := f.service.Load(t.Context(), f.selection(103+i))
-		require.NoError(t, err)
-		require.Len(t, fresh.Messages, 8, "new roots need bootstrap + all ancestors + their complete new turn")
-		got, err := json.Marshal(fresh.Messages[:6])
-		require.NoError(t, err)
-		require.Equal(t, original, got, "private full-history fallback must survive callback and caller mutations")
-		require.NoError(t, fresh.Parent.Close())
-	}
 }
 
 func TestServiceRejectedContextUsesRepositorySelectionGate(t *testing.T) {

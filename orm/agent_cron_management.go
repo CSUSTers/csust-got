@@ -2,6 +2,7 @@ package orm
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"strings"
 	"time"
@@ -93,7 +94,7 @@ func (s *agentCronStore) Create(ctx context.Context, request cronjob.CreateReque
 			UpdatedAt:       request.Now,
 		}
 		stored := storedAgentCronTask{Task: task, DedupKey: dedup}
-		data, err := marshalAgentCron(stored)
+		data, err := json.Marshal(stored)
 		if err != nil {
 			return err
 		}
@@ -290,7 +291,7 @@ func (s *agentCronStore) Update(ctx context.Context, request cronjob.UpdateReque
 		stored.Task.UpdatedAt = request.Now
 		stored.RetryReadyAt = time.Time{}
 		stored.ManualReportRetries = 0
-		data, err := marshalAgentCron(stored)
+		data, err := json.Marshal(stored)
 		if err != nil {
 			return err
 		}
@@ -407,7 +408,7 @@ func (s *agentCronStore) Retry(ctx context.Context, request cronjob.RetryRequest
 			pipe.ZAdd(ctx, s.retryKey(scope.Coordinator()), redis.Z{Score: agentCronTimeScore(request.Now), Member: member})
 			result.Mode = cronjob.RetryExecution
 		}
-		data, err := marshalAgentCron(stored)
+		data, err := json.Marshal(stored)
 		if err != nil {
 			return err
 		}
