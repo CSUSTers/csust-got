@@ -6,6 +6,7 @@ import (
 	"net/http/httptest"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -25,8 +26,10 @@ func TestAgentV3BashEnvLayersAreTurnLocalAndOrdered(t *testing.T) {
 	)
 	require.NoError(t, err)
 	var requests []map[string]json.RawMessage
+	statusCalls := 0
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path == "/v1/status" {
+			statusCalls++
 			_, _ = w.Write([]byte(`{"ok":true,"runtime_env":true,"bash_env_version":1}`))
 			return
 		}
@@ -54,6 +57,7 @@ func TestAgentV3BashEnvLayersAreTurnLocalAndOrdered(t *testing.T) {
 	require.NoError(t, err)
 	_, err = (&remoteBashTool{}).InvokableRun(secondCtx, `{"command":"true"}`)
 	require.NoError(t, err)
+	require.Equal(t, 1, statusCalls, "verified /v1/status capability is cached on the client")
 	require.Len(t, requests, 2)
 	assert.JSONEq(t, `[{"source":"runtime-global","name":"beta","skill_sha256":"`+global.ByName["beta"].SHA256+`"},{"source":"bot-local","name":"alpha","env":{"KEY":"local"}}]`, string(requests[0]["skill_env"]))
 	assert.JSONEq(t, `{"KEY":"base","LITERAL":"$TOKEN"}`, string(requests[0]["env"]))
@@ -228,4 +232,55 @@ func TestAgentV3SkillEnvironmentUsesOnlyCatalogWinner(t *testing.T) {
 	assert.NotContains(t, out, "synthetic-hidden-value")
 	_, layers = tc.runtimeEnvironment()
 	assert.Empty(t, layers)
+}
+
+func TestAgentV3BashEnvCapabilityCacheInvalidatesOnErrorAndEndpointChange(t *testing.T) {
+	var statusCalls, bashCalls, srv2StatusCalls atomic.Int32
+	var downgrade atomic.Bool
+	srv1 := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/v1/status" {
+			statusCalls.Add(1)
+			_, _ = w.Write([]byte(`{"ok":true,"runtime_env":true,"bash_env_version":1}`))
+			return
+		}
+		bashCalls.Add(1)
+		if downgrade.Load() {
+			_, _ = w.Write([]byte(`{"bash_env_version":0,"exit_code":0,"stdout":"legacy"}`))
+			return
+		}
+		_, _ = w.Write([]byte(`{"bash_env_version":1,"exit_code":0,"stdout":"ok"}`))
+	}))
+	defer srv1.Close()
+
+	srv2 := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/v1/status" {
+			srv2StatusCalls.Add(1)
+			_, _ = w.Write([]byte(`{"ok":true,"runtime_env":true,"bash_env_version":1}`))
+			return
+		}
+		_, _ = w.Write([]byte(`{"bash_env_version":1,"exit_code":0,"stdout":"ok2"}`))
+	}))
+	defer srv2.Close()
+
+	req := runtimeBashRequest{BashEnvVersion: 1, Env: map[string]string{"KEY": "val"}, Command: "true"}
+	client := &RemoteRuntimeClient{Endpoint: srv1.URL, HTTPClient: srv1.Client()}
+	_, err := client.Bash(t.Context(), req)
+	require.NoError(t, err)
+	_, err = client.Bash(t.Context(), req)
+	require.NoError(t, err)
+	assert.Equal(t, int32(1), statusCalls.Load(), "same endpoint reuses verified capability")
+
+	downgrade.Store(true)
+	_, err = client.Bash(t.Context(), req)
+	require.ErrorIs(t, err, errRuntimeEnvCapability)
+	downgrade.Store(false)
+	_, err = client.Bash(t.Context(), req)
+	require.NoError(t, err)
+	assert.Equal(t, int32(2), statusCalls.Load(), "capability mismatch invalidates cached status")
+	assert.Equal(t, int32(4), bashCalls.Load())
+
+	client.Endpoint = srv2.URL
+	_, err = client.Bash(t.Context(), req)
+	require.NoError(t, err)
+	assert.Equal(t, int32(1), srv2StatusCalls.Load(), "mutating endpoint must re-verify capability")
 }

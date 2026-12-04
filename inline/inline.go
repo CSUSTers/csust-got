@@ -2,35 +2,20 @@ package inline
 
 import (
 	"bytes"
-	"csust-got/config"
 	"csust-got/log"
 	"csust-got/util"
 	"csust-got/util/urlx"
-	"errors"
-	"regexp"
 
 	"go.uber.org/zap"
 	tb "gopkg.in/telebot.v3"
 )
 
-var biliUrlRegex = `(?i)((?P<schema>https?://)?(?P<host>(?P<sub_domain>[\w\d\-]+\.)?(?P<main_domain>b23\.tv|bilibili\.com))(?P<path>(?:/[^\s\?#]*)*)?(?P<query>\?[^\s#]*)?(?P<hash>#[\S]*)?)`
-var biliPatt = regexp.MustCompile(biliUrlRegex)
-
-var (
-	// ErrContextCanceled is returned when context is canceled
-	ErrContextCanceled = errors.New("context canceled")
-)
-
-func init() {
-	biliPatt.Longest()
-}
-
 // RegisterInlineHandler register inline mode handler
-func RegisterInlineHandler(bot *tb.Bot, conf *config.Config) {
-	bot.Handle(tb.OnQuery, handler(conf))
+func RegisterInlineHandler(bot *tb.Bot) {
+	bot.Handle(tb.OnQuery, handler())
 }
 
-func handler(conf *config.Config) func(ctx tb.Context) error {
+func handler() func(ctx tb.Context) error {
 	return func(ctx tb.Context) error {
 		q := ctx.Query()
 		text := q.Text

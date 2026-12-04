@@ -16,7 +16,7 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-func setupAgentV3Redis(t *testing.T) *miniredis.Miniredis {
+func setupAgentV3Redis(t testing.TB) *miniredis.Miniredis {
 	t.Helper()
 	mr := miniredis.RunT(t)
 	old := rc
@@ -31,10 +31,6 @@ func setupAgentV3Redis(t *testing.T) *miniredis.Miniredis {
 	config.BotConfig.RedisConfig.KeyPrefix = "test:"
 	return mr
 }
-
-var agentV3UpdateSummaryUnderTest = AgentV3UpdateSummary
-
-var errAgentV3StateConflictUnderTest = ErrAgentV3StateConflict
 
 func TestAgentV3PrefixTurnsSummaryAndTrace(t *testing.T) {
 	setupAgentV3Redis(t)
@@ -208,7 +204,7 @@ func TestAgentV3UpdateSummaryRetriesWholeReadComputeCAS(t *testing.T) {
 	errCh := make(chan error, 1)
 	calls := 0
 	go func() {
-		errCh <- agentV3UpdateSummaryUnderTest(ctx, scope, 80, ttl, func(turns []AgentV3Turn, current *AgentV3Summary) (*AgentV3Summary, error) {
+		errCh <- AgentV3UpdateSummary(ctx, scope, 80, ttl, func(turns []AgentV3Turn, current *AgentV3Summary) (*AgentV3Summary, error) {
 			calls++
 			require.NotNil(t, current)
 			if calls == 1 {
@@ -243,17 +239,7 @@ func TestAgentV3UpdateSummaryRetriesWholeReadComputeCAS(t *testing.T) {
 }
 
 func TestAgentV3TraceLastNeverRegresses(t *testing.T) {
-	mr := miniredis.RunT(t)
-	old := rc
-	rc = redis.NewClient(&redis.Options{Addr: mr.Addr()})
-	t.Cleanup(func() {
-		_ = rc.Close()
-		rc = old
-	})
-	if config.BotConfig == nil {
-		config.BotConfig = config.NewBotConfig()
-	}
-	config.BotConfig.RedisConfig.KeyPrefix = "test:"
+	mr := setupAgentV3Redis(t)
 
 	ctx := t.Context()
 	scope := AgentV3Scope{Bot: "bot", Platform: "tg", ChatID: -100}
@@ -307,7 +293,7 @@ func TestAgentV3CASRetryExhaustionReturnsErrAgentV3StateConflict(t *testing.T) {
 	require.NoError(t, AgentV3SetSummary(ctx, scope, AgentV3Summary{Version: 1, Content: "v1"}, ttl))
 
 	attempts := 0
-	err := agentV3UpdateSummaryUnderTest(ctx, scope, 80, ttl, func(_ []AgentV3Turn, current *AgentV3Summary) (*AgentV3Summary, error) {
+	err := AgentV3UpdateSummary(ctx, scope, 80, ttl, func(_ []AgentV3Turn, current *AgentV3Summary) (*AgentV3Summary, error) {
 		attempts++
 		version := int64(1)
 		if current != nil {
@@ -320,7 +306,7 @@ func TestAgentV3CASRetryExhaustionReturnsErrAgentV3StateConflict(t *testing.T) {
 		return &AgentV3Summary{Version: version, Content: "stale"}, nil
 	})
 
-	assert.True(t, errors.Is(err, errAgentV3StateConflictUnderTest))
+	assert.True(t, errors.Is(err, ErrAgentV3StateConflict))
 	assert.Equal(t, 5, attempts)
 }
 

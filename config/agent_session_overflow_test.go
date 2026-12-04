@@ -3,8 +3,10 @@ package config
 import (
 	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/spf13/viper"
 	"github.com/stretchr/testify/require"
@@ -94,17 +96,71 @@ func TestAgentV3SessionNewEnvironmentKeys(t *testing.T) {
 	}
 }
 
-func TestAgentV3SessionEnableParseBoolStrings(t *testing.T) {
-	for _, text := range []string{"true", "TRUE", "True", "1", "t", "T", "false", "FALSE", "False", "0", "f", "F"} {
-		t.Run(text, func(t *testing.T) {
+func TestAgentSessionTokenLimitOverrideStrict(t *testing.T) {
+	for _, field := range []string{"", "context_overflow: {}", "context_overflow: {max_tokens: 1}", "context_overflow: {max_tokens: '128000'}", "context_overflow: {max_tokens: 9223372036854775807}"} {
+		t.Run(field, func(t *testing.T) {
 			v := viper.New()
 			v.SetConfigType("yaml")
-			require.NoError(t, v.ReadConfig(strings.NewReader("agent_v3: {session: {enable: '"+text+"'}}")))
-			var cfg AgentV3Config
-			require.NoError(t, v.UnmarshalKey("agent_v3", &cfg, viper.DecodeHook(DispatchFor())))
+			require.NoError(t, v.ReadConfig(strings.NewReader("agents:\n  - name: limited\n    session:\n      "+field)))
+			var agents AgentV3Configs
+			require.NoError(t, v.UnmarshalKey("agents", &agents, viper.DecodeHook(DispatchFor())))
+			require.Len(t, agents, 1)
+			cfg := agents[0]
 			require.NoError(t, cfg.Session.Validate())
-			require.Equal(t, text == "true" || text == "TRUE" || text == "True" || text == "1" || text == "t" || text == "T", cfg.Session.Enabled())
+			global := AgentV3SessionConfig{ContextOverflow: AgentV3SessionContextOverflowConfig{MaxTokens: 300000}}
+			want := int64(300000)
+			if cfg.Session.ContextOverflow.MaxTokens != nil {
+				want = *cfg.Session.ContextOverflow.MaxTokens
+			}
+			require.Equal(t, want, cfg.EffectiveSessionTokenLimit(global))
 		})
+	}
+	for _, field := range []string{"context_overflow: null", "context_overflow: []", "context_overflow: {max_tokens: 0}", "context_overflow: {max_tokens: 1.5}", "context_overflow: {max_tokens: '9223372036854775808'}"} {
+		t.Run("invalid/"+field, func(t *testing.T) {
+			v := viper.New()
+			v.SetConfigType("yaml")
+			require.NoError(t, v.ReadConfig(strings.NewReader("agents:\n  - name: invalid\n    session:\n      save_context: false\n      load_context: false\n      "+field)))
+			var agents AgentV3Configs
+			require.NoError(t, v.UnmarshalKey("agents", &agents, viper.DecodeHook(DispatchFor())))
+			require.Len(t, agents, 1)
+			require.Error(t, agents[0].Session.Validate())
+		})
+	}
+}
+
+func TestAgentV3SessionEnvAndMixedKeysStrict(t *testing.T) {
+	originalEnv, originalErr := runtimeEnvConfig, errRuntimeEnvConfigState
+	restore := zap.ReplaceGlobals(zap.NewNop())
+	t.Cleanup(func() {
+		runtimeEnvConfig, errRuntimeEnvConfigState = originalEnv, originalErr
+		viper.Reset()
+		restore()
+	})
+
+	viper.Reset()
+	viper.SetConfigType("yaml")
+	require.NoError(t, viper.ReadConfig(strings.NewReader("{}")))
+	t.Setenv("SESSION_REVIEW_AGENT_V3_SESSION_ENABLE", "TRUE")
+	t.Setenv("SESSION_REVIEW_AGENT_V3_SESSION_DIRECTORY", "custom-sessions")
+	t.Setenv("SESSION_REVIEW_AGENT_V3_SESSION_CONTEXT_OVERFLOW_MAX_TOKENS", "128000")
+	InitViper("", "SESSION_REVIEW")
+	var cfg AgentV3Config
+	cfg.readConfig()
+	require.NoError(t, cfg.Session.Validate())
+	require.True(t, cfg.Session.Enabled())
+	require.Equal(t, "custom-sessions", cfg.Session.DirectoryPath())
+	require.EqualValues(t, 128000, cfg.Session.ContextOverflow.TokenLimit())
+	require.Equal(t, 24*time.Hour, cfg.Session.IdleTTL())
+
+	for _, raw := range []any{
+		map[any]any{"enable": false, 1: "mixed"},
+		map[string]any{"context_overflow": map[any]any{"max_tokens": 1, 2: false}},
+		map[string]any{"context_overflow": nil},
+		map[string]any{"enable": 1.0},
+	} {
+		decoded, err := (AgentV3SessionConfig{}).From(reflect.ValueOf(raw))
+		require.NoError(t, err)
+		require.Error(t, decoded.(AgentV3SessionConfig).Validate())
 	}
 }
 

@@ -311,12 +311,12 @@ func (s *agentCronStore) Claim(ctx context.Context, request cronjob.ClaimRequest
 		}
 		stored.Task.ActiveRun = run
 		stored.Task.UpdatedAt = request.Now
-		data, err := marshalAgentCron(stored)
+		data, err := json.Marshal(stored)
 		if err != nil {
 			return err
 		}
 		leaseRecord := agentCronExecutionLease{Token: token, Scope: scope, TaskID: stored.Task.ID, TaskVersion: stored.Task.Version, RunID: request.RunID, ExpiresAt: expiresAt}
-		leaseData, err := marshalAgentCron(leaseRecord)
+		leaseData, err := json.Marshal(leaseRecord)
 		if err != nil {
 			return err
 		}
@@ -599,7 +599,7 @@ func (s *agentCronStore) Recover(ctx context.Context, request cronjob.RecoverReq
 			stored.Task.UpdatedAt = request.Now
 			stored.RetryReadyAt = time.Time{}
 			stored.ManualReportRetries = 0
-			data, marshalErr := marshalAgentCron(stored)
+			data, marshalErr := json.Marshal(stored)
 			if marshalErr != nil {
 				return marshalErr
 			}

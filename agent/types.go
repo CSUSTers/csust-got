@@ -180,15 +180,16 @@ func (tc *TurnContext) GetOrBuildProgressModel(ctx context.Context) (model.ToolC
 // CompiledAgent is a pre-compiled agent configuration ready for concurrent reuse.
 // Created once at init time, used for every incoming request matching this agent configuration.
 type CompiledAgent struct {
-	Name                 string
-	Config               *config.AgentConfig
-	Agent                *CustomAgent
-	SystemTemplate       *template.Template
-	PromptTemplate       *template.Template
-	SkillPromptAddons    string
-	AgentV3StartupSkills *agentV3StartupSkillSnapshots
-	AgentV3SkillSources  []agentV3SkillSnapshot
-	AgentV3SkillCatalog  agentV3SkillCatalog
+	Name                   string
+	Config                 *config.AgentConfig
+	Agent                  *CustomAgent
+	SystemTemplate         *template.Template
+	PromptTemplate         *template.Template
+	SkillPromptAddons      string
+	AgentV3StartupSkills   *agentV3StartupSkillSnapshots
+	AgentV3SkillSources    []agentV3SkillSnapshot
+	AgentV3SkillCatalog    agentV3SkillCatalog
+	agentV3SkillSourcesSig []string
 }
 
 // RichHistory keeps both the rendered text context and the underlying Telegram

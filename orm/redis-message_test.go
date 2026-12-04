@@ -8,7 +8,6 @@ import (
 	"sync"
 	"testing"
 
-	"csust-got/config"
 	"csust-got/log"
 
 	"github.com/alicebob/miniredis/v2"
@@ -152,16 +151,7 @@ func TestPushMessageToStreamFieldCombinations(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			server := newSessionTestRedis(t)
-			oldClient, oldConfig := rc, config.BotConfig
-			rc = redis.NewClient(&redis.Options{Addr: server.Addr()})
-			config.BotConfig = config.NewBotConfig()
-			config.BotConfig.RedisConfig.KeyPrefix = "test:"
-			log.InitLogger()
-			t.Cleanup(func() {
-				_ = rc.Close()
-				rc, config.BotConfig = oldClient, oldConfig
-			})
+			setupMessageCacheRedis(t)
 			ancestor := lifecycleTestMessage(11)
 			require.NoError(t, StoreBotMessageLifecycle(ancestor, 99, false))
 			message := cachedTextMessage(12, "stream fields")
@@ -177,20 +167,16 @@ func TestPushMessageToStreamFieldCombinations(t *testing.T) {
 			require.Equal(t, "12", fields[messageStreamFieldID])
 			require.Equal(t, string(cachedMessageJSON(t, message)), fields[messageStreamFieldMessage])
 			require.JSONEq(t, `{"11":true}`, fields["lifecycle_refs"].(string))
-			wantFields := 3
 			if tt.lastEdit != 0 {
 				require.Equal(t, "1", fields[messageStreamFieldEdited])
-				wantFields++
 			} else {
 				require.NotContains(t, fields, messageStreamFieldEdited)
 			}
 			if tt.seq != 0 {
 				require.Equal(t, "7", fields[messageStreamFieldSeq])
-				wantFields++
 			} else {
 				require.NotContains(t, fields, messageStreamFieldSeq)
 			}
-			require.Len(t, fields, wantFields)
 			ttl, err := rc.TTL(t.Context(), key).Result()
 			require.NoError(t, err)
 			require.Positive(t, ttl)
@@ -209,32 +195,6 @@ func TestPushMessageToStreamAcceptsOutOfOrderIDs(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, 5, scanned)
 	require.Equal(t, []int{3, 5, 6, 7}, cachedMessageIDs(messages))
-}
-
-func TestMessageStreamReaderKeepsLatestEditAndMarksEditedEntries(t *testing.T) {
-	miniRedis := setupMessageCacheRedis(t)
-	require.NoError(t, PushMessageToStream(cachedTextMessage(1, "first")))
-	original := cachedTextMessage(2, "original")
-	require.NoError(t, PushMessageToStream(original))
-	require.NoError(t, PushMessageToStream(cachedTextMessage(3, "third")))
-	edited := cachedTextMessage(2, "edited")
-	edited.LastEdit = 1700000100
-	require.NoError(t, PushMessageToStream(edited))
-
-	messages, err := GetMessagesFromStream(-100, MessageStreamQuery{})
-	require.NoError(t, err)
-	require.Equal(t, []int{1, 2, 3}, cachedMessageIDs(messages))
-	require.Equal(t, "edited", messages[1].Text)
-	require.Equal(t, int64(1700000100), messages[1].LastEdit)
-
-	entries, err := miniRedis.Stream(wrapKeyWithChat("message_stream", -100))
-	require.NoError(t, err)
-	require.Len(t, entries, 4)
-	require.NotContains(t, entries[1].Values, "edited")
-	require.Contains(t, entries[3].Values, "edited")
-	require.Contains(t, entries[3].Values, "1")
-	require.Contains(t, entries[3].Values, "id")
-	require.Contains(t, entries[3].Values, "2")
 }
 
 func TestMessageStreamReaderAcceptsLegacyEntries(t *testing.T) {

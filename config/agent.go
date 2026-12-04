@@ -1435,7 +1435,7 @@ func (c *AgentV3Config) ValidateSearXNG() error {
 // SearXNGTimeout returns the parsed SearXNG request timeout.
 func (c *AgentV3Config) SearXNGTimeout() time.Duration {
 	if c == nil {
-		return parseFlexibleDuration(agentV3DefaultSearXNGTimeout, 10*time.Second)
+		return 10 * time.Second
 	}
 	return parseFlexibleDuration(c.Skills.SearXNG.Timeout, 10*time.Second)
 }

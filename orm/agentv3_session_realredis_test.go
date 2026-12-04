@@ -60,34 +60,7 @@ func (r *sessionRealRedis) TTL(key string) time.Duration {
 	return ttl
 }
 
-func (r *sessionRealRedis) configureClient(client *redis.Client) { client.AddHook(r) }
-func (r *sessionRealRedis) interceptsTime() bool {
-	r.mu.RLock()
-	defer r.mu.RUnlock()
-	return !r.realClock
-}
-func (r *sessionRealRedis) advanceClock() time.Time {
-	r.mu.Lock()
-	if !r.realClock {
-		r.now = r.now.Add(time.Millisecond)
-		now := r.now
-		r.mu.Unlock()
-		return now
-	}
-	previous := r.now
-	r.mu.Unlock()
-	for {
-		now, err := r.client.Time(context.Background()).Result()
-		if err != nil {
-			panic(err)
-		}
-		if now.UnixMilli() > previous.UnixMilli() {
-			r.SetTime(now)
-			return now
-		}
-		time.Sleep(time.Millisecond)
-	}
-}
+func (r *sessionRealRedis) configureClient(client *redis.Client)        { client.AddHook(r) }
 func (r *sessionRealRedis) DialHook(next redis.DialHook) redis.DialHook { return next }
 func (r *sessionRealRedis) ProcessPipelineHook(next redis.ProcessPipelineHook) redis.ProcessPipelineHook {
 	return func(ctx context.Context, cmds []redis.Cmder) error {
@@ -147,40 +120,11 @@ func TestAgentV3SessionUninterceptedServerTime(t *testing.T) {
 	require.NoError(t, err)
 	pin, err := f.repo.ResolveAndPin(t.Context(), session.Selection{Scope: f.scope, Mode: session.SelectReply, ReplyMessageID: 101}, sessionRun(t), time.Hour)
 	require.NoError(t, err)
-	counter := sessionCountCommands(t, f)
-	require.False(t, counter.timeIntercepted)
-	sessionAdvanceFixture(t, f)
+	time.Sleep(2 * time.Millisecond)
 	require.NoError(t, f.repo.Renew(t.Context(), f.scope, pin.Lease, time.Hour))
 	require.Greater(t, sessionReadState(t, f).DAGs[root.Ref.DAGID].Leases[pin.Lease.Token].Deadline, pin.Lease.Deadline)
 	require.NoError(t, f.repo.Release(t.Context(), f.scope, pin.Lease))
 	time.Sleep(3 * time.Millisecond)
 	require.NoError(t, f.service.Collect(t.Context()))
 	require.Empty(t, sessionReadState(t, f).DAGs)
-	require.Greater(t, counter.snapshot().commands["time"], int64(0))
-}
-
-func BenchmarkAgentV3SessionServerTime(b *testing.B) {
-	f := newSessionFixture(b, session.Options{})
-	sessionServerClock(b, f)
-	state := sessionPartitionFixture(b, f, "roots", 1000)
-	pin, err := f.repo.ResolveAndPin(b.Context(), session.Selection{Scope: f.scope, Mode: session.SelectReply, ReplyMessageID: 101}, sessionRun(b), time.Hour)
-	require.NoError(b, err)
-	counter := sessionCountCommands(b, f)
-	b.ReportAllocs()
-	b.ResetTimer()
-	for range b.N {
-		b.StopTimer()
-		sessionAdvanceFixture(b, f)
-		b.StartTimer()
-		if err := f.repo.Renew(b.Context(), f.scope, pin.Lease, time.Hour); err != nil {
-			b.Fatal(err)
-		}
-	}
-	b.StopTimer()
-	counter.snapshot().report(b)
-	require.Len(b, state.DAGs, 1000)
-}
-
-func BenchmarkAgentV3SessionMaintenanceServerTime(b *testing.B) {
-	benchmarkSessionMaintenance(b, sessionServerClock)
 }

@@ -193,14 +193,6 @@ func joinTelegramRichSegments(segments ...string) string {
 	return strings.Join(parts, "\n")
 }
 
-func isRichMessageLoadSkillArgs(argsJSON string) bool {
-	var args loadSkillArgs
-	if err := json.Unmarshal([]byte(argsJSON), &args); err != nil {
-		return false
-	}
-	return normalizeAgentV3SkillName(args.Name) == "rich-message"
-}
-
 func extractTelegramRichEnvelopeBody(text string) (string, bool) {
 	_, rest, ok := strings.Cut(text, telegramRichEnvelopeStart)
 	if !ok {

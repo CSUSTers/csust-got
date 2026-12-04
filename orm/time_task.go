@@ -6,6 +6,7 @@ import (
 	"csust-got/util"
 	"encoding/json"
 	"errors"
+	"strconv"
 
 	"github.com/redis/go-redis/v9"
 	"go.uber.org/zap"
@@ -87,7 +88,7 @@ func AddTasks(tasks ...*TaskNonced) error {
 
 // QueryTasks query tasks from redis with a time range.
 func QueryTasks(from, to int64) ([]*RawTask, error) {
-	froms, tos := util.I2Dec(from), util.I2Dec(to)
+	froms, tos := strconv.FormatInt(from, 10), strconv.FormatInt(to, 10)
 	zs, err := rc.ZRangeArgs(context.TODO(), redis.ZRangeArgs{
 		Key:     TimeTaskKey(),
 		Start:   froms,
@@ -116,7 +117,7 @@ func QueryTasks(from, to int64) ([]*RawTask, error) {
 
 // DelTasksInTimeRange deletes tasks from redis with time range, and returns the next task score.
 func DelTasksInTimeRange(from, to int64) (next float64, err error) {
-	froms, tos := util.I2Dec(from), util.I2Dec(to)
+	froms, tos := strconv.FormatInt(from, 10), strconv.FormatInt(to, 10)
 	err = rc.ZRemRangeByScore(context.TODO(), wrapKey(TimeTaskKeyBody), froms, tos).Err()
 	if err != nil {
 		log.Error("del tasks failed", zap.Error(err))
@@ -142,7 +143,7 @@ func DelTasksInTimeRange(from, to int64) (next float64, err error) {
 // NextTaskTime returns the next task time.
 func NextTaskTime(start int64) (int64, error) {
 	zs, err := rc.ZRangeByScoreWithScores(context.TODO(), TimeTaskKey(), &redis.ZRangeBy{
-		Min:   "(" + util.I2Dec(start),
+		Min:   "(" + strconv.FormatInt(start, 10),
 		Max:   "inf",
 		Count: 1,
 	}).Result()

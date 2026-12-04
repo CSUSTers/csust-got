@@ -99,155 +99,179 @@ func (c *sessionTokenCounter) message(m *schema.Message) error {
 	}
 	for _, part := range m.MultiContent {
 		c.text(part.Text)
+		populated := countPopulated(part.ImageURL != nil, part.AudioURL != nil, part.VideoURL != nil, part.FileURL != nil)
+		if part.Type == schema.ChatMessagePartTypeText {
+			if populated != 0 {
+				return unsupportedSessionPart(part.Type)
+			}
+			continue
+		}
+		budget, ok := sessionMediaTokenBudget(part.Type)
+		if !ok || populated != 1 {
+			return unsupportedSessionPart(part.Type)
+		}
 		var extra map[string]any
 		switch part.Type {
-		case schema.ChatMessagePartTypeText:
-			if part.ImageURL != nil || part.AudioURL != nil || part.VideoURL != nil || part.FileURL != nil {
-				return unsupportedSessionPart(part.Type)
-			}
 		case schema.ChatMessagePartTypeImageURL:
-			if part.ImageURL == nil || part.AudioURL != nil || part.VideoURL != nil || part.FileURL != nil {
+			if part.ImageURL == nil {
 				return unsupportedSessionPart(part.Type)
 			}
-			c.add(4096)
 			extra = part.ImageURL.Extra
 		case schema.ChatMessagePartTypeAudioURL:
-			if part.AudioURL == nil || part.ImageURL != nil || part.VideoURL != nil || part.FileURL != nil {
+			if part.AudioURL == nil {
 				return unsupportedSessionPart(part.Type)
 			}
-			c.add(8192)
 			extra = part.AudioURL.Extra
 		case schema.ChatMessagePartTypeVideoURL:
-			if part.VideoURL == nil || part.ImageURL != nil || part.AudioURL != nil || part.FileURL != nil {
+			if part.VideoURL == nil {
 				return unsupportedSessionPart(part.Type)
 			}
-			c.add(16384)
 			extra = part.VideoURL.Extra
 		case schema.ChatMessagePartTypeFileURL:
-			if part.FileURL == nil || part.ImageURL != nil || part.AudioURL != nil || part.VideoURL != nil {
+			if part.FileURL == nil {
 				return unsupportedSessionPart(part.Type)
 			}
-			c.add(8192)
 			c.text(part.FileURL.Name)
 			extra = part.FileURL.Extra
 		default:
 			return unsupportedSessionPart(part.Type)
 		}
+		c.add(budget)
 		if err := c.metadata(extra); err != nil {
 			return err
 		}
 	}
 	for _, part := range m.UserInputMultiContent {
 		c.text(part.Text)
-		var common *schema.MessagePartCommon
-		populated := 0
-		for _, present := range []bool{part.Image != nil, part.Audio != nil, part.Video != nil, part.File != nil, part.ToolSearchResult != nil} {
-			if present {
-				populated++
-			}
-		}
-		if part.Type == schema.ChatMessagePartTypeText && populated != 0 || part.Type != schema.ChatMessagePartTypeText && populated != 1 {
-			return unsupportedSessionPart(part.Type)
-		}
-		switch part.Type {
-		case schema.ChatMessagePartTypeText:
-		case schema.ChatMessagePartTypeImageURL:
-			if part.Image == nil {
-				return unsupportedSessionPart(part.Type)
-			}
-			c.add(4096)
-			common = &part.Image.MessagePartCommon
-		case schema.ChatMessagePartTypeAudioURL:
-			if part.Audio == nil {
-				return unsupportedSessionPart(part.Type)
-			}
-			c.add(8192)
-			common = &part.Audio.MessagePartCommon
-		case schema.ChatMessagePartTypeVideoURL:
-			if part.Video == nil {
-				return unsupportedSessionPart(part.Type)
-			}
-			c.add(16384)
-			common = &part.Video.MessagePartCommon
-		case schema.ChatMessagePartTypeFileURL:
-			if part.File == nil {
-				return unsupportedSessionPart(part.Type)
-			}
-			c.add(8192)
-			c.text(part.File.Name)
-			common = &part.File.MessagePartCommon
-		case schema.ChatMessagePartTypeToolSearchResult:
-			if part.ToolSearchResult == nil {
-				return unsupportedSessionPart(part.Type)
-			}
-			for _, info := range part.ToolSearchResult.Tools {
-				if err := c.tool(info); err != nil {
-					return err
-				}
-			}
-		default:
-			return unsupportedSessionPart(part.Type)
-		}
-		if common != nil {
-			if err := c.metadata(common.Extra); err != nil { //nolint:staticcheck // Legacy archives still carry metadata in this deprecated field.
-				return err
-			}
-		}
-		if err := c.metadata(part.Extra); err != nil {
+		if err := c.userInputPart(part); err != nil {
 			return err
 		}
 	}
 	for _, part := range m.AssistantGenMultiContent {
 		c.text(part.Text)
-		var common *schema.MessagePartCommon
-		populated := 0
-		for _, present := range []bool{part.Image != nil, part.Audio != nil, part.Video != nil, part.Reasoning != nil} {
-			if present {
-				populated++
-			}
-		}
-		if part.Type == schema.ChatMessagePartTypeText && populated != 0 || part.Type != schema.ChatMessagePartTypeText && populated != 1 {
-			return unsupportedSessionPart(part.Type)
-		}
-		switch part.Type {
-		case schema.ChatMessagePartTypeText:
-		case schema.ChatMessagePartTypeImageURL:
-			if part.Image == nil {
-				return unsupportedSessionPart(part.Type)
-			}
-			c.add(4096)
-			common = &part.Image.MessagePartCommon
-		case schema.ChatMessagePartTypeAudioURL:
-			if part.Audio == nil {
-				return unsupportedSessionPart(part.Type)
-			}
-			c.add(8192)
-			common = &part.Audio.MessagePartCommon
-		case schema.ChatMessagePartTypeVideoURL:
-			if part.Video == nil {
-				return unsupportedSessionPart(part.Type)
-			}
-			c.add(16384)
-			common = &part.Video.MessagePartCommon
-		case schema.ChatMessagePartTypeReasoning:
-			if part.Reasoning == nil {
-				return unsupportedSessionPart(part.Type)
-			}
-			c.text(part.Reasoning.Text)
-			c.text(part.Reasoning.Signature)
-		default:
-			return unsupportedSessionPart(part.Type)
-		}
-		if common != nil {
-			if err := c.metadata(common.Extra); err != nil { //nolint:staticcheck // Legacy archives still carry metadata in this deprecated field.
-				return err
-			}
-		}
-		if err := c.metadata(part.Extra); err != nil {
+		if err := c.assistantOutputPart(part); err != nil {
 			return err
 		}
 	}
 	return c.metadata(m.Extra)
+}
+
+func sessionMediaTokenBudget(kind schema.ChatMessagePartType) (int64, bool) {
+	switch kind {
+	case schema.ChatMessagePartTypeImageURL:
+		return 4096, true
+	case schema.ChatMessagePartTypeAudioURL, schema.ChatMessagePartTypeFileURL:
+		return 8192, true
+	case schema.ChatMessagePartTypeVideoURL:
+		return 16384, true
+	default:
+		return 0, false
+	}
+}
+
+func countPopulated(flags ...bool) int {
+	n := 0
+	for _, present := range flags {
+		if present {
+			n++
+		}
+	}
+	return n
+}
+
+func (c *sessionTokenCounter) userInputPart(part schema.MessageInputPart) error {
+	populated := countPopulated(part.Image != nil, part.Audio != nil, part.Video != nil, part.File != nil, part.ToolSearchResult != nil)
+	if part.Type == schema.ChatMessagePartTypeText && populated != 0 || part.Type != schema.ChatMessagePartTypeText && populated != 1 {
+		return unsupportedSessionPart(part.Type)
+	}
+	var common *schema.MessagePartCommon
+	switch part.Type {
+	case schema.ChatMessagePartTypeText:
+	case schema.ChatMessagePartTypeImageURL:
+		if part.Image == nil {
+			return unsupportedSessionPart(part.Type)
+		}
+		common = &part.Image.MessagePartCommon
+	case schema.ChatMessagePartTypeAudioURL:
+		if part.Audio == nil {
+			return unsupportedSessionPart(part.Type)
+		}
+		common = &part.Audio.MessagePartCommon
+	case schema.ChatMessagePartTypeVideoURL:
+		if part.Video == nil {
+			return unsupportedSessionPart(part.Type)
+		}
+		common = &part.Video.MessagePartCommon
+	case schema.ChatMessagePartTypeFileURL:
+		if part.File == nil {
+			return unsupportedSessionPart(part.Type)
+		}
+		c.text(part.File.Name)
+		common = &part.File.MessagePartCommon
+	case schema.ChatMessagePartTypeToolSearchResult:
+		if part.ToolSearchResult == nil {
+			return unsupportedSessionPart(part.Type)
+		}
+		for _, info := range part.ToolSearchResult.Tools {
+			if err := c.tool(info); err != nil {
+				return err
+			}
+		}
+	default:
+		return unsupportedSessionPart(part.Type)
+	}
+	if budget, ok := sessionMediaTokenBudget(part.Type); ok {
+		c.add(budget)
+	}
+	if common != nil {
+		if err := c.metadata(common.Extra); err != nil { //nolint:staticcheck // Legacy archives still carry metadata in this deprecated field.
+			return err
+		}
+	}
+	return c.metadata(part.Extra)
+}
+
+func (c *sessionTokenCounter) assistantOutputPart(part schema.MessageOutputPart) error {
+	populated := countPopulated(part.Image != nil, part.Audio != nil, part.Video != nil, part.Reasoning != nil)
+	if part.Type == schema.ChatMessagePartTypeText && populated != 0 || part.Type != schema.ChatMessagePartTypeText && populated != 1 {
+		return unsupportedSessionPart(part.Type)
+	}
+	var common *schema.MessagePartCommon
+	switch part.Type {
+	case schema.ChatMessagePartTypeText:
+	case schema.ChatMessagePartTypeImageURL:
+		if part.Image == nil {
+			return unsupportedSessionPart(part.Type)
+		}
+		common = &part.Image.MessagePartCommon
+	case schema.ChatMessagePartTypeAudioURL:
+		if part.Audio == nil {
+			return unsupportedSessionPart(part.Type)
+		}
+		common = &part.Audio.MessagePartCommon
+	case schema.ChatMessagePartTypeVideoURL:
+		if part.Video == nil {
+			return unsupportedSessionPart(part.Type)
+		}
+		common = &part.Video.MessagePartCommon
+	case schema.ChatMessagePartTypeReasoning:
+		if part.Reasoning == nil {
+			return unsupportedSessionPart(part.Type)
+		}
+		c.text(part.Reasoning.Text)
+		c.text(part.Reasoning.Signature)
+	default:
+		return unsupportedSessionPart(part.Type)
+	}
+	if budget, ok := sessionMediaTokenBudget(part.Type); ok {
+		c.add(budget)
+	}
+	if common != nil {
+		if err := c.metadata(common.Extra); err != nil { //nolint:staticcheck // Legacy archives still carry metadata in this deprecated field.
+			return err
+		}
+	}
+	return c.metadata(part.Extra)
 }
 
 func unsupportedSessionPart(part schema.ChatMessagePartType) error {
@@ -386,21 +410,28 @@ type sessionJSONTokenCounter struct {
 	ascii   int64
 }
 
+func (j *sessionJSONTokenCounter) writeRune(r rune) {
+	if j.counter.Capped {
+		return
+	}
+	if r <= 127 {
+		j.ascii++
+		if j.ascii == 4 {
+			j.counter.add(1)
+			j.ascii = 0
+		}
+		return
+	}
+	j.finish()
+	j.counter.add(2)
+}
+
 func (j *sessionJSONTokenCounter) write(text string) {
 	for _, r := range text {
 		if j.counter.Capped {
 			return
 		}
-		if r <= 127 {
-			j.ascii++
-			if j.ascii == 4 {
-				j.counter.add(1)
-				j.ascii = 0
-			}
-		} else {
-			j.finish()
-			j.counter.add(2)
-		}
+		j.writeRune(r)
 	}
 }
 
@@ -412,33 +443,25 @@ func (j *sessionJSONTokenCounter) finish() {
 }
 
 func (j *sessionJSONTokenCounter) quoted(text string) {
-	j.write(`"`)
+	j.writeRune('"')
 	for _, r := range text {
 		if j.counter.Capped {
 			break
 		}
 		switch {
 		case r == '"' || r == '\\':
-			j.write(`\`)
-			j.write(string(r))
-		case r == '\n':
-			j.write(`\n`)
-		case r == '\r':
-			j.write(`\r`)
-		case r == '\t':
-			j.write(`\t`)
-		case r == '\b':
-			j.write(`\b`)
-		case r == '\f':
-			j.write(`\f`)
+			j.writeRune('\\')
+			j.writeRune(r)
+		case r == '\n' || r == '\r' || r == '\t' || r == '\b' || r == '\f':
+			j.writeRune('\\')
+			j.writeRune('n')
 		case r < 32 || r == '<' || r == '>' || r == '&' || r == '\u2028' || r == '\u2029':
-			j.write(`\u`)
-			j.write(fmt.Sprintf("%04x", r))
+			j.write(`\u0000`)
 		default:
-			j.write(string(r))
+			j.writeRune(r)
 		}
 	}
-	j.write(`"`)
+	j.writeRune('"')
 }
 
 func (c *sessionTokenCounter) metadata(extra map[string]any) error {

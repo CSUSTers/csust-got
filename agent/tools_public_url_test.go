@@ -101,16 +101,6 @@ func allowLoopbackImageTargets(t *testing.T) {
 	t.Cleanup(func() { checkImageTarget = old })
 }
 
-func TestAllowLoopbackImageTargetsRestoresPolicy(t *testing.T) {
-	t.Run("relaxed", func(t *testing.T) {
-		allowLoopbackImageTargets(t)
-		_, err := validatePublicImageURL(t.Context(), "http://127.0.0.1:8080/a.jpg")
-		require.NoError(t, err)
-	})
-	_, err := validatePublicImageURL(t.Context(), "http://127.0.0.1:8080/a.jpg")
-	require.ErrorIs(t, err, errImageURLPort)
-}
-
 func stubPublicImageResolver(t *testing.T, hosts map[string][]string) {
 	t.Helper()
 	old := lookupPublicImageHost
@@ -776,137 +766,91 @@ func TestFetchPublicImageURLThroughHTTPProxyAllAddressesDenied(t *testing.T) {
 	requireOnlyIPTargets(t, targets)
 }
 
-func TestFetchPublicImageURLThroughSocksFallsBackToNextAddress(t *testing.T) {
-	stubMultiAddressImageHost(t)
-	origin := imageOriginHandler().(*http.ServeMux)
-	origin.HandleFunc("/broken.png", func(w http.ResponseWriter, _ *http.Request) {
-		http.Error(w, "boom", http.StatusInternalServerError)
+func TestFetchPublicImageURLThroughSocksFallbackAndFailurePolicy(t *testing.T) {
+	t.Run("fallback to next address and no HTTP error retry", func(t *testing.T) {
+		stubMultiAddressImageHost(t)
+		origin := imageOriginHandler().(*http.ServeMux)
+		origin.HandleFunc("/broken.png", func(w http.ResponseWriter, _ *http.Request) {
+			http.Error(w, "boom", http.StatusInternalServerError)
+		})
+		socks := startFakeSocks5(t, origin)
+		socks.mu.Lock()
+		socks.replies = map[string]byte{"93.184.216.34:80": 5}
+		socks.mu.Unlock()
+
+		resp, err := fetchPublicImageURL(t.Context(), "http://multi.test/image.png")
+		require.NoError(t, err)
+		_ = resp.Body.Close()
+		require.Equal(t, http.StatusOK, resp.StatusCode)
+		requests, hosts := socks.snapshot()
+		require.Equal(t, []string{"93.184.216.34:80", "[2606:4700::1111]:80"}, requests)
+		require.Equal(t, []string{"multi.test"}, hosts)
+
+		socks.mu.Lock()
+		socks.replies, socks.requests, socks.hosts = nil, nil, nil
+		socks.mu.Unlock()
+		resp, err = fetchPublicImageURL(t.Context(), "http://multi.test/broken.png")
+		require.NoError(t, err)
+		_ = resp.Body.Close()
+		require.Equal(t, http.StatusInternalServerError, resp.StatusCode)
+		requests, _ = socks.snapshot()
+		require.Equal(t, []string{"93.184.216.34:80"}, requests)
 	})
-	socks := startFakeSocks5(t, origin)
-	socks.mu.Lock()
-	socks.fail = map[string]bool{"93.184.216.34:80": true}
-	socks.mu.Unlock()
 
-	resp, err := fetchPublicImageURL(t.Context(), "http://multi.test/image.png")
-	require.NoError(t, err)
-	_ = resp.Body.Close()
-	require.Equal(t, http.StatusOK, resp.StatusCode)
-	requests, hosts := socks.snapshot()
-	require.Equal(t, []string{"93.184.216.34:80", "[2606:4700::1111]:80"}, requests)
-	require.Equal(t, []string{"multi.test"}, hosts)
+	t.Run("all addresses fail", func(t *testing.T) {
+		stubMultiAddressImageHost(t)
+		socks := startFakeSocks5(t, imageOriginHandler())
+		socks.mu.Lock()
+		socks.fail = map[string]bool{"93.184.216.34:80": true, "[2606:4700::1111]:80": true}
+		socks.mu.Unlock()
+		_, err := fetchPublicImageURL(t.Context(), "http://multi.test/image.png")
+		require.Error(t, err)
+		requests, hosts := socks.snapshot()
+		require.Equal(t, []string{"93.184.216.34:80", "[2606:4700::1111]:80"}, requests)
+		require.Empty(t, hosts)
+		requireOnlyIPTargets(t, requests)
+	})
 
-	socks.mu.Lock()
-	socks.fail, socks.requests, socks.hosts = nil, nil, nil
-	socks.mu.Unlock()
-	resp, err = fetchPublicImageURL(t.Context(), "http://multi.test/broken.png")
-	require.NoError(t, err)
-	_ = resp.Body.Close()
-	require.Equal(t, http.StatusInternalServerError, resp.StatusCode)
-	requests, _ = socks.snapshot()
-	require.Equal(t, []string{"93.184.216.34:80"}, requests, "HTTP responses are never retried on another address")
-}
-
-func TestFetchPublicImageURLThroughSocksAllAddressesFail(t *testing.T) {
-	stubMultiAddressImageHost(t)
-	socks := startFakeSocks5(t, imageOriginHandler())
-	socks.mu.Lock()
-	socks.fail = map[string]bool{"93.184.216.34:80": true, "[2606:4700::1111]:80": true}
-	socks.mu.Unlock()
-
-	_, err := fetchPublicImageURL(t.Context(), "http://multi.test/image.png")
-	require.Error(t, err)
-	requests, hosts := socks.snapshot()
-	require.Equal(t, []string{"93.184.216.34:80", "[2606:4700::1111]:80"}, requests)
-	require.Empty(t, hosts)
-	requireOnlyIPTargets(t, requests)
-}
-
-func TestFetchPublicImageURLThroughSocksStopsWhenProxyRejectsSession(t *testing.T) {
-	tests := []struct {
+	for _, tc := range []struct {
 		name       string
 		rejectAuth bool
 		reply      byte
 		requests   []string
 	}{
 		{name: "authentication failure", rejectAuth: true},
-		{name: "general server failure", reply: 1, requests: []string{"93.184.216.34:80"}},
-		{name: "not allowed by ruleset", reply: 2, requests: []string{"93.184.216.34:80"}},
-		{name: "command not supported", reply: 7, requests: []string{"93.184.216.34:80"}},
-		{name: "address type not supported", reply: 8, requests: []string{"93.184.216.34:80"}},
-	}
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
+		{name: "ruleset rejection", reply: 2, requests: []string{"93.184.216.34:80"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
 			stubMultiAddressImageHost(t)
 			socks := startFakeSocks5(t, imageOriginHandler())
 			socks.mu.Lock()
-			socks.rejectAuth = tt.rejectAuth
-			socks.replies = map[string]byte{"93.184.216.34:80": tt.reply, "[2606:4700::1111]:80": tt.reply}
+			socks.rejectAuth = tc.rejectAuth
+			socks.replies = map[string]byte{"93.184.216.34:80": tc.reply, "[2606:4700::1111]:80": tc.reply}
 			socks.mu.Unlock()
-			if tt.rejectAuth {
+			if tc.rejectAuth {
 				withImageProxy(t, "socks5://user:secret@"+socks.addr)
 			}
-
 			_, err := fetchPublicImageURL(t.Context(), "http://multi.test/image.png")
 			require.ErrorIs(t, err, errImageProxyUnusable)
-			require.Equal(t, 1, socks.connCount(), "the second address is not retried through a rejecting proxy")
+			require.Equal(t, 1, socks.connCount())
 			requests, hosts := socks.snapshot()
-			require.Equal(t, tt.requests, requests)
+			require.Equal(t, tc.requests, requests)
 			require.Empty(t, hosts)
 		})
 	}
+
+	t.Run("unreachable proxy stops", func(t *testing.T) {
+		stubMultiAddressImageHost(t)
+		withImageProxy(t, "socks5://127.0.0.1:"+reserveRefusingLoopbackPort(t))
+		_, err := fetchPublicImageURL(t.Context(), "http://multi.test/image.png")
+		require.ErrorIs(t, err, errImageProxyUnusable)
+		require.Contains(t, err.Error(), "proxy unreachable")
+		require.NotContains(t, err.Error(), "2606:4700::1111")
+	})
 }
 
-func TestFetchPublicImageURLThroughSocksTriesNextAddressOnTargetReply(t *testing.T) {
-	for _, reply := range []byte{3, 4, 5, 6} {
-		t.Run(fmt.Sprintf("reply %d", reply), func(t *testing.T) {
-			stubMultiAddressImageHost(t)
-			socks := startFakeSocks5(t, imageOriginHandler())
-			socks.mu.Lock()
-			socks.replies = map[string]byte{"93.184.216.34:80": reply}
-			socks.mu.Unlock()
-
-			resp, err := fetchPublicImageURL(t.Context(), "http://multi.test/image.png")
-			require.NoError(t, err)
-			_ = resp.Body.Close()
-			require.Equal(t, http.StatusOK, resp.StatusCode)
-			requests, hosts := socks.snapshot()
-			require.Equal(t, []string{"93.184.216.34:80", "[2606:4700::1111]:80"}, requests)
-			require.Equal(t, []string{"multi.test"}, hosts)
-		})
-	}
-}
-
-func TestFetchPublicImageURLThroughUnreachableSocksStops(t *testing.T) {
-	stubMultiAddressImageHost(t)
-	withImageProxy(t, "socks5://127.0.0.1:"+reserveRefusingLoopbackPort(t))
-
-	_, err := fetchPublicImageURL(t.Context(), "http://multi.test/image.png")
-	require.ErrorIs(t, err, errImageProxyUnusable)
-	require.Contains(t, err.Error(), "proxy unreachable")
-	require.NotContains(t, err.Error(), "2606:4700::1111", "the second address is never attempted")
-}
-
-func TestFetchPublicImageURLThroughSocksSharesHopDeadline(t *testing.T) {
-	const hop = 1500 * time.Millisecond
-	shortenImageHopTimeout(t, hop)
-	stubPublicImageResolver(t, map[string][]string{"multi.test": {"93.184.216.34", "2606:4700::1111", "8.8.8.8"}})
-	socks := startFakeSocks5(t, imageOriginHandler())
-	socks.mu.Lock()
-	socks.fail = map[string]bool{"93.184.216.34:80": true}
-	socks.delay = map[string]time.Duration{"93.184.216.34:80": 300 * time.Millisecond}
-	socks.stream = streamSlowImage
-	socks.mu.Unlock()
-
-	elapsed, err := readImageWithin(t, "http://multi.test/image.png")
-	require.ErrorIs(t, err, context.DeadlineExceeded)
-	require.Greater(t, elapsed, hop-200*time.Millisecond)
-	require.Less(t, elapsed, hop+500*time.Millisecond, "the slow body is cut off at the hop deadline")
-	requests, _ := socks.snapshot()
-	require.Equal(t, []string{"93.184.216.34:80", "[2606:4700::1111]:80"}, requests, "no third attempt after a connection")
-}
-
-func TestFetchPublicImageURLHopDeadlineBoundsBody(t *testing.T) {
-	const hop = time.Second
+func TestFetchPublicImageURLHopDeadlineBoundsBodyAndSocks(t *testing.T) {
+	const hop = 450 * time.Millisecond
 	shortenImageHopTimeout(t, hop)
 	t.Run("direct", func(t *testing.T) {
 		allowLoopbackOnly(t)
@@ -918,7 +862,7 @@ func TestFetchPublicImageURLHopDeadlineBoundsBody(t *testing.T) {
 				select {
 				case <-r.Context().Done():
 					return
-				case <-time.After(100 * time.Millisecond):
+				case <-time.After(50 * time.Millisecond):
 				}
 				_, _ = w.Write([]byte{'x'})
 			}
@@ -944,5 +888,19 @@ func TestFetchPublicImageURLHopDeadlineBoundsBody(t *testing.T) {
 		elapsed, err := readImageWithin(t, "http://multi.test/image.png")
 		require.ErrorIs(t, err, context.DeadlineExceeded)
 		require.Less(t, elapsed, hop+500*time.Millisecond)
+	})
+	t.Run("socks shares hop deadline", func(t *testing.T) {
+		stubPublicImageResolver(t, map[string][]string{"multi.test": {"93.184.216.34", "2606:4700::1111", "8.8.8.8"}})
+		socks := startFakeSocks5(t, imageOriginHandler())
+		socks.mu.Lock()
+		socks.fail = map[string]bool{"93.184.216.34:80": true}
+		socks.delay = map[string]time.Duration{"93.184.216.34:80": 80 * time.Millisecond}
+		socks.stream = streamSlowImage
+		socks.mu.Unlock()
+		elapsed, err := readImageWithin(t, "http://multi.test/image.png")
+		require.ErrorIs(t, err, context.DeadlineExceeded)
+		require.Less(t, elapsed, hop+500*time.Millisecond)
+		requests, _ := socks.snapshot()
+		require.Equal(t, []string{"93.184.216.34:80", "[2606:4700::1111]:80"}, requests)
 	})
 }

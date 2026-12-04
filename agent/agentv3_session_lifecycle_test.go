@@ -364,3 +364,147 @@ func TestAgentV3SessionInvalidConfigStillFailsWhenDisabled(t *testing.T) {
 	require.Error(t, initAgentV3SessionService(t.Context()))
 	require.Nil(t, agentSessionService.Load())
 }
+
+type agentSessionCatchUpRepository struct {
+	session.Repository
+	scope       session.Scope
+	collections atomic.Int32
+	scopeCalls  atomic.Int32
+	firstDelay  time.Duration
+	mu          sync.Mutex
+	last        string
+	marks       []string
+}
+
+func (r *agentSessionCatchUpRepository) Scopes(context.Context) ([]session.Scope, error) {
+	if r.scopeCalls.Add(1) == 1 && r.firstDelay > 0 {
+		time.Sleep(r.firstDelay)
+	}
+	return []session.Scope{r.scope}, nil
+}
+
+func (r *agentSessionCatchUpRepository) Pending(context.Context, session.Scope) ([]session.Intent, error) {
+	return nil, nil
+}
+
+func (r *agentSessionCatchUpRepository) Deleting(context.Context, session.Scope) ([]session.Deletion, error) {
+	return nil, nil
+}
+
+func (r *agentSessionCatchUpRepository) ClaimDeleting(context.Context, session.Scope, time.Duration) ([]session.Deletion, error) {
+	r.collections.Add(1)
+	return nil, nil
+}
+
+type agentSessionCatchUpMarkerRepository struct{ *agentSessionCatchUpRepository }
+
+func (r agentSessionCatchUpMarkerRepository) LastCollection(context.Context) (string, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.last, nil
+}
+
+func (r agentSessionCatchUpMarkerRepository) MarkCollection(_ context.Context, day string) error {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.last = day
+	r.marks = append(r.marks, day)
+	return nil
+}
+
+func TestAgentV3SessionCatchUpDecision(t *testing.T) {
+	location := time.FixedZone("catch-up", 8*3600)
+	today := time.Date(2026, 10, 8, 0, 0, 0, 0, location)
+	tests := []struct {
+		name string
+		now  time.Time
+		last string
+		want bool
+	}{
+		{"before today's 02:00", today.Add(time.Hour), "", false},
+		{"after 02:00 and never collected", today.Add(10 * time.Hour), "", true},
+		{"after 02:00 and collected yesterday", today.Add(10 * time.Hour), "2026-10-07", true},
+		{"after 02:00 and collected today", today.Add(10 * time.Hour), "2026-10-08", false},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			require.Equal(t, tt.want, agentV3SessionCatchUpDue(tt.now, location, tt.last))
+		})
+	}
+	require.Equal(t, "2026-10-08", agentV3SessionCollectionDay(today.Add(10*time.Hour), location))
+	require.Equal(t, "2026-10-07", agentV3SessionCollectionDay(today.Add(3*time.Hour), time.UTC))
+}
+
+func TestAgentV3SessionStartupCatchUpCollection(t *testing.T) {
+	f := newAgentSessionFixture(t)
+	tests := []struct {
+		name            string
+		offsetHours     int
+		marker          bool
+		last            string
+		wantCollections int32
+		wantMarks       int
+	}{
+		{"after 02:00 without marker support", 3, false, "", 1, 0},
+		{"after 02:00 with yesterday's marker", 3, true, "1999-12-31", 1, 1},
+		{"after 02:00 already collected today", 3, true, "", 0, 0},
+		{"before 02:00", 1, true, "", 0, 0},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			files, err := session.NewFileStore(t.TempDir())
+			require.NoError(t, err)
+			synctest.Test(t, func(t *testing.T) {
+				location := time.FixedZone("catch-up-local", tt.offsetHours*3600)
+				base := &agentSessionCatchUpRepository{Repository: f.repo, scope: f.scope(), last: tt.last}
+				if tt.name == "after 02:00 already collected today" {
+					base.last = agentV3SessionCollectionDay(time.Now(), location)
+				}
+				var repo session.Repository = base
+				if tt.marker {
+					repo = agentSessionCatchUpMarkerRepository{base}
+				}
+				service, err := session.NewService(repo, files, session.Options{})
+				require.NoError(t, err)
+				s := startAgentV3SessionMaintenance(t.Context(), service, location)
+				defer s.close()
+				synctest.Wait()
+				require.Equal(t, tt.wantCollections, base.collections.Load())
+				base.mu.Lock()
+				marks := append([]string(nil), base.marks...)
+				base.mu.Unlock()
+				require.Len(t, marks, tt.wantMarks)
+				time.Sleep(time.Minute)
+				synctest.Wait()
+				require.Equal(t, tt.wantCollections, base.collections.Load())
+				next, err := session.NextCollection(time.Now(), location)
+				require.NoError(t, err)
+				time.Sleep(time.Until(next) + time.Second)
+				synctest.Wait()
+				require.Equal(t, tt.wantCollections+1, base.collections.Load())
+			})
+		})
+	}
+}
+
+func TestAgentV3SessionStartupCatchUpAfterSlowRecoveryCollectsOnce(t *testing.T) {
+	f := newAgentSessionFixture(t)
+	files, err := session.NewFileStore(t.TempDir())
+	require.NoError(t, err)
+	synctest.Test(t, func(t *testing.T) {
+		location := time.FixedZone("slow-recovery", 2*3600-2*60)
+		base := &agentSessionCatchUpRepository{Repository: f.repo, scope: f.scope(), firstDelay: 7 * time.Minute}
+		service, err := session.NewService(agentSessionCatchUpMarkerRepository{base}, files, session.Options{})
+		require.NoError(t, err)
+		s := startAgentV3SessionMaintenance(t.Context(), service, location)
+		defer s.close()
+		time.Sleep(7*time.Minute + time.Second)
+		synctest.Wait()
+		require.Equal(t, int32(1), base.collections.Load())
+		next, err := session.NextCollection(time.Now(), location)
+		require.NoError(t, err)
+		time.Sleep(time.Until(next) + time.Second)
+		synctest.Wait()
+		require.Equal(t, int32(2), base.collections.Load())
+	})
+}

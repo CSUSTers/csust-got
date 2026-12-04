@@ -226,7 +226,7 @@ func (t *sessionTxn) catalog(key string, scope session.Scope) (bool, error) {
 	if err != nil {
 		return false, err
 	}
-	if found && (stored.Validate() != nil || stored != scope || stored.Key() != scope.Key()) {
+	if found && (stored.Validate() != nil || stored != scope) {
 		return false, session.ErrCorrupt
 	}
 	return found, nil

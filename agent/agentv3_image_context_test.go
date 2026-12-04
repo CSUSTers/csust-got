@@ -233,3 +233,27 @@ func TestAgentV3TurnsWithoutImageRefsKeepExistingText(t *testing.T) {
 		{Role: string(schema.Assistant), Content: "plain assistant"},
 	}, 100))
 }
+
+func TestSaveAgentV3TurnPairPersistsImageRefsForNextTurn(t *testing.T) {
+	setupReplySessionRedis(t)
+	config.BotConfig.AgentV3.ContextCache = config.AgentV3ContextCacheConfig{RawTurns: 12, SummaryTurns: 12, RedisTTL: "1h"}
+
+	tc := &TurnContext{
+		Message: &tb.Message{ID: 42},
+		V3: &AgentV3TurnState{
+			Scope: orm.AgentV3Scope{Bot: "bot", Platform: agentV3Platform, ChatID: -100},
+			ImageRefs: []orm.AgentV3ImageRef{
+				{MessageID: 42, FileID: "telegram-file-id"},
+			},
+		},
+	}
+	require.NoError(t, saveAgentV3TurnPair(t.Context(), tc, "inspect this", "done", 99))
+
+	turns, err := orm.AgentV3LoadTurns(t.Context(), tc.V3.Scope, 12)
+	require.NoError(t, err)
+	require.Len(t, turns, 2)
+	assert.Equal(t, tc.V3.ImageRefs, turns[0].ImageRefs)
+	nextTurnMessages := agentV3TurnsToMessages(turns)
+	require.Len(t, nextTurnMessages, 2)
+	assert.Contains(t, nextTurnMessages[0].Content, "file_id: telegram-file-id")
+}
