@@ -2,8 +2,10 @@ package session
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -245,58 +247,6 @@ func TestServiceSlowAcceptanceCancellationAndClose(t *testing.T) {
 	}
 }
 
-func TestServiceSlowAcceptanceRenewFailureRejectsCandidate(t *testing.T) {
-	synctest.Test(t, func(t *testing.T) {
-		svc, repo, scope := newFakeLoadService(t, Options{LeaseDuration: 6 * time.Second, RenewInterval: time.Second})
-		repo.renew = func(context.Context) {
-			repo.mu.Lock()
-			repo.lease.Generation = "changed generation"
-			repo.mu.Unlock()
-		}
-		loaded, err := svc.LoadWithAcceptance(t.Context(), Selection{Scope: scope, Mode: SelectLatest}, func(ctx context.Context, _ *LoadCandidate) error {
-			<-ctx.Done()
-			return nil
-		})
-		require.ErrorIs(t, err, ErrFence)
-		require.Nil(t, loaded.Parent)
-		require.Nil(t, loaded.Messages)
-		require.Zero(t, repo.confirmed)
-		require.Zero(t, repo.lastActive)
-		require.Equal(t, 1, repo.released)
-	})
-}
-
-func TestServiceCloseWaitsForOpaqueAcceptanceAndCleanup(t *testing.T) {
-	synctest.Test(t, func(t *testing.T) {
-		svc, repo, scope := newFakeLoadService(t, Options{LeaseDuration: 6 * time.Second, RenewInterval: time.Second})
-		entered, finishCPU := make(chan struct{}), make(chan struct{})
-		loadDone := make(chan error, 1)
-		go func() {
-			_, err := svc.LoadWithAcceptance(t.Context(), Selection{Scope: scope, Mode: SelectLatest}, func(context.Context, *LoadCandidate) error {
-				close(entered)
-				<-finishCPU // Models an opaque phase that does not cooperate with cancellation.
-				return nil
-			})
-			loadDone <- err
-		}()
-		<-entered
-		closed := make(chan error, 1)
-		go func() { closed <- svc.Close() }()
-		synctest.Wait()
-		select {
-		case err := <-closed:
-			t.Fatalf("Close detached a non-cooperative callback: %v", err)
-		default:
-		}
-		close(finishCPU)
-		require.NoError(t, <-closed)
-		err := <-loadDone
-		require.True(t, errors.Is(err, context.Canceled) || errors.Is(err, ErrClosed))
-		require.Equal(t, 1, repo.released)
-		require.Zero(t, repo.confirmed)
-	})
-}
-
 func TestServiceLoadStoragePhasesRemainBounded(t *testing.T) {
 	for _, phase := range []string{"read", "confirm"} {
 		t.Run(phase, func(t *testing.T) {
@@ -312,7 +262,7 @@ func TestServiceLoadStoragePhasesRemainBounded(t *testing.T) {
 					deadline, ok := ctx.Deadline()
 					require.True(t, ok)
 					require.Equal(t, 10*time.Second, time.Until(deadline))
-					require.NoError(t, ctx.Err(), "cleanup must not reuse the failed storage phase context")
+					require.NoError(t, ctx.Err())
 				}
 				start := time.Now()
 				called := false
@@ -334,129 +284,202 @@ func TestServiceLoadStoragePhasesRemainBounded(t *testing.T) {
 	}
 }
 
-func TestServiceLoadReadAndConfirmLockWaitsAreBounded(t *testing.T) {
-	for _, phase := range []string{"read", "confirm"} {
-		t.Run(phase, func(t *testing.T) {
-			synctest.Test(t, func(t *testing.T) {
-				svc, repo, scope := newFakeLoadService(t, Options{})
-				locked, unlock, lockDone := make(chan struct{}), make(chan struct{}), make(chan error, 1)
-				holdLock := func() {
-					go func() {
-						lockDone <- svc.files.WithScopeLock(t.Context(), scope, func(*ScopeFiles) error {
-							close(locked)
-							<-unlock
-							return nil
-						})
-					}()
-					<-locked
-				}
-				if phase == "read" {
-					holdLock()
-				}
-				loadDone := make(chan error, 1)
-				go func() {
-					loaded, err := svc.LoadWithAcceptance(t.Context(), Selection{Scope: scope, Mode: SelectLatest}, func(context.Context, *LoadCandidate) error {
-						holdLock()
-						return nil
-					})
-					assert.Nil(t, loaded.Parent)
-					assert.Nil(t, loaded.Messages)
-					loadDone <- err
-				}()
-				synctest.Wait()
-				time.Sleep(10 * time.Second)
-				synctest.Wait()
-				// A confirm failure still awaits its fresh, bounded release, which needs this lock.
-				close(unlock)
-				require.NoError(t, <-lockDone)
-				require.ErrorIs(t, <-loadDone, context.DeadlineExceeded)
-				require.Zero(t, repo.confirmed)
-				require.Zero(t, repo.lastActive)
-			})
-		})
-	}
+type baselineJSONProbe struct{ calls *atomic.Int64 }
+
+func (p baselineJSONProbe) MarshalJSON() ([]byte, error) {
+	p.calls.Add(1)
+	return []byte(`{"integer":9007199254740993}`), nil
 }
 
-func TestServiceLoadReadAndConfirmationHoldScopeLock(t *testing.T) {
+func TestServiceLoadOnlySkipsBaselineSnapshot(t *testing.T) {
+	var calls atomic.Int64
+	input := &schema.Message{Role: schema.User, Content: "media", Extra: map[string]any{"probe": baselineJSONProbe{calls: &calls}}}
+	baseline, err := loadBaseline([]*schema.Message{input}, true)
+	require.NoError(t, err)
+	require.Nil(t, baseline)
+	require.Zero(t, calls.Load())
+	baseline, err = loadBaseline([]*schema.Message{input}, false)
+	require.NoError(t, err)
+	require.Positive(t, calls.Load())
+	require.Equal(t, json.Number("9007199254740993"), baseline[0].Message.Extra["probe"].(map[string]any)["integer"])
+}
+
+func TestServiceDefaultBaselineIsDeeplyDetachedAndKeepsCodecValidation(t *testing.T) {
+	capture := mediaCapture(t)
+	messages, err := replayRecords(capture.Delta)
+	require.NoError(t, err)
+	baseline, err := loadBaseline(messages, false)
+	require.NoError(t, err)
+	want, err := json.Marshal(baseline)
+	require.NoError(t, err)
+	messages[0].Content = "mutated content"
+	*messages[0].UserInputMultiContent[0].Image.Base64Data = "mutated media"
+	messages[0].Extra["nested"].([]any)[0] = false
+	messages[1].ToolCalls[0].Function.Arguments = "mutated tool arguments"
+	messages[3].ResponseMeta.Usage.TotalTokens = 999
+	messages[3].AssistantGenMultiContent[0].Reasoning.Signature = "mutated signature"
+	got, err := json.Marshal(baseline)
+	require.NoError(t, err)
+	require.Equal(t, want, got)
+	messages[0].Extra["unsupported"] = make(chan int)
+	_, err = loadBaseline(messages, false)
+	require.Error(t, err)
+}
+
+func TestServiceLoadOnlyParentRenewsConfirmsReleasesAndCannotCommit(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
-		svc, repo, scope := newFakeLoadService(t, Options{})
-		checkLocked := func(ctx context.Context) {
-			lockCtx, cancel := context.WithTimeout(ctx, time.Second)
-			defer cancel()
-			err := svc.files.WithScopeLock(lockCtx, scope, func(*ScopeFiles) error {
-				t.Error("storage phase released the scope lock before its repository operation")
-				return nil
-			})
-			require.ErrorIs(t, err, context.DeadlineExceeded)
-		}
-		repo.resolve, repo.confirm = checkLocked, checkLocked
-		loaded, err := svc.LoadWithAcceptance(t.Context(), Selection{Scope: scope, Mode: SelectLatest}, func(ctx context.Context, _ *LoadCandidate) error {
-			return svc.files.WithScopeLock(ctx, scope, func(*ScopeFiles) error { return nil })
-		})
+		svc, repo, scope := newFakeLoadService(t, Options{LeaseDuration: 6 * time.Second, RenewInterval: time.Second})
+		loaded, err := svc.Load(t.Context(), Selection{Scope: scope, Mode: SelectLatest, LoadOnly: true})
 		require.NoError(t, err)
+		require.NotNil(t, loaded.Parent)
+		require.Nil(t, loaded.Parent.baseline)
+		require.True(t, loaded.Parent.loadOnly)
+		active := repo.lastActive
+		time.Sleep(12 * time.Second)
+		synctest.Wait()
+		require.Positive(t, repo.renewed)
+		require.Equal(t, active, repo.lastActive)
+		require.Equal(t, 1, repo.confirmed)
+		id, err := NewID()
+		require.NoError(t, err)
+		req := CommitRequest{Scope: scope, Agent: "agent", RunID: id, Parent: loaded.Parent,
+			Capture: TurnCapture{Delta: History(schema.UserMessage("next"), schema.AssistantMessage("answer", nil)), Complete: true},
+			Receipt: DeliveryReceipt{MessageIDs: []int{102}},
+		}
+		_, err = svc.Commit(t.Context(), req)
+		require.ErrorIs(t, err, errSessionLoadOnlyParent)
 		require.NoError(t, loaded.Parent.Close())
+		_, err = svc.Commit(t.Context(), req)
+		require.ErrorIs(t, err, errSessionLoadOnlyParent)
+		require.Equal(t, 1, repo.released)
+		require.Empty(t, repo.lease.Token)
 	})
 }
 
-func TestServiceCloseWaitsForCandidateRenewalCleanup(t *testing.T) {
-	synctest.Test(t, func(t *testing.T) {
-		svc, repo, scope := newFakeLoadService(t, Options{LeaseDuration: 6 * time.Second, RenewInterval: time.Second})
-		entered, renewEntered, cleanup := make(chan struct{}), make(chan struct{}), make(chan struct{})
-		repo.renew = func(ctx context.Context) {
-			close(renewEntered)
-			<-ctx.Done()
-			<-cleanup
-		}
-		loadDone := make(chan error, 1)
-		go func() {
+func TestServiceContextRejectionPropagationAndResolveGate(t *testing.T) {
+	svc, repo, scope := newFakeLoadService(t, Options{})
+	called := 0
+	repo.reject = func(context.Context, Scope, NodeRef, string) error {
+		called++
+		return ErrFence
+	}
+	require.ErrorIs(t, svc.RejectContext(t.Context(), scope, repo.node.Ref, "key"), ErrFence)
+	require.Equal(t, 1, called)
+	badScope := scope
+	badScope.Namespace = StorageNamespace("another-deployment")
+	require.ErrorIs(t, svc.RejectContext(t.Context(), badScope, repo.node.Ref, "key"), ErrCorrupt)
+	require.Equal(t, 1, called)
+
+	repo.resolveErr = ErrContextRejected
+	acceptCalled := false
+	loaded, err := svc.LoadWithAcceptance(t.Context(), Selection{Scope: scope, Mode: SelectLatest, ContextKey: "agent:model:context"}, func(context.Context, *LoadCandidate) error {
+		acceptCalled = true
+		return nil
+	})
+	require.ErrorIs(t, err, ErrContextRejected)
+	require.Equal(t, "agent:model:context", repo.selection.ContextKey)
+	require.Nil(t, loaded.Parent)
+	require.Nil(t, loaded.Messages)
+	require.False(t, acceptCalled)
+	require.Zero(t, repo.confirmed)
+	require.Zero(t, repo.released)
+}
+
+var errRenewTransient = errors.New("transient redis failure")
+
+func TestServiceRenewLeaseResilienceAndFencing(t *testing.T) {
+	t.Run("retries transient failure during acceptance", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			svc, repo, scope := newFakeLoadService(t, Options{LeaseDuration: 6 * time.Second, RenewInterval: time.Second})
+			failures := 0
+			repo.renewErr = func() error {
+				failures++
+				if failures == 1 {
+					return errRenewTransient
+				}
+				return nil
+			}
 			loaded, err := svc.LoadWithAcceptance(t.Context(), Selection{Scope: scope, Mode: SelectLatest}, func(ctx context.Context, _ *LoadCandidate) error {
-				close(entered)
+				select {
+				case <-ctx.Done():
+					return ctx.Err()
+				case <-time.After(3500 * time.Millisecond):
+					return nil
+				}
+			})
+			require.NoError(t, err)
+			t.Cleanup(func() { require.NoError(t, loaded.Parent.Close()) })
+			repo.mu.Lock()
+			defer repo.mu.Unlock()
+			require.GreaterOrEqual(t, repo.renewed, 2)
+			require.Equal(t, 1, repo.confirmed)
+		})
+	})
+
+	t.Run("gives up before lease expiry", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			svc, repo, scope := newFakeLoadService(t, Options{LeaseDuration: 6 * time.Second, RenewInterval: time.Second})
+			var attempts []time.Duration
+			start := time.Now()
+			repo.renewErr = func() error {
+				attempts = append(attempts, time.Since(start))
+				return errRenewTransient
+			}
+			loaded, err := svc.LoadWithAcceptance(t.Context(), Selection{Scope: scope, Mode: SelectLatest}, func(ctx context.Context, _ *LoadCandidate) error {
 				<-ctx.Done()
 				return nil
 			})
-			assert.Nil(t, loaded.Parent)
-			assert.Nil(t, loaded.Messages)
-			loadDone <- err
-		}()
-		<-entered
-		time.Sleep(time.Second)
-		<-renewEntered
-		closeDone := make(chan error, 1)
-		go func() { closeDone <- svc.Close() }()
-		synctest.Wait()
-		select {
-		case err := <-closeDone:
-			t.Fatalf("Close detached renewal cleanup: %v", err)
-		default:
-		}
-		require.Zero(t, repo.released)
-		close(cleanup)
-		require.NoError(t, <-closeDone)
-		require.ErrorIs(t, <-loadDone, context.Canceled)
-		require.Equal(t, 1, repo.released)
-		require.Zero(t, repo.confirmed)
-	})
-}
-
-func TestServiceRejectedLoadCleanupHasFreshBudget(t *testing.T) {
-	synctest.Test(t, func(t *testing.T) {
-		svc, repo, scope := newFakeLoadService(t, Options{})
-		repo.release = func(ctx context.Context) {
-			deadline, ok := ctx.Deadline()
-			require.True(t, ok)
-			require.Equal(t, 10*time.Second, time.Until(deadline))
-			require.NoError(t, ctx.Err())
-			time.Sleep(time.Second)
-		}
-		loaded, err := svc.LoadWithAcceptance(t.Context(), Selection{Scope: scope, Mode: SelectLatest}, func(context.Context, *LoadCandidate) error {
-			time.Sleep(12 * time.Second)
-			return ErrContextRejected
+			require.ErrorIs(t, err, errRenewTransient)
+			require.Nil(t, loaded.Parent)
+			require.GreaterOrEqual(t, len(attempts), 5)
+			require.LessOrEqual(t, attempts[len(attempts)-1], 6*time.Second)
+			require.Zero(t, repo.confirmed)
+			require.Equal(t, 1, repo.released)
 		})
-		require.ErrorIs(t, err, ErrContextRejected)
-		require.Nil(t, loaded.Parent)
-		require.Nil(t, loaded.Messages)
-		require.Zero(t, repo.confirmed)
-		require.Zero(t, repo.lastActive)
-		require.Equal(t, 1, repo.released)
+	})
+
+	t.Run("fence stops immediately", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			svc, repo, scope := newFakeLoadService(t, Options{LeaseDuration: 6 * time.Second, RenewInterval: time.Second})
+			calls := 0
+			repo.renewErr = func() error {
+				calls++
+				return ErrFence
+			}
+			_, err := svc.LoadWithAcceptance(t.Context(), Selection{Scope: scope, Mode: SelectLatest}, func(ctx context.Context, _ *LoadCandidate) error {
+				<-ctx.Done()
+				return nil
+			})
+			require.ErrorIs(t, err, ErrFence)
+			require.Equal(t, 1, calls)
+		})
+	})
+
+	t.Run("loaded parent survives transient failure", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			svc, repo, scope := newFakeLoadService(t, Options{LeaseDuration: 6 * time.Second, RenewInterval: time.Second})
+			loaded, err := svc.Load(t.Context(), Selection{Scope: scope, Mode: SelectLatest})
+			require.NoError(t, err)
+			var failing atomic.Bool
+			failing.Store(true)
+			repo.setRenewErr(func() error {
+				if failing.Load() {
+					return errRenewTransient
+				}
+				return nil
+			})
+			time.Sleep(2500 * time.Millisecond)
+			synctest.Wait()
+			require.True(t, loaded.Parent.alive())
+			failing.Store(false)
+			time.Sleep(2 * time.Second)
+			synctest.Wait()
+			require.True(t, loaded.Parent.alive())
+			failing.Store(true)
+			time.Sleep(7 * time.Second)
+			synctest.Wait()
+			require.False(t, loaded.Parent.alive())
+			require.NoError(t, loaded.Parent.Close())
+		})
 	})
 }

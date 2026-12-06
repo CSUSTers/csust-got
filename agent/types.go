@@ -17,19 +17,21 @@ type turnContextKey struct{}
 // TurnContext holds per-request runtime data passed through Go context.
 // Tools and subagents access this to interact with Telegram, Redis, etc.
 type TurnContext struct {
-	Bot           *tb.Bot
-	Message       *tb.Message
-	ChatID        int64
-	Config        *config.AgentConfig
-	Trigger       *config.AgentTrigger
-	BotUser       *tb.User
-	RunID         string
-	Namespace     string
-	RuntimeClient *RemoteRuntimeClient
-	V3            *AgentV3TurnState
-	Session       *agentV3SessionTurn
-	Background    bool
-	skills        agentV3SkillState
+	Bot                *tb.Bot
+	Message            *tb.Message
+	ChatID             int64
+	Config             *config.AgentConfig
+	Trigger            *config.AgentTrigger
+	BotUser            *tb.User
+	RunID              string
+	Namespace          string
+	RuntimeClient      *RemoteRuntimeClient
+	V3                 *AgentV3TurnState
+	Session            *agentV3SessionTurn
+	Background         bool
+	skills             agentV3SkillState
+	memoryWriteClaimed atomic.Bool
+	memoryHasHistory   bool
 	// Progress tracking — used by update_progress tool and streaming handlers.
 	// editMu serializes ALL edits to progressMsg to avoid Telegram race conditions.
 	editMu           sync.Mutex
@@ -178,15 +180,16 @@ func (tc *TurnContext) GetOrBuildProgressModel(ctx context.Context) (model.ToolC
 // CompiledAgent is a pre-compiled agent configuration ready for concurrent reuse.
 // Created once at init time, used for every incoming request matching this agent configuration.
 type CompiledAgent struct {
-	Name                 string
-	Config               *config.AgentConfig
-	Agent                *CustomAgent
-	SystemTemplate       *template.Template
-	PromptTemplate       *template.Template
-	SkillPromptAddons    string
-	AgentV3StartupSkills *agentV3StartupSkillSnapshots
-	AgentV3SkillSources  []agentV3SkillSnapshot
-	AgentV3SkillCatalog  agentV3SkillCatalog
+	Name                   string
+	Config                 *config.AgentConfig
+	Agent                  *CustomAgent
+	SystemTemplate         *template.Template
+	PromptTemplate         *template.Template
+	SkillPromptAddons      string
+	AgentV3StartupSkills   *agentV3StartupSkillSnapshots
+	AgentV3SkillSources    []agentV3SkillSnapshot
+	AgentV3SkillCatalog    agentV3SkillCatalog
+	agentV3SkillSourcesSig []string
 }
 
 // RichHistory keeps both the rendered text context and the underlying Telegram
@@ -206,4 +209,6 @@ type PromptData struct {
 	ContextXml      string
 	ReplyToXml      string
 	BotUsername     string
+	SenderUsername  string
+	SenderShowName  string
 }

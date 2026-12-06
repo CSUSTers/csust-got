@@ -144,101 +144,70 @@ func TestStreamProcessorReturnsEmptyResponseAfterClearThenError(t *testing.T) {
 	assert.Nil(t, sp.placeholderMsg)
 }
 
-func TestStreamProcessorDeletesOldPlaceholderWhenPostClearContentErrorsBeforeEdit(t *testing.T) {
-	bot, err := tb.NewBot(tb.Settings{Token: "test-token", Offline: true})
-	require.NoError(t, err)
-	placeholder := &tb.Message{ID: 7, Chat: &tb.Chat{ID: 100}}
-	sp := &streamProcessor{
-		ctx:            t.Context(),
-		tbCtx:          &mockStreamingContext{bot: bot, chat: &tb.Chat{ID: 100}},
-		format:         &config.AgentOutputConfig{},
-		editInterval:   time.Hour,
-		placeholderMsg: placeholder,
-		done:           make(chan struct{}),
+func TestStreamPostClearErrorsDeleteOldPlaceholder(t *testing.T) {
+	tests := []struct {
+		name     string
+		mode     string
+		wantErr  error
+		wantRich bool
+	}{
+		{name: "stream content error before edit", mode: "stream", wantErr: errRetryStubUpstream500},
+		{name: "finalize edit failure", mode: "finalize_edit"},
+		{name: "finalize rich send failure", mode: "finalize_rich", wantErr: errTelegramRichRawTestFailure, wantRich: true},
 	}
-	require.NotNil(t, sp.placeholderMsg)
-
-	sr, sw := schema.Pipe[*schema.Message](3)
-	go func() {
-		defer sw.Close()
-		sw.Send(newClearStreamOutputMessage(), nil)
-		sw.Send(schema.AssistantMessage("new partial before next tick", nil), nil)
-		sw.Send(nil, errRetryStubUpstream500)
-	}()
-	sp.reader = sr
-
-	response, reasoning, sentMsg, err := sp.process(sp.placeholderMsg)
-
-	assert.ErrorIs(t, err, errRetryStubUpstream500)
-	assert.Empty(t, response)
-	assert.Empty(t, reasoning)
-	assert.Nil(t, sentMsg)
-	assert.Nil(t, sp.placeholderMsg)
-}
-
-func TestFinalizeDeletesOldPlaceholderWhenPostClearEditFails(t *testing.T) {
-	bot, err := tb.NewBot(tb.Settings{Token: "test-token", Offline: true})
-	require.NoError(t, err)
-	oldConfig := config.BotConfig
-	config.BotConfig = config.NewBotConfig()
-	config.BotConfig.Bot = bot
-	log.InitLogger()
-	t.Cleanup(func() { config.BotConfig = oldConfig })
-	placeholder := &tb.Message{ID: 7, Chat: &tb.Chat{ID: 100}}
-	sp := &streamProcessor{
-		ctx:            t.Context(),
-		tbCtx:          &mockStreamingContext{bot: bot, chat: &tb.Chat{ID: 100}},
-		format:         &config.AgentOutputConfig{},
-		placeholderMsg: placeholder,
-		done:           make(chan struct{}),
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			bot, err := tb.NewBot(tb.Settings{Token: "test-token", Offline: true})
+			require.NoError(t, err)
+			cfg := withBotConfig(t, nil)
+			cfg.Bot = bot
+			log.InitLogger()
+			placeholder := &tb.Message{ID: 7, Chat: &tb.Chat{ID: 100}}
+			sp := &streamProcessor{
+				ctx:            t.Context(),
+				tbCtx:          &mockStreamingContext{bot: bot, chat: &tb.Chat{ID: 100}},
+				format:         &config.AgentOutputConfig{},
+				editInterval:   time.Hour,
+				richEnabled:    tt.wantRich,
+				placeholderMsg: placeholder,
+				tc:             &TurnContext{},
+				done:           make(chan struct{}),
+			}
+			var response, reasoning string
+			var sentMsg *tb.Message
+			switch tt.mode {
+			case "stream":
+				sr, sw := schema.Pipe[*schema.Message](3)
+				go func() {
+					defer sw.Close()
+					sw.Send(newClearStreamOutputMessage(), nil)
+					sw.Send(schema.AssistantMessage("new partial before next tick", nil), nil)
+					sw.Send(nil, errRetryStubUpstream500)
+				}()
+				sp.reader = sr
+				response, reasoning, sentMsg, err = sp.process(sp.placeholderMsg)
+			case "finalize_edit":
+				sp.processChunk(newClearStreamOutputMessage())
+				sp.processChunk(schema.AssistantMessage("new final before edit failure", nil))
+				response, reasoning, sentMsg, err = sp.finalize()
+			case "finalize_rich":
+				sp.rawCaller = &stubTelegramRawCaller{err: errTelegramRichRawTestFailure}
+				authorizeRichMessageForFinal(t, sp.tc)
+				sp.processChunk(newClearStreamOutputMessage())
+				sp.processChunk(schema.AssistantMessage(mustTelegramRichEnvelope("# rich final"), nil))
+				response, reasoning, sentMsg, err = sp.finalize()
+			}
+			if tt.wantErr != nil {
+				assert.ErrorIs(t, err, tt.wantErr)
+			} else {
+				require.Error(t, err)
+			}
+			assert.Empty(t, response)
+			assert.Empty(t, reasoning)
+			assert.Nil(t, sentMsg)
+			assert.Nil(t, sp.placeholderMsg)
+		})
 	}
-	sp.processChunk(newClearStreamOutputMessage())
-	sp.processChunk(schema.AssistantMessage("new final before edit failure", nil))
-
-	response, reasoning, sentMsg, err := sp.finalize()
-
-	require.Error(t, err)
-	assert.Empty(t, response)
-	assert.Empty(t, reasoning)
-	assert.Nil(t, sentMsg)
-	assert.Nil(t, sp.placeholderMsg)
-}
-
-func TestFinalizeDeletesOldPlaceholderWhenPostClearRichSendFails(t *testing.T) {
-	bot, err := tb.NewBot(tb.Settings{Token: "test-token", Offline: true})
-	require.NoError(t, err)
-	placeholder := &tb.Message{ID: 7, Chat: &tb.Chat{ID: 100}}
-	sp := &streamProcessor{
-		ctx:            t.Context(),
-		tbCtx:          &mockStreamingContext{bot: bot, chat: &tb.Chat{ID: 100}},
-		format:         &config.AgentOutputConfig{},
-		richEnabled:    true,
-		rawCaller:      &stubTelegramRawCaller{err: errTelegramRichRawTestFailure},
-		placeholderMsg: placeholder,
-		tc:             &TurnContext{},
-		done:           make(chan struct{}),
-	}
-	authorizeRichMessageForFinal(t, sp.tc)
-	sp.processChunk(newClearStreamOutputMessage())
-	sp.processChunk(schema.AssistantMessage(mustTelegramRichEnvelope("# rich final"), nil))
-
-	response, reasoning, sentMsg, err := sp.finalize()
-
-	assert.ErrorIs(t, err, errTelegramRichRawTestFailure)
-	assert.Empty(t, response)
-	assert.Empty(t, reasoning)
-	assert.Nil(t, sentMsg)
-	assert.Nil(t, sp.placeholderMsg)
-}
-
-func TestUpdateMessageSuppressesPartialRichEnvelope(t *testing.T) {
-	sp := &streamProcessor{
-		format:      &config.AgentOutputConfig{},
-		richEnabled: false,
-	}
-	sp.processChunk(schema.AssistantMessage("<telegram_rich_message>{", nil))
-
-	assert.True(t, shouldSuppressPartialRichEnvelope(sp.getResponse(), sp.richEnabled))
 }
 
 func TestUpdateMessageSuppressesCompleteRichEnvelopeUntilFinalize(t *testing.T) {
@@ -257,7 +226,6 @@ func TestUpdateMessageSuppressesCompleteRichEnvelopeUntilFinalize(t *testing.T) 
 		tc:          tc,
 	}
 	sp.processChunk(schema.AssistantMessage(mustTelegramRichEnvelope(rawMarkdown), nil))
-
 	sp.updateMessage()
 
 	assert.Empty(t, raw.method)
@@ -265,245 +233,79 @@ func TestUpdateMessageSuppressesCompleteRichEnvelopeUntilFinalize(t *testing.T) 
 	assert.Equal(t, int64(0), tc.lastEditAt.Load())
 }
 
-func TestUpdateMessageDoesNotSendRichForPlainMarkdown(t *testing.T) {
-	bot, err := tb.NewBot(tb.Settings{Token: "test-token", Offline: true})
-	require.NoError(t, err)
-	raw := &stubTelegramRawCaller{body: []byte(`{"result":{"message_id":7,"chat":{"id":100}}}`)}
-	tc := &TurnContext{}
-	sp := &streamProcessor{
-		ctx:         t.Context(),
-		tbCtx:       &mockStreamingContext{bot: bot},
-		format:      &config.AgentOutputConfig{Format: "markdown", Payload: "markdown-block"},
-		richEnabled: true,
-		rawCaller:   raw,
-		tc:          tc,
-	}
-	sp.processChunk(schema.AssistantMessage("# Title\n\n**Body**", nil))
-
-	sp.updateMessage()
-
-	assert.Empty(t, raw.method)
-	assert.Nil(t, raw.payload)
-}
-
-func TestFinalizeRichBypassesMarkdownBlockFormatting(t *testing.T) {
+func TestRichDeliveryFormattingAndFallback(t *testing.T) {
 	const rawMarkdown = "# Title\n\n**Body**"
 	const wantFallback = "Title\n\nBody"
 
-	bot, err := tb.NewBot(tb.Settings{Token: "test-token", Offline: true})
-	require.NoError(t, err)
-	raw := &stubTelegramRawCaller{body: []byte(`{"result":{"message_id":8,"chat":{"id":100}}}`)}
-	tc := &TurnContext{}
-	authorizeRichMessageForFinal(t, tc)
-	sp := &streamProcessor{
-		ctx:            t.Context(),
-		tbCtx:          &mockStreamingContext{bot: bot},
-		format:         &config.AgentOutputConfig{Format: "markdown", Payload: "markdown-block"},
-		richEnabled:    true,
-		rawCaller:      raw,
-		placeholderMsg: &tb.Message{ID: 7, Chat: &tb.Chat{ID: 100}},
-		tc:             tc,
+	for _, streaming := range []bool{false, true} {
+		for _, mode := range []string{"rich_ok", "plain_markdown", "rich_fail"} {
+			t.Run(mode+"/stream="+map[bool]string{false: "false", true: "true"}[streaming], func(t *testing.T) {
+				bot, err := tb.NewBot(tb.Settings{Token: "test-token", Offline: true})
+				require.NoError(t, err)
+				cfg := withBotConfig(t, nil)
+				cfg.Bot = bot
+				raw := &stubTelegramRawCaller{body: []byte(`{"result":{"message_id":8,"chat":{"id":100}}}`)}
+				if mode == "rich_fail" {
+					raw.err = errTelegramRichRawTestFailure
+				}
+				input := rawMarkdown
+				if mode != "plain_markdown" {
+					input = mustTelegramRichEnvelope(rawMarkdown)
+				}
+				format := &config.AgentOutputConfig{Format: "markdown", Payload: "markdown-block"}
+				placeholder := &tb.Message{ID: 7, Chat: &tb.Chat{ID: 100}}
+
+				var visible string
+				var sentMsg *tb.Message
+				var tc *TurnContext
+				if streaming {
+					tc = &TurnContext{}
+					authorizeRichMessageForFinal(t, tc)
+					sp := &streamProcessor{
+						ctx:            t.Context(),
+						tbCtx:          &mockStreamingContext{bot: bot},
+						format:         format,
+						richEnabled:    true,
+						rawCaller:      raw,
+						placeholderMsg: placeholder,
+						tc:             tc,
+					}
+					if mode == "plain_markdown" {
+						sp.placeholderMsg = nil
+					}
+					sp.processChunk(schema.AssistantMessage(input, nil))
+					visible, _, sentMsg, err = sp.finalize()
+				} else {
+					sentMsg, visible, err = nonStreamResponseWithCaller(raw, &mockStreamingContext{bot: bot}, input, "", format, placeholder, true, true)
+				}
+
+				switch mode {
+				case "rich_ok":
+					require.NoError(t, err)
+					assert.Equal(t, wantFallback, visible)
+					require.NotNil(t, sentMsg)
+					assert.Equal(t, 8, sentMsg.ID)
+					assert.Equal(t, telegramSendRichMessageMethod, raw.method)
+					payload := raw.payload.(telegramSendRichMessagePayload)
+					assert.Equal(t, rawMarkdown, payload.RichMessage.Markdown)
+					assert.NotContains(t, payload.RichMessage.Markdown, "```")
+				case "plain_markdown":
+					assert.Equal(t, rawMarkdown, visible)
+					assert.Empty(t, raw.method)
+					assert.Nil(t, raw.payload)
+				case "rich_fail":
+					require.ErrorIs(t, err, errTelegramRichRawTestFailure)
+					assert.Equal(t, wantFallback, visible)
+					assert.Equal(t, placeholder, sentMsg)
+					assert.Equal(t, telegramSendRichMessageMethod, raw.method)
+					if tc != nil {
+						assert.NotZero(t, tc.lastEditAt.Load())
+						assert.False(t, tc.finalized.Load())
+					}
+				}
+			})
+		}
 	}
-	sp.processChunk(schema.AssistantMessage(mustTelegramRichEnvelope(rawMarkdown), nil))
-
-	response, reasoning, sentMsg, err := sp.finalize()
-
-	require.NoError(t, err)
-	assert.Equal(t, wantFallback, response)
-	assert.Empty(t, reasoning)
-	require.NotNil(t, sentMsg)
-	assert.Equal(t, 8, sentMsg.ID)
-	assert.Equal(t, telegramSendRichMessageMethod, raw.method)
-	require.IsType(t, telegramSendRichMessagePayload{}, raw.payload)
-	payload := raw.payload.(telegramSendRichMessagePayload)
-	assert.Equal(t, rawMarkdown, payload.RichMessage.Markdown)
-	assert.NotContains(t, payload.RichMessage.Markdown, "```")
-	assert.True(t, tc.finalized.Load())
-}
-
-func TestFinalizePlainMarkdownDoesNotUseRichAPI(t *testing.T) {
-	const rawMarkdown = "# Title\n\n**Body**"
-
-	bot, err := tb.NewBot(tb.Settings{Token: "test-token", Offline: true})
-	require.NoError(t, err)
-	raw := &stubTelegramRawCaller{body: []byte(`{"result":{"message_id":8,"chat":{"id":100}}}`)}
-	tc := &TurnContext{}
-	authorizeRichMessageForFinal(t, tc)
-	sp := &streamProcessor{
-		ctx:         t.Context(),
-		tbCtx:       &mockStreamingContext{bot: bot},
-		format:      &config.AgentOutputConfig{Format: "markdown", Payload: "markdown-block"},
-		richEnabled: true,
-		rawCaller:   raw,
-		tc:          tc,
-	}
-	sp.processChunk(schema.AssistantMessage(rawMarkdown, nil))
-
-	response, reasoning, sentMsg, err := sp.finalize()
-
-	require.NoError(t, err)
-	assert.Equal(t, rawMarkdown, response)
-	assert.Empty(t, reasoning)
-	assert.Nil(t, sentMsg)
-	assert.Empty(t, raw.method)
-	assert.Nil(t, raw.payload)
-	assert.True(t, tc.finalized.Load())
-}
-
-func TestFinalizeRichSendFailureReportsFailedPlainFallback(t *testing.T) {
-	const rawMarkdown = "# Title\n\n**Body**"
-	const wantFallback = "Title\n\nBody"
-
-	bot, err := tb.NewBot(tb.Settings{Token: "test-token", Offline: true})
-	require.NoError(t, err)
-	raw := &stubTelegramRawCaller{err: errTelegramRichRawTestFailure}
-	tc := &TurnContext{}
-	authorizeRichMessageForFinal(t, tc)
-	placeholder := &tb.Message{ID: 7, Chat: &tb.Chat{ID: 100}}
-	sp := &streamProcessor{
-		ctx:            t.Context(),
-		tbCtx:          &mockStreamingContext{bot: bot},
-		format:         &config.AgentOutputConfig{Format: "markdown", Payload: "markdown-block"},
-		richEnabled:    true,
-		rawCaller:      raw,
-		placeholderMsg: placeholder,
-		tc:             tc,
-	}
-	sp.processChunk(schema.AssistantMessage(mustTelegramRichEnvelope(rawMarkdown), nil))
-
-	response, reasoning, sentMsg, err := sp.finalize()
-
-	require.ErrorIs(t, err, errTelegramRichRawTestFailure, "the rich failure stays visible when the plain fallback also fails")
-	assert.Equal(t, wantFallback, response)
-	assert.Empty(t, reasoning)
-	assert.Equal(t, placeholder, sentMsg)
-	assert.Equal(t, telegramSendRichMessageMethod, raw.method)
-	require.IsType(t, telegramSendRichMessagePayload{}, raw.payload)
-	payload := raw.payload.(telegramSendRichMessagePayload)
-	assert.Equal(t, rawMarkdown, payload.RichMessage.Markdown)
-	assert.NotContains(t, payload.RichMessage.Markdown, "```")
-	assert.NotZero(t, tc.lastEditAt.Load(), "the plain fallback edit was attempted")
-	assert.False(t, tc.finalized.Load())
-	assert.Nil(t, sp.deliveredMsg)
-}
-
-func TestFinalizeReturnsErrorWhenFinalEditFails(t *testing.T) {
-	bot, err := tb.NewBot(tb.Settings{Token: "test-token", Offline: true})
-	require.NoError(t, err)
-	oldConfig := config.BotConfig
-	config.BotConfig = config.NewBotConfig()
-	config.BotConfig.Bot = bot
-	log.InitLogger()
-	t.Cleanup(func() { config.BotConfig = oldConfig })
-
-	tc := &TurnContext{}
-	sp := &streamProcessor{
-		ctx: t.Context(),
-		tbCtx: &mockStreamingContext{
-			bot: bot,
-		},
-		format:         &config.AgentOutputConfig{},
-		placeholderMsg: &tb.Message{ID: 1, Chat: &tb.Chat{ID: 100}},
-		tc:             tc,
-	}
-	sp.processChunk(schema.AssistantMessage("最终答案", nil))
-
-	response, reasoning, sentMsg, err := sp.finalize()
-
-	require.Error(t, err)
-	assert.Equal(t, "最终答案", response)
-	assert.Empty(t, reasoning)
-	assert.Equal(t, sp.placeholderMsg, sentMsg)
-	assert.False(t, tc.finalized.Load())
-}
-
-func TestNonStreamResponseRichBypassesMarkdownBlockFormatting(t *testing.T) {
-	const rawMarkdown = "# Title\n\n**Body**"
-	const wantFallback = "Title\n\nBody"
-
-	bot, err := tb.NewBot(tb.Settings{Token: "test-token", Offline: true})
-	require.NoError(t, err)
-
-	raw := &stubTelegramRawCaller{
-		body: []byte(`{"result":{"message_id":42,"chat":{"id":100}}}`),
-	}
-	tbCtx := &mockStreamingContext{bot: bot}
-	existingMsg := &tb.Message{ID: 42, Chat: &tb.Chat{ID: 100}}
-	format := &config.AgentOutputConfig{
-		Format:  "markdown",
-		Payload: "markdown-block",
-	}
-	text := mustTelegramRichEnvelope(rawMarkdown)
-
-	msg, visibleText, err := nonStreamResponseWithCaller(raw, tbCtx, text, "", format, existingMsg, true, true)
-
-	require.NoError(t, err)
-	assert.Equal(t, telegramSendRichMessageMethod, raw.method,
-		"rich send API must be called, not a normal text edit")
-	require.IsType(t, telegramSendRichMessagePayload{}, raw.payload,
-		"payload must be a rich send payload, not a plain text edit payload")
-	payload := raw.payload.(telegramSendRichMessagePayload)
-	assert.Equal(t, rawMarkdown, payload.RichMessage.Markdown,
-		"raw markdown must pass through unmodified - no ```markdown fences, no escaping")
-	assert.NotContains(t, payload.RichMessage.Markdown, "```",
-		"markdown-block fencing must not be applied to rich messages")
-	assert.Equal(t, wantFallback, visibleText,
-		"visible text must be the derived plain-text fallback, not fenced markdown")
-	assert.Equal(t, 42, msg.ID)
-}
-
-func TestNonStreamResponsePlainMarkdownDoesNotUseRichAPI(t *testing.T) {
-	const rawMarkdown = "# Title\n\n**Body**"
-
-	bot, err := tb.NewBot(tb.Settings{Token: "test-token", Offline: true})
-	require.NoError(t, err)
-	oldConfig := config.BotConfig
-	config.BotConfig = config.NewBotConfig()
-	config.BotConfig.Bot = bot
-	t.Cleanup(func() { config.BotConfig = oldConfig })
-
-	raw := &stubTelegramRawCaller{
-		body: []byte(`{"result":{"message_id":42,"chat":{"id":100}}}`),
-	}
-	tbCtx := &mockStreamingContext{bot: bot}
-	existingMsg := &tb.Message{ID: 42, Chat: &tb.Chat{ID: 100}}
-	format := &config.AgentOutputConfig{
-		Format:  "markdown",
-		Payload: "markdown-block",
-	}
-
-	_, visibleText, _ := nonStreamResponseWithCaller(raw, tbCtx, rawMarkdown, "", format, existingMsg, true, true)
-
-	assert.Empty(t, raw.method)
-	assert.Nil(t, raw.payload)
-	assert.Equal(t, rawMarkdown, visibleText)
-}
-
-func TestNonStreamResponseRichSendFailureReportsFailedPlainFallback(t *testing.T) {
-	const rawMarkdown = "# Title\n\n**Body**"
-	const wantFallback = "Title\n\nBody"
-
-	bot, err := tb.NewBot(tb.Settings{Token: "test-token", Offline: true})
-	require.NoError(t, err)
-
-	raw := &stubTelegramRawCaller{err: errTelegramRichRawTestFailure}
-	tbCtx := &mockStreamingContext{bot: bot}
-	existingMsg := &tb.Message{ID: 42, Chat: &tb.Chat{ID: 100}}
-	format := &config.AgentOutputConfig{
-		Format:  "markdown",
-		Payload: "markdown-block",
-	}
-
-	msg, visibleText, err := nonStreamResponseWithCaller(raw, tbCtx, mustTelegramRichEnvelope(rawMarkdown), "", format, existingMsg, true, true)
-
-	require.ErrorIs(t, err, errTelegramRichRawTestFailure)
-	assert.Equal(t, existingMsg, msg)
-	assert.Equal(t, wantFallback, visibleText)
-	assert.Equal(t, telegramSendRichMessageMethod, raw.method)
-	require.IsType(t, telegramSendRichMessagePayload{}, raw.payload)
-	payload := raw.payload.(telegramSendRichMessagePayload)
-	assert.Equal(t, rawMarkdown, payload.RichMessage.Markdown)
-	assert.NotContains(t, payload.RichMessage.Markdown, "```")
 }
 
 type mockStreamingContext struct {

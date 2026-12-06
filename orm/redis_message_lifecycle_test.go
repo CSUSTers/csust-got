@@ -2,18 +2,11 @@ package orm
 
 import (
 	"context"
-	"encoding/json"
-	"strconv"
 	"strings"
 	"testing"
 	"time"
 
-	"csust-got/config"
-	"csust-got/log"
-
-	"github.com/alicebob/miniredis/v2"
 	"github.com/alicebob/miniredis/v2/server"
-	"github.com/redis/go-redis/v9"
 	"github.com/stretchr/testify/require"
 	tb "gopkg.in/telebot.v3"
 )
@@ -177,31 +170,4 @@ func TestBotLifecycleFinalUpdatesActiveAncestorReferencesWithoutAnotherAppend(t 
 	state, err = GetBotMessageLifecycle(t.Context(), -100, 1)
 	require.NoError(t, err)
 	require.Nil(t, state)
-}
-
-func BenchmarkPushMessageToStreamActiveWindow(b *testing.B) {
-	for _, size := range []int{1, 1000} {
-		b.Run(strconv.Itoa(size), func(b *testing.B) {
-			mini := miniredis.RunT(b)
-			oldClient, oldConfig := rc, config.BotConfig
-			rc, config.BotConfig = redis.NewClient(&redis.Options{Addr: mini.Addr()}), config.NewBotConfig()
-			log.InitLogger()
-			b.Cleanup(func() { _ = rc.Close(); rc, config.BotConfig = oldClient, oldConfig })
-			message := &tb.Message{ID: 1, Chat: &tb.Chat{ID: -100}, Sender: &tb.User{ID: 7}, Text: strings.Repeat("x", 4096)}
-			encoded, err := json.Marshal(message)
-			require.NoError(b, err)
-			_, err = rc.Pipelined(b.Context(), func(pipe redis.Pipeliner) error {
-				for id := range size {
-					pipe.XAdd(b.Context(), &redis.XAddArgs{Stream: wrapKeyWithChat("message_stream", -100), Values: []any{"id", id + 1, "message", encoded}})
-				}
-				return nil
-			})
-			require.NoError(b, err)
-			b.ResetTimer()
-			for i := range b.N {
-				message.ID = size + i + 1
-				require.NoError(b, PushMessageToStream(message))
-			}
-		})
-	}
 }

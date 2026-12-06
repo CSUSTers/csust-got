@@ -3,8 +3,8 @@ package agentv3
 import (
 	"errors"
 	"fmt"
+	"maps"
 	"regexp"
-	"strings"
 )
 
 const (
@@ -84,15 +84,8 @@ func agentV3SkillSourcePriority(source agentV3SkillSource) int {
 }
 
 func cloneAgentV3SkillDescriptor(descriptor agentV3SkillDescriptor) agentV3SkillDescriptor {
-	return agentV3SkillDescriptor{
-		Name:        strings.Clone(descriptor.Name),
-		Description: strings.Clone(descriptor.Description),
-		Content:     strings.Clone(descriptor.Content),
-		SHA256:      strings.Clone(descriptor.SHA256),
-		Source:      agentV3SkillSource(strings.Clone(string(descriptor.Source))),
-		VirtualPath: strings.Clone(descriptor.VirtualPath),
-		environment: cloneAgentV3SkillEnvironment(descriptor.environment),
-	}
+	descriptor.environment = cloneAgentV3SkillEnvironment(descriptor.environment)
+	return descriptor
 }
 
 func (descriptor agentV3SkillDescriptor) String() string {
@@ -104,12 +97,5 @@ func (descriptor agentV3SkillDescriptor) GoString() string {
 }
 
 func cloneAgentV3SkillEnvironment(env map[string]string) map[string]string {
-	if env == nil {
-		return nil
-	}
-	cloned := make(map[string]string, len(env))
-	for name, value := range env {
-		cloned[strings.Clone(name)] = strings.Clone(value)
-	}
-	return cloned
+	return maps.Clone(env)
 }

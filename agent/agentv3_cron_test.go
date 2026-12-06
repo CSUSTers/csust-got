@@ -164,10 +164,10 @@ func TestCronToolsValidationOwnershipAndScope(t *testing.T) {
 	require.Equal(t, "not_found", f.invoke(t, true, map[string]any{"action": "get", "task_id": task.ID})["code"])
 	f.tc.ChatID, f.tc.Message.Chat.ID = -100, -100
 	require.Equal(t, true, f.invoke(t, true, map[string]any{"action": "delete", "task_id": task.ID, "expected_version": task.Version + 1})["deleted"])
-	defs := agentV3ToolDefinitionsText(false, false, false, true)
+	defs := agentV3ToolDefinitionsText(false, false, false, true, false)
 	require.Contains(t, defs, "expected_version")
 	require.Contains(t, defs, "## Context")
-	require.NotContains(t, agentV3ToolDefinitionsText(false, false, false), "delegate")
+	require.NotContains(t, agentV3ToolDefinitionsText(false, false, false, false, false), "delegate")
 }
 
 func TestCronDedicatedRunnerRuntimeAndTelegramOutbox(t *testing.T) {
@@ -754,4 +754,50 @@ func TestCronImageToolWorkerJoinsAtRunDeadline(t *testing.T) {
 	persisted, err := f.s.store.Get(t.Context(), cronjob.GetRequest{Scope: task.Scope, TaskID: task.ID})
 	require.NoError(t, err)
 	require.Equal(t, cronjob.OutcomeFailed, persisted.LatestResult.Outcome)
+}
+
+func TestCronUntilToolRoundtripAndFinalCleanup(t *testing.T) {
+	f := newCronFixture(t)
+	f.now = time.Date(2026, 10, 15, 0, 0, 0, 0, time.UTC)
+	args := map[string]any{"cron": "@every 90s", "prompt": testCronPrompt, "until": "2026-10-15T08:10:00.000000001+08:00"}
+	out := f.invoke(t, false, args)
+	require.NotContains(t, out, "code")
+	require.Equal(t, "2026-10-15T00:10:00.000000001Z", out["until"])
+	id := out["task_id"].(string)
+	args["until"] = "2026-10-15T00:10:00.000000001Z"
+	duplicate := f.invoke(t, false, args)
+	require.Equal(t, true, duplicate["deduplicated"])
+	require.Equal(t, id, duplicate["task_id"])
+
+	f.s.cfg.Timezone = "UTC"
+	get := f.invoke(t, true, map[string]any{"action": "update", "task_id": id, "expected_version": 1, "until": "2026-10-15 08:20"})
+	require.NotContains(t, get, "code")
+	require.Equal(t, "2026-10-15T00:20:00Z", get["until"])
+	for _, bad := range []any{nil, 3, "1h", "2026-10-15T00:00:00Z"} {
+		require.Equal(t, "invalid_argument", f.invoke(t, true, map[string]any{"action": "update", "task_id": id, "expected_version": 2, "until": bad})["code"])
+	}
+	get = f.invoke(t, true, map[string]any{"action": "update", "task_id": id, "expected_version": 2, "until": ""})
+	require.NotContains(t, get, "code")
+	require.Nil(t, get["until"])
+
+	f.now = time.Now().UTC().Truncate(time.Minute)
+	until := f.now.Add(5 * time.Minute)
+	get = f.invoke(t, true, map[string]any{"action": "update", "task_id": id, "expected_version": 3, "cron": "@at 5m", "until": until.Format(time.RFC3339)})
+	require.NotContains(t, get, "code")
+	require.Equal(t, get["until"], get["next_run_at"])
+
+	f.s.run = func(context.Context, cronjob.Lease) agentCronRunResult {
+		return agentCronRunResult{Text: "Final bounded output"}
+	}
+	telegram := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = w.Write([]byte(`{"ok":true,"result":{"message_id":101,"chat":{"id":-100}}}`))
+	}))
+	t.Cleanup(telegram.Close)
+	f.s.bot.URL = telegram.URL
+	f.now = until.Add(2 * time.Second)
+	f.s.pollDue(t.Context(), t.Context(), make(chan struct{}, 1))
+	f.s.wg.Wait()
+	f.s.pollReports(t.Context(), t.Context(), make(chan struct{}, 1))
+	f.s.wg.Wait()
+	require.Equal(t, "not_found", f.invoke(t, true, map[string]any{"action": "get", "task_id": id})["code"])
 }

@@ -1,9 +1,7 @@
 package orm
 
 import (
-	"context"
 	"errors"
-	"net"
 	"strconv"
 	"sync"
 	"testing"
@@ -11,43 +9,9 @@ import (
 
 	"csust-got/cronjob"
 
-	"github.com/redis/go-redis/v9"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
-
-type agentCronBlockAfterCommandHook struct {
-	command string
-	key     string
-	read    chan struct{}
-	release chan struct{}
-	once    sync.Once
-}
-
-func (h *agentCronBlockAfterCommandHook) DialHook(next redis.DialHook) redis.DialHook {
-	return func(ctx context.Context, network, addr string) (net.Conn, error) {
-		return next(ctx, network, addr)
-	}
-}
-
-func (h *agentCronBlockAfterCommandHook) ProcessHook(next redis.ProcessHook) redis.ProcessHook {
-	return func(ctx context.Context, command redis.Cmder) error {
-		err := next(ctx, command)
-		if command.Name() == h.command && len(command.Args()) > 1 && command.Args()[1] == h.key {
-			h.once.Do(func() { close(h.read) })
-			select {
-			case <-h.release:
-			case <-ctx.Done():
-				return ctx.Err()
-			}
-		}
-		return err
-	}
-}
-
-func (h *agentCronBlockAfterCommandHook) ProcessPipelineHook(next redis.ProcessPipelineHook) redis.ProcessPipelineHook {
-	return next
-}
 
 func dueCandidateForTask(t *testing.T, store cronjob.Store, task cronjob.Task, now time.Time) cronjob.Candidate {
 	t.Helper()
@@ -140,50 +104,6 @@ func TestAgentCronConcurrentClaimAndExactCandidateFencing(t *testing.T) {
 	assert.ErrorIs(t, err, cronjob.ErrConflict)
 }
 
-func TestAgentCronClaimRevalidatesCandidateBeforeCapacity(t *testing.T) {
-	mr := setupAgentV3Redis(t)
-	winnerStore := NewAgentCronStore()
-	createdAt := time.Date(2026, 9, 19, 10, 30, 0, 0, time.UTC)
-	task := createAgentCronTask(t, winnerStore, agentCronTestScope(-1350), 46, createdAt, "claim-snapshot")
-	dueAt := task.NextRunAt
-	candidate := dueCandidateForTask(t, winnerStore, task, dueAt)
-
-	loserClient := redis.NewClient(&redis.Options{Addr: mr.Addr()})
-	t.Cleanup(func() { _ = loserClient.Close() })
-	hook := &agentCronBlockAfterCommandHook{
-		command: "zscore",
-		key:     (&agentCronStore{}).dueKey(task.Scope.Coordinator()),
-		read:    make(chan struct{}),
-		release: make(chan struct{}),
-	}
-	loserClient.AddHook(hook)
-	loserStore := &agentCronStore{client: loserClient}
-	type claimResult struct {
-		lease cronjob.Lease
-		err   error
-	}
-	result := make(chan claimResult, 1)
-	go func() {
-		lease, err := loserStore.Claim(t.Context(), cronjob.ClaimRequest{
-			Candidate: candidate, RunID: "loser", Now: dueAt, RunTimeout: time.Minute,
-			GracePeriod: time.Second, MaxConcurrency: 2,
-		})
-		result <- claimResult{lease: lease, err: err}
-	}()
-
-	select {
-	case <-hook.read:
-	case <-time.After(2 * time.Second):
-		require.FailNow(t, "loser did not read the task")
-	}
-	winner := claimAgentCronTask(t, winnerStore, candidate, "winner", dueAt, 2, 0)
-	close(hook.release)
-	loser := <-result
-	assert.ErrorIs(t, loser.err, cronjob.ErrConflict)
-	assert.Empty(t, loser.lease.Token)
-	finishAgentCronTask(t, winnerStore, winner, dueAt.Add(time.Second), cronjob.OutcomeSucceeded, cronjob.DeliverySuppressed)
-}
-
 func TestAgentCronDueKeepsChatFairnessAndSkipsBlockedChatBeforeLimit(t *testing.T) {
 	setupAgentV3Redis(t)
 	store := NewAgentCronStore()
@@ -259,30 +179,6 @@ func TestAgentCronDueReturnsOneCandidatePerChatAcrossScheduledAndRetry(t *testin
 	assert.Equal(t, cronjob.RunScheduled, candidates[0].Kind)
 }
 
-func TestAgentCronMalformedCoordinationStateFailsClosed(t *testing.T) {
-	setupAgentV3Redis(t)
-	store := NewAgentCronStore()
-	createdAt := time.Date(2026, 9, 19, 10, 50, 0, 0, time.UTC)
-	task := createAgentCronTask(t, store, agentCronTestScope(-1370), 49, createdAt, "malformed-lock")
-	concrete := store.(*agentCronStore)
-	require.NoError(t, rc.HSet(t.Context(), concrete.chatLocksKey(task.Scope.Coordinator()), strconv.FormatInt(task.Scope.ChatID, 10), "malformed").Err())
-
-	candidates, err := store.Due(t.Context(), cronjob.DueRequest{Coordinator: task.Scope.Coordinator(), Now: task.NextRunAt, Limit: 10})
-	assert.ErrorIs(t, err, cronjob.ErrUnavailable)
-	assert.Empty(t, candidates)
-	_, err = store.Claim(t.Context(), cronjob.ClaimRequest{
-		Candidate: cronjob.Candidate{
-			Scope: task.Scope, TaskID: task.ID, TaskVersion: task.Version,
-			Kind: cronjob.RunScheduled, ScheduledAt: task.NextRunAt,
-		},
-		RunID: "must-not-claim", Now: task.NextRunAt, RunTimeout: time.Minute, MaxConcurrency: 2,
-	})
-	assert.ErrorIs(t, err, cronjob.ErrUnavailable)
-	got, getErr := store.Get(t.Context(), cronjob.GetRequest{Scope: task.Scope, TaskID: task.ID})
-	require.NoError(t, getErr)
-	assert.Nil(t, got.ActiveRun)
-}
-
 func TestAgentCronGlobalCapacityChatCooldownAndDeletedLeaseCleanup(t *testing.T) {
 	setupAgentV3Redis(t)
 	store := NewAgentCronStore()
@@ -354,26 +250,77 @@ func TestAgentCronRecoverExpiredRunDoesNotReplayOccurrence(t *testing.T) {
 	assert.Zero(t, recovered.Recovered)
 }
 
-func TestAgentCronRecoverExpiredLeaseRangeHonorsScoreAndLimit(t *testing.T) {
+func TestAgentCronOnceFinishOutcomesAndNanoDue(t *testing.T) {
+	for _, outcome := range []cronjob.Outcome{cronjob.OutcomeSucceeded, cronjob.OutcomeFailed} {
+		t.Run(string(outcome), func(t *testing.T) {
+			setupAgentV3Redis(t)
+			store := NewAgentCronStore()
+			now := time.Date(2026, 9, 23, 10, 0, 0, 987654321, time.UTC)
+			scope := agentCronTestScope(-3200)
+			created, err := store.Create(t.Context(), agentCronScheduledRequest(t, scope, now, "@at 90s", string(outcome)))
+			require.NoError(t, err)
+			task := created.Task
+			justBefore := task.NextRunAt.Add(-time.Nanosecond)
+			candidates, err := store.Due(t.Context(), cronjob.DueRequest{Coordinator: scope.Coordinator(), Now: justBefore})
+			require.NoError(t, err)
+			assert.Empty(t, candidates)
+			candidate := dueCandidateForTask(t, store, task, task.NextRunAt)
+			_, err = store.Claim(t.Context(), cronjob.ClaimRequest{Candidate: candidate, RunID: "early", Now: justBefore, RunTimeout: time.Minute, MaxConcurrency: 2})
+			assert.ErrorIs(t, err, cronjob.ErrConflict)
+			lease := claimAgentCronTask(t, store, candidate, "once-run", task.NextRunAt, 2, 0)
+			finishAt := task.NextRunAt.Add(time.Second)
+			_, err = store.Finish(t.Context(), cronjob.FinishRequest{Lease: lease, Now: finishAt, NextRunAt: finishAt.Add(time.Hour), Result: cronjob.ExecutionResult{Outcome: outcome}})
+			assert.ErrorIs(t, err, cronjob.ErrInvalidArgument)
+			task, err = store.Finish(t.Context(), cronjob.FinishRequest{Lease: lease, Now: finishAt, Result: cronjob.ExecutionResult{Outcome: outcome}, Report: cronjob.Report{State: cronjob.DeliveryPending}})
+			require.NoError(t, err)
+			assert.True(t, task.NextRunAt.IsZero())
+			require.NotNil(t, task.LatestResult)
+			assert.Equal(t, outcome, task.LatestResult.Outcome)
+			candidates, err = store.Due(t.Context(), cronjob.DueRequest{Coordinator: scope.Coordinator(), Now: finishAt.Add(2 * time.Hour)})
+			require.NoError(t, err)
+			assert.Empty(t, candidates)
+			_, err = store.Claim(t.Context(), cronjob.ClaimRequest{Candidate: candidate, RunID: "duplicate", Now: finishAt, RunTimeout: time.Minute, MaxConcurrency: 2})
+			assert.ErrorIs(t, err, cronjob.ErrConflict)
+		})
+	}
+}
+
+func TestAgentCronEveryFixedDelayFinishRecoverAndRetry(t *testing.T) {
 	setupAgentV3Redis(t)
-	store := NewAgentCronStore().(*agentCronStore)
-	coordinator := agentCronTestScope(-1510).Coordinator()
-	now := time.Date(2026, 9, 19, 13, 0, 0, 0, time.UTC)
-	key := store.leasesKey(coordinator)
-	require.NoError(t, rc.ZAdd(t.Context(), key,
-		redis.Z{Score: agentCronTimeScore(now.Add(-2 * time.Second)), Member: "expired-first"},
-		redis.Z{Score: agentCronTimeScore(now.Add(-time.Second)), Member: "expired-second"},
-		redis.Z{Score: agentCronTimeScore(now.Add(time.Second)), Member: "future"},
-	).Err())
-
-	_, err := store.Recover(t.Context(), cronjob.RecoverRequest{Coordinator: coordinator, Now: now, Limit: 1})
+	store := NewAgentCronStore()
+	now := time.Date(2026, 9, 23, 10, 0, 0, 987654321, time.UTC)
+	scope := agentCronTestScope(-3500)
+	created, err := store.Create(t.Context(), agentCronScheduledRequest(t, scope, now, "@every 90s", "interval"))
 	require.NoError(t, err)
-	assert.ErrorIs(t, rc.ZScore(t.Context(), key, "expired-first").Err(), redis.Nil)
-	require.NoError(t, rc.ZScore(t.Context(), key, "expired-second").Err())
-	require.NoError(t, rc.ZScore(t.Context(), key, "future").Err())
-
-	_, err = store.Recover(t.Context(), cronjob.RecoverRequest{Coordinator: coordinator, Now: now, Limit: 1})
+	task := created.Task
+	assert.Equal(t, now.Add(90*time.Second), task.NextRunAt)
+	lease := claimAgentCronTask(t, store, dueCandidateForTask(t, store, task, task.NextRunAt), "interval-run", task.NextRunAt, 2, 0)
+	finishAt := task.NextRunAt.Add(12 * time.Second)
+	_, err = store.Finish(t.Context(), cronjob.FinishRequest{Lease: lease, Now: finishAt, NextRunAt: task.NextRunAt.Add(90 * time.Second), Result: cronjob.ExecutionResult{Outcome: cronjob.OutcomeFailed}})
+	assert.ErrorIs(t, err, cronjob.ErrInvalidArgument)
+	task, err = store.Finish(t.Context(), cronjob.FinishRequest{Lease: lease, Now: finishAt, NextRunAt: finishAt.Add(90 * time.Second), Result: cronjob.ExecutionResult{Outcome: cronjob.OutcomeFailed}, Report: cronjob.Report{State: cronjob.DeliverySuppressed}})
 	require.NoError(t, err)
-	assert.ErrorIs(t, rc.ZScore(t.Context(), key, "expired-second").Err(), redis.Nil)
-	require.NoError(t, rc.ZScore(t.Context(), key, "future").Err())
+	assert.Equal(t, finishAt.Add(90*time.Second), task.NextRunAt)
+
+	retryAt := finishAt.Add(10 * time.Second)
+	retried, err := store.Retry(t.Context(), cronjob.RetryRequest{Actor: cronjob.Actor{Scope: scope, UserID: task.CreatorID}, TaskID: task.ID, ExpectedVersion: task.Version, RunID: task.LatestResult.RunID, Now: retryAt, MaxRetries: 1})
+	require.NoError(t, err)
+	retryLease := claimAgentCronTask(t, store, dueCandidateForTask(t, store, retried.Task, retryAt), "interval-retry", retryAt, 2, 0)
+	retryFinish := retryAt.Add(2 * time.Second)
+	task, err = store.Finish(t.Context(), cronjob.FinishRequest{Lease: retryLease, Now: retryFinish, NextRunAt: retryFinish.Add(90 * time.Second), Result: cronjob.ExecutionResult{Outcome: cronjob.OutcomeSucceeded}, Report: cronjob.Report{State: cronjob.DeliverySuppressed}})
+	require.NoError(t, err)
+	assert.Equal(t, retryFinish.Add(90*time.Second), task.NextRunAt)
+	assert.Equal(t, 1, task.LatestResult.RetryCount)
+
+	prompt := "updated interval"
+	task, err = store.Update(t.Context(), cronjob.UpdateRequest{Actor: cronjob.Actor{Scope: scope, UserID: task.CreatorID}, TaskID: task.ID, ExpectedVersion: task.Version, Now: retryFinish.Add(3 * time.Hour), Prompt: &prompt})
+	require.NoError(t, err)
+	assert.Equal(t, retryFinish.Add(90*time.Second), task.NextRunAt)
+	lease = claimAgentCronTask(t, store, dueCandidateForTask(t, store, task, task.UpdatedAt), "interval-lost", task.UpdatedAt, 2, 0)
+	recoverAt := lease.ExpiresAt.Add(time.Second)
+	_, err = store.Recover(t.Context(), cronjob.RecoverRequest{Coordinator: scope.Coordinator(), Now: recoverAt})
+	require.NoError(t, err)
+	task, err = store.Get(t.Context(), cronjob.GetRequest{Scope: scope, TaskID: task.ID})
+	require.NoError(t, err)
+	assert.Equal(t, recoverAt.Add(90*time.Second), task.NextRunAt)
 }

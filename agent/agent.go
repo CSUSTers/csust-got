@@ -586,15 +586,16 @@ func CompileAgent(ctx context.Context, chatCfg *config.AgentConfig, mcpMgr *McpM
 	skillAddons := GetSkillPromptAddons(chatCfg.Agent)
 
 	return &CompiledAgent{
-		Name:                 chatCfg.Name,
-		Config:               chatCfg,
-		Agent:                agent,
-		SystemTemplate:       systemTpl,
-		PromptTemplate:       promptTpl,
-		SkillPromptAddons:    skillAddons,
-		AgentV3StartupSkills: startup,
-		AgentV3SkillSources:  sources,
-		AgentV3SkillCatalog:  catalog,
+		Name:                   chatCfg.Name,
+		Config:                 chatCfg,
+		Agent:                  agent,
+		SystemTemplate:         systemTpl,
+		PromptTemplate:         promptTpl,
+		SkillPromptAddons:      skillAddons,
+		AgentV3StartupSkills:   startup,
+		AgentV3SkillSources:    sources,
+		AgentV3SkillCatalog:    catalog,
+		agentV3SkillSourcesSig: agentV3SkillSourcesSignature(sources),
 	}, nil
 }
 
@@ -646,10 +647,62 @@ func compileAgentV3SkillCatalog(chatCfg *config.AgentConfig, cfg *config.AgentV3
 	return sources, catalog, shadows, nil
 }
 
+func agentV3SkillSourceSignature(s agentV3SkillSnapshot) string {
+	envHash := agentV3SkillSnapshotEnvHash(s.Skills)
+	if envHash == "" {
+		return s.SnapshotSHA256
+	}
+	return s.SnapshotSHA256 + ":" + envHash
+}
+
+func agentV3SkillSourcesSignature(sources []agentV3SkillSnapshot) []string {
+	sig := make([]string, len(sources))
+	for i, s := range sources {
+		sig[i] = agentV3SkillSourceSignature(s)
+	}
+	return sig
+}
+
+func cloneAgentV3SkillCatalog(catalog agentV3SkillCatalog) agentV3SkillCatalog {
+	byName := make(map[string]agentV3SkillDescriptor, len(catalog.ByName))
+	for k, v := range catalog.ByName {
+		byName[k] = cloneAgentV3SkillDescriptor(v)
+	}
+	sorted := make([]agentV3SkillDescriptor, len(catalog.Sorted))
+	for i, v := range catalog.Sorted {
+		sorted[i] = cloneAgentV3SkillDescriptor(v)
+	}
+	return agentV3SkillCatalog{
+		ByName:         byName,
+		Sorted:         sorted,
+		SnapshotSHA256: catalog.SnapshotSHA256,
+	}
+}
+
+func (cc *CompiledAgent) resolveAgentV3SkillCatalog() (agentV3SkillCatalog, error) {
+	if len(cc.AgentV3SkillSources) > 0 && cc.AgentV3SkillCatalog.SnapshotSHA256 != "" && len(cc.agentV3SkillSourcesSig) == len(cc.AgentV3SkillSources) {
+		matched := true
+		for i, s := range cc.AgentV3SkillSources {
+			if agentV3SkillSourceSignature(s) != cc.agentV3SkillSourcesSig[i] {
+				matched = false
+				break
+			}
+		}
+		if matched {
+			return cloneAgentV3SkillCatalog(cc.AgentV3SkillCatalog), nil
+		}
+	}
+	catalog, _, err := mergeAgentV3SkillSnapshots(cc.AgentV3SkillSources...)
+	if err != nil {
+		return agentV3SkillCatalog{}, err
+	}
+	return catalog, nil
+}
+
 func cloneAgentV3SkillSnapshotForChat(snapshot agentV3SkillSnapshot) agentV3SkillSnapshot {
 	clone := agentV3SkillSnapshot{
 		SchemaVersion:  snapshot.SchemaVersion,
-		SnapshotSHA256: strings.Clone(snapshot.SnapshotSHA256),
+		SnapshotSHA256: snapshot.SnapshotSHA256,
 		Skills:         make([]agentV3SkillDescriptor, len(snapshot.Skills)),
 	}
 	for i, descriptor := range snapshot.Skills {

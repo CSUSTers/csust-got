@@ -50,8 +50,6 @@ func main() {
 		log.Panic(err.Error())
 	}
 
-	// go iwatch.WatchService()
-
 	bot, err := initBot()
 	if err != nil {
 		log.Panic(err.Error())
@@ -67,7 +65,7 @@ func main() {
 	registerAgentConfigHandler(bot)
 
 	// inline mode
-	inline.RegisterInlineHandler(bot, config.BotConfig)
+	inline.RegisterInlineHandler(bot)
 
 	base.Init()
 
@@ -193,7 +191,6 @@ func registerBaseHandler(bot *Bot) {
 	bot.Handle("/run_after", base.RunTask)
 
 	bot.Handle("/getvoice", base.GetVoice)
-	bot.Handle("/memory", agentv3.MemoryCommand)
 	bot.Handle("/trace_last", agentv3.TraceLastCommand)
 	bot.Handle("/context_cache", agentv3.ContextCacheCommand)
 	bot.Handle("/runtime_status", agentv3.RuntimeStatusCommand)
@@ -270,7 +267,7 @@ func customHandler(ctx Context) error {
 	// reply to bot
 	if text != "" && ctx.Message().ReplyTo != nil {
 		reply := ctx.Message().ReplyTo
-		if reply.Sender.Username == ctx.Bot().Me.Username {
+		if reply.Sender != nil && ctx.Bot() != nil && ctx.Bot().Me != nil && reply.Sender.Username == ctx.Bot().Me.Username {
 			for _, agentConfig := range *config.BotConfig.Agents {
 				if trigger, ok := agentConfig.TriggerOnReply(); ok {
 					return handleAgentConfig(ctx, agentConfig, agentInvocationTrigger(trigger, agentTriggerReply))
@@ -315,11 +312,8 @@ func registerAgentConfigHandler(bot *Bot) {
 	for _, agentConfig := range *config.BotConfig.Agents {
 		for _, trigger := range agentConfig.Trigger {
 			if trigger.Command != "" {
-				// 创建局部副本以避免闭包捕获循环变量
-				agentConfigCopy := agentConfig
-				triggerCopy := *trigger
-				bot.Handle("/"+triggerCopy.Command, func(ctx Context) error {
-					return handleAgentConfig(ctx, agentConfigCopy, agentInvocationTrigger(&triggerCopy, agentTriggerCommand))
+				bot.Handle("/"+trigger.Command, func(ctx Context) error {
+					return handleAgentConfig(ctx, agentConfig, agentInvocationTrigger(trigger, agentTriggerCommand))
 				})
 			}
 		}
@@ -356,18 +350,15 @@ func initAgentRegexHandlers(agents config.AgentV3Configs) {
 	for _, agentConfig := range agents {
 		for _, trigger := range agentConfig.Trigger {
 			if trigger.Regex != "" {
-				agentConfigCopy := agentConfig
-				triggerCopy := *trigger
 				regexHandlers = append(regexHandlers, struct {
 					Regex *regexp.Regexp
 					Func  func(Context) error
-				}{Regex: regexp.MustCompile(triggerCopy.Regex), Func: func(ctx Context) error {
-					return handleAgentConfig(ctx, agentConfigCopy, agentInvocationTrigger(&triggerCopy, agentTriggerRegex))
+				}{Regex: regexp.MustCompile(trigger.Regex), Func: func(ctx Context) error {
+					return handleAgentConfig(ctx, agentConfig, agentInvocationTrigger(trigger, agentTriggerRegex))
 				}})
 			}
 		}
 	}
-
 }
 
 func loggerMiddleware(next HandlerFunc) HandlerFunc {
@@ -523,9 +514,7 @@ func byeWorldMiddleware(next HandlerFunc) HandlerFunc {
 
 func mcMiddleware(next HandlerFunc) HandlerFunc {
 	if config.BotConfig.McConfig.Mc2Dead <= 0 {
-		return func(ctx Context) error {
-			return next(ctx)
-		}
+		return next
 	}
 
 	return func(ctx Context) error {
@@ -535,8 +524,7 @@ func mcMiddleware(next HandlerFunc) HandlerFunc {
 		}
 
 		m := ctx.Message()
-		// continue with inline query
-		if m == nil && ctx.Query() != nil {
+		if m == nil || isEditedUpdate(ctx) {
 			return next(ctx)
 		}
 

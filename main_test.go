@@ -2,23 +2,46 @@ package main
 
 import (
 	"csust-got/config"
+	"csust-got/log"
+	"os"
+	"path/filepath"
 	"testing"
 
+	"github.com/samber/lo"
+	"github.com/spf13/viper"
 	"github.com/stretchr/testify/require"
 	"go.uber.org/zap"
+	"go.uber.org/zap/zapcore"
+	"go.uber.org/zap/zaptest/observer"
 	. "gopkg.in/telebot.v3"
 )
 
 type mainTestContext struct {
 	Context
-	msg *Message
-	bot *Bot
+	msg    *Message
+	chat   *Chat
+	bot    *Bot
+	update Update
 }
 
 func (m *mainTestContext) Message() *Message { return m.msg }
-func (m *mainTestContext) Chat() *Chat       { return m.msg.Chat }
-func (m *mainTestContext) Sender() *User     { return m.msg.Sender }
-func (m *mainTestContext) Bot() *Bot         { return m.bot }
+func (m *mainTestContext) Chat() *Chat {
+	if m.chat != nil {
+		return m.chat
+	}
+	if m.msg != nil {
+		return m.msg.Chat
+	}
+	return nil
+}
+func (m *mainTestContext) Sender() *User {
+	if m.msg != nil {
+		return m.msg.Sender
+	}
+	return nil
+}
+func (m *mainTestContext) Bot() *Bot      { return m.bot }
+func (m *mainTestContext) Update() Update { return m.update }
 
 func TestIsAllowedMessageCommand(t *testing.T) {
 	tests := []struct {
@@ -177,4 +200,93 @@ func TestShouldStoreMessageIncludesMediaWithoutText(t *testing.T) {
 			require.Equal(t, tt.want, shouldStoreMessage(tt.msg))
 		})
 	}
+}
+
+func TestCustomHandlerReplyToNilSenderDoesNotPanic(t *testing.T) {
+	originalConfig := config.BotConfig
+	originalRegexHandlers := regexHandlers
+	t.Cleanup(func() {
+		config.BotConfig = originalConfig
+		regexHandlers = originalRegexHandlers
+	})
+
+	config.BotConfig = config.NewBotConfig()
+	regexHandlers = nil
+
+	ctx := &mainTestContext{
+		msg: &Message{
+			Text:    "replying to channel post",
+			Chat:    &Chat{ID: 200},
+			Sender:  &User{ID: 100},
+			ReplyTo: &Message{ID: 10},
+		},
+		bot: &Bot{Me: &User{Username: "test_bot"}},
+	}
+
+	require.NotPanics(t, func() {
+		require.NoError(t, customHandler(ctx))
+	})
+}
+
+func TestMcMiddlewareSkipsNilMessageAndEditedUpdates(t *testing.T) {
+	originalConfig := config.BotConfig
+	t.Cleanup(func() { config.BotConfig = originalConfig })
+
+	config.BotConfig = config.NewBotConfig()
+	config.BotConfig.McConfig.Mc2Dead = 3
+
+	called := 0
+	mw := mcMiddleware(func(Context) error {
+		called++
+		return nil
+	})
+
+	require.NoError(t, mw(&mainTestContext{
+		chat: &Chat{ID: -100, Type: ChatSuperGroup},
+		msg:  nil,
+	}))
+	require.Equal(t, 1, called)
+
+	editedMsg := &Message{
+		Chat:     &Chat{ID: -100, Type: ChatSuperGroup},
+		Text:     "edited",
+		LastEdit: 100,
+	}
+	require.NoError(t, mw(&mainTestContext{
+		msg:    editedMsg,
+		update: Update{EditedMessage: editedMsg},
+	}))
+	require.Equal(t, 2, called)
+}
+
+func TestStartupLogsConfigDiagnosticsAfterInitLogger(t *testing.T) {
+	originalConfig, originalGlobal := config.BotConfig, zap.L()
+	t.Cleanup(func() {
+		config.BotConfig = originalConfig
+		zap.ReplaceGlobals(originalGlobal)
+		viper.Reset()
+	})
+	configFile := filepath.Join(t.TempDir(), "config.yaml")
+	require.NoError(t, os.WriteFile(configFile, []byte("token: startup-token\nredis:\n  addr: localhost:6379\nlog:\n  max_size_mbb: 5\nagent_v3:\n  model:\n    prompt_limit: 10\n"), 0o644))
+
+	zap.ReplaceGlobals(zap.NewNop())
+	config.InitConfig(configFile, "BOT_STARTUP_TEST")
+	require.Equal(t, []config.Diagnostic{
+		{Path: "log.max_size_mbb", Kind: config.DiagnosticUnknownKey},
+		{Path: "agent_v3.model.prompt_limit", Kind: config.DiagnosticUnimplementedKey},
+	}, config.Diagnostics())
+
+	log.InitLogger()
+	t.Cleanup(log.Close)
+	core, logs := observer.New(zap.WarnLevel)
+	zap.ReplaceGlobals(zap.L().WithOptions(zap.WrapCore(func(c zapcore.Core) zapcore.Core { return zapcore.NewTee(c, core) })))
+	config.LogDiagnostics()
+
+	paths := func(msg string) []string {
+		return lo.Map(logs.FilterMessage(msg).All(), func(e observer.LoggedEntry, _ int) string {
+			return e.ContextMap()["path"].(string)
+		})
+	}
+	require.Equal(t, []string{"log.max_size_mbb"}, paths("unknown config key"))
+	require.Equal(t, []string{"agent_v3.model.prompt_limit"}, paths("config key is read but not implemented"))
 }
