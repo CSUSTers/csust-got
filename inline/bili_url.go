@@ -15,7 +15,10 @@ import (
 	"go.uber.org/zap"
 )
 
-const b23URL = "b23.tv"
+const (
+	b23URL      = "b23.tv"
+	bili2233URL = "bili2233.cn"
+)
 
 var urlPathPatt = regexp.MustCompile(`(?i)(?:/)(?P<fragment>[^/\s]*)`)
 var biliVideoIdPatt = regexp.MustCompile(`(?i)^((?:av|ep)(?:\d+)|bv(?:[a-zA-Z0-9]+))$`)
@@ -24,6 +27,7 @@ var startWithHttpScheme = regexp.MustCompile(`(?i)^[0-9a-z\-]+://.*`)
 
 var biliDomains = []string{
 	b23URL,
+	bili2233URL,
 	"bilibili.com",
 	"www.bilibili.com",
 	"space.bilibili.com",
@@ -82,11 +86,20 @@ func (c *biliProcessor) clearBiliUrlQuery(u *urlx.ExtraUrl) error {
 	return nil
 }
 
+func isBiliShortURL(domain string) bool {
+	switch strings.ToLower(domain) {
+	case b23URL, bili2233URL:
+		return true
+	default:
+		return false
+	}
+}
+
 func (c *biliProcessor) writeUrl(buf *bytes.Buffer, u *urlx.ExtraUrl) error {
 	ctx, cancel := context.WithTimeout(context.Background(), c.Timeout)
 	defer cancel()
 
-	if strings.ToLower(u.Domain) == b23URL {
+	if isBiliShortURL(u.Domain) {
 		to, err := c.processB23Url(ctx, u)
 		if err != nil {
 			if errors.Is(err, context.DeadlineExceeded) {
@@ -145,7 +158,7 @@ func (c *biliProcessor) processBiliShortenUrl(ctx context.Context, u *urlx.Extra
 
 	client := http.Client{
 		CheckRedirect: func(req *http.Request, via []*http.Request) error {
-			if strings.ToLower(req.URL.Hostname()) != b23URL {
+			if !isBiliShortURL(req.URL.Hostname()) {
 				return http.ErrUseLastResponse
 			}
 			return nil
