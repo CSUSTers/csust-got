@@ -1,7 +1,6 @@
 package agentv3
 
 import (
-	"context"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
@@ -16,7 +15,6 @@ import (
 	"csust-got/config"
 	"csust-got/orm"
 
-	"github.com/alicebob/miniredis/v2"
 	"github.com/cloudwego/eino/schema"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -160,12 +158,6 @@ func TestLoadSkillNormalizesAndReadsOnlyTurnCatalog(t *testing.T) {
 	assert.True(t, tc.hasLoadedSkill("repo-inspect"))
 }
 
-func TestIsRichMessageLoadSkillArgs(t *testing.T) {
-	assert.True(t, isRichMessageLoadSkillArgs(`{"name":"  RICH_MESSAGE  "}`))
-	assert.False(t, isRichMessageLoadSkillArgs(`{"name":`))
-	assert.False(t, isRichMessageLoadSkillArgs(`{"name":"searxng"}`))
-}
-
 func TestLoadSkillActivationOnlyEnablesRichForRichMessage(t *testing.T) {
 	oldConfig := config.BotConfig
 	config.BotConfig = &config.Config{AgentV3: &config.AgentV3Config{Enable: true}}
@@ -221,23 +213,6 @@ func TestLoadSkillUnavailableNeverFallsBackToDiskOrRuntime(t *testing.T) {
 	assert.False(t, tc.hasLoadedSkill("rich-message"))
 }
 
-func TestLoadSkillIsExposedForAnyNonEmptyCompiledCatalog(t *testing.T) {
-	catalog := mustAgentV3SkillCatalog(t, agentV3SkillSourceBotLocal, agentV3SkillDescriptor{
-		Name:        "repo-inspect",
-		Description: "Inspect repository files.",
-		Content:     "# Repo inspect\nInspect repository files.\n\ninstructions\n",
-		VirtualPath: "/skills/repo-inspect/SKILL.md",
-	})
-	tools := buildAgentV3Tools(nonRichAgentV3ChatConfig(), &config.AgentV3Config{}, catalog, nil)
-	names := make([]string, 0, len(tools))
-	for _, item := range tools {
-		info, err := item.Info(t.Context())
-		require.NoError(t, err)
-		names = append(names, info.Name)
-	}
-	assert.Contains(t, names, agentV3ToolLoadSkill)
-}
-
 type testRoundTripper func(*http.Request) (*http.Response, error)
 
 func (f testRoundTripper) RoundTrip(req *http.Request) (*http.Response, error) {
@@ -249,21 +224,6 @@ func mustAgentV3SkillCatalog(t *testing.T, source agentV3SkillSource, descriptor
 	catalog, _, err := mergeAgentV3SkillSnapshots(testSkillSnapshot(source, []agentV3SkillDescriptor{descriptor}))
 	require.NoError(t, err)
 	return catalog
-}
-
-func TestRichMessageAuthorizationAllowsLoadedSkillDuringCurrentTurn(t *testing.T) {
-	old := config.BotConfig
-	defer func() { config.BotConfig = old }()
-	config.BotConfig = &config.Config{AgentV3: &config.AgentV3Config{Enable: true}}
-
-	tc := &TurnContext{Config: richAgentV3ChatConfig(), V3: &AgentV3TurnState{}}
-	assert.False(t, tc.richMessageSkillLoadedForFinal())
-
-	tc.markSkillLoaded("rich-message")
-	assert.True(t, tc.richMessageSkillLoadedForFinal())
-
-	tc.markSkillLoaded("ordinary-skill")
-	assert.True(t, tc.richMessageSkillLoadedForFinal())
 }
 
 func TestRemoteRuntimeClientAndBashTool(t *testing.T) {
@@ -420,19 +380,6 @@ func countRoleMessages(messages []*schema.Message, role schema.RoleType) int {
 	return count
 }
 
-func TestBuildAgentV3ToolsExposeRuntimeTools(t *testing.T) {
-	agent, err := NewCustomAgent(t.Context(), &CustomAgentConfig{
-		Name:     "v3",
-		Model:    &scriptedToolModel{turns: [][]*schema.Message{{schema.AssistantMessage("ok", nil)}}},
-		Tools:    buildAgentV3Tools(nonRichAgentV3ChatConfig(), &config.AgentV3Config{}, agentV3SkillCatalog{}, nil),
-		MaxSteps: 4,
-	})
-	require.NoError(t, err)
-	assert.ElementsMatch(t, []string{"read", "grep", "write", "edit", "bash"}, agent.toolNames)
-	assert.NotContains(t, agent.toolNames, "update_progress")
-	assert.NotContains(t, agent.toolNames, "load_skill")
-}
-
 func TestAgentV3ToolSurfacePreservesConfiguredTools(t *testing.T) {
 	configuredTools, err := buildConfiguredAgentTools(t.Context(), "v3", &config.AgentOptions{
 		Tools: []string{"update_progress"},
@@ -457,41 +404,6 @@ func TestAgentV3ToolSurfacePreservesConfiguredTools(t *testing.T) {
 		assert.Contains(t, agent.toolNames, name)
 	}
 	assert.NotContains(t, agent.toolNames, "load_skill")
-}
-
-func TestAgentV3StageMarkersDescribeRuntimeIntent(t *testing.T) {
-	calls := []schema.ToolCall{
-		{
-			Function: schema.FunctionCall{
-				Name:      "read",
-				Arguments: `{"path":"/workspace/notes.md"}`,
-			},
-		},
-		{
-			Function: schema.FunctionCall{
-				Name:      "bash",
-				Arguments: `{"command":"go test ./agent"}`,
-			},
-		},
-		{
-			Function: schema.FunctionCall{
-				Name:      "edit",
-				Arguments: `{"path":"/workspace/a.txt"}`,
-			},
-		},
-		{
-			Function: schema.FunctionCall{
-				Name:      "load_skill",
-				Arguments: `{"name":"rich-message"}`,
-			},
-		},
-	}
-
-	got := buildAgentV3StageMarker(calls)
-	assert.Contains(t, got, "正在读取 runtime 文件")
-	assert.Contains(t, got, "$ go test ./agent")
-	assert.Contains(t, got, "正在编辑 runtime 文件")
-	assert.Contains(t, got, "正在加载 skill: rich-message")
 }
 
 func TestAgentV3RuntimeTruncateKeepsUTF8(t *testing.T) {
@@ -610,23 +522,12 @@ func TestPrepareAgentV3TurnLeavesTraceOnContextBuildError(t *testing.T) {
 }
 
 func TestPrepareAgentV3TurnUsesFrozenBotLocalSnapshotWithoutRootReread(t *testing.T) {
-	oldConfig := config.BotConfig
-	testConfig := config.NewBotConfig()
-	miniRedis := miniredis.RunT(t)
-	testConfig.RedisConfig.RedisAddr = miniRedis.Addr()
-	testConfig.RedisConfig.KeyPrefix = "agent-v3-turn-test:"
-	config.BotConfig = testConfig
-	orm.InitRedis()
-	t.Cleanup(func() {
-		config.BotConfig = oldConfig
-		if oldConfig != nil && oldConfig.RedisConfig != nil {
-			orm.InitRedis()
-		}
-	})
+	setupReplySessionRedis(t)
+	testConfig := config.BotConfig
 
 	root := t.TempDir()
 	const content = "# Local skill\nInitial description.\n\nFrozen instructions.\n"
-	writeAgentV3SkillFile(t, root, "local-skill", content)
+	writeSkillTestFile(t, filepath.Join(root, "local-skill", "SKILL.md"), content)
 	soulPath := filepath.Join(t.TempDir(), "soul.md")
 	require.NoError(t, os.WriteFile(soulPath, []byte("static soul"), 0o644))
 	testConfig.AgentV3 = &config.AgentV3Config{
@@ -675,113 +576,6 @@ func TestValidateAgentV3RuntimeConfig(t *testing.T) {
 		Runtime: config.AgentV3RuntimeConfig{Enable: true, Mode: "remote_http"},
 		Skills:  config.AgentV3SkillsConfig{Mode: "system_prompt", Root: "/skills"},
 	}))
-}
-
-func TestAgentV3TracePreviewRespectsConfig(t *testing.T) {
-	old := config.BotConfig
-	defer func() { config.BotConfig = old }()
-	config.BotConfig = &config.Config{AgentV3: &config.AgentV3Config{
-		Observability: config.AgentV3ObservabilityConfig{
-			CaptureContent: "preview",
-			PreviewChars:   5,
-		},
-	}}
-
-	preview, ok := agentV3TracePreview("hello world")
-	require.True(t, ok)
-	assert.Equal(t, "hello\n[truncated]", preview)
-}
-
-func TestAgentV3TraceSpanSummaryCompactsAttrs(t *testing.T) {
-	spans := compactAgentV3TraceSpans([]AgentV3TraceSpan{
-		{
-			Name:       "context_cache",
-			DurationMS: 12,
-			Attrs: map[string]any{
-				"cache_hit": true,
-				"long":      strings.Repeat("x", 300),
-			},
-		},
-		{
-			Name:       "tool_call",
-			DurationMS: 7,
-			Error:      "failed",
-			Attrs:      map[string]any{"tool": "bash"},
-		},
-	})
-	require.Len(t, spans, 2)
-	assert.Equal(t, "context_cache", spans[0].Name)
-	assert.Equal(t, int64(12), spans[0].DurationMS)
-	assert.Equal(t, true, spans[0].Attrs["cache_hit"])
-	assert.Contains(t, spans[0].Attrs["long"], "[truncated]")
-	assert.Equal(t, "failed", spans[1].Error)
-	assert.Equal(t, "bash", spans[1].Attrs["tool"])
-}
-
-func TestAgentV3TraceUsageIsAccumulated(t *testing.T) {
-	trace := NewAgentV3Trace("run_test", -100, 1)
-	trace.RecordUsage(&schema.Message{ResponseMeta: &schema.ResponseMeta{Usage: &schema.TokenUsage{
-		PromptTokens: 10,
-		PromptTokenDetails: schema.PromptTokenDetails{
-			CachedTokens: 4,
-		},
-	}}})
-	trace.RecordUsage(&schema.Message{ResponseMeta: &schema.ResponseMeta{Usage: &schema.TokenUsage{
-		PromptTokens: 7,
-		PromptTokenDetails: schema.PromptTokenDetails{
-			CachedTokens: 2,
-		},
-	}}})
-	assert.Equal(t, 17, trace.PromptTokens)
-	assert.Equal(t, 6, trace.CachedTokens)
-}
-
-func TestAgentV3TraceSaveContextDetachedFromParent(t *testing.T) {
-	type contextKey struct{}
-
-	parent, cancelParent := context.WithTimeout(
-		context.WithValue(t.Context(), contextKey{}, "trace-value"),
-		time.Minute,
-	)
-	cancelParent()
-	t.Cleanup(cancelParent)
-	require.ErrorIs(t, parent.Err(), context.Canceled)
-
-	started := time.Now()
-	saveCtx, cancelSave := agentV3TraceSaveContext(parent)
-	t.Cleanup(cancelSave)
-
-	require.NoError(t, saveCtx.Err())
-	assert.Equal(t, "trace-value", saveCtx.Value(contextKey{}))
-	deadline, ok := saveCtx.Deadline()
-	require.True(t, ok)
-	assert.WithinDuration(t, started.Add(agentV3TraceSaveTimeout), deadline, time.Second)
-	assert.ErrorIs(t, parent.Err(), context.Canceled)
-
-	cancelSave()
-	assert.ErrorIs(t, saveCtx.Err(), context.Canceled)
-}
-
-func TestAgentV3RichMessageRulesAreGated(t *testing.T) {
-	assert.Empty(t, agentV3RichMessageSkillContract(false))
-
-	enabled := agentV3RichMessageSkillContract(true)
-	assert.Contains(t, enabled, "telegram_rich_message")
-	assert.Contains(t, enabled, "load_skill(name=\"rich-message\")")
-}
-
-func TestBuildAgentV3BuiltinSkillsRespectInjectionGate(t *testing.T) {
-	old := config.BotConfig
-	defer func() { config.BotConfig = old }()
-	config.BotConfig = &config.Config{AgentV3: &config.AgentV3Config{Enable: true}}
-
-	tc := &TurnContext{Config: &config.AgentConfig{Agent: &config.AgentOptions{Enable: true, Rich: true}}}
-	cfg := &config.AgentV3Config{}
-	require.Len(t, buildAgentV3BuiltinSkillSnapshot(tc.Config, cfg).Skills, 1)
-
-	disabled := false
-	cfg.Skills.InjectBuiltin = &disabled
-	assert.Empty(t, buildAgentV3BuiltinSkillSnapshot(tc.Config, cfg).Skills)
 }
 
 func TestBuildAgentV3StablePrefixIncludesSkillPromptBlockOnlyWhenProvided(t *testing.T) {

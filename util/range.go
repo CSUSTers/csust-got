@@ -1,5 +1,7 @@
 package util
 
+import "cmp"
+
 // IntervalType tags the type of interval/range.
 type IntervalType uint8
 
@@ -21,7 +23,7 @@ const (
 )
 
 // IRange is interface of range.
-type IRange[T Ordered] interface {
+type IRange[T cmp.Ordered] interface {
 	// Cover return if pattern `x` is in range.
 	Cover(x T) bool
 
@@ -30,7 +32,7 @@ type IRange[T Ordered] interface {
 }
 
 // Range is a range.
-type Range[T Ordered] struct {
+type Range[T cmp.Ordered] struct {
 	max T
 	min T
 	t   IntervalType
@@ -47,7 +49,7 @@ func (r Range[T]) IsEmpty() bool {
 	return r.max <= r.min && (r.t != ClosedInterval || r.max != r.min)
 }
 
-type emptyRange[T Ordered] struct{}
+type emptyRange[T cmp.Ordered] struct{}
 
 // Cover always return false.
 func (r emptyRange[T]) Cover(_ T) bool {
@@ -60,12 +62,12 @@ func (r emptyRange[T]) IsEmpty() bool {
 }
 
 // NewEmptyRange return an empty Range[T] object.
-func NewEmptyRange[T Ordered]() IRange[T] {
+func NewEmptyRange[T cmp.Ordered]() IRange[T] {
 	return new(emptyRange[T])
 }
 
 // NewRange returns a Range[T] object.
-func NewRange[T Ordered](min, max T, t IntervalType) IRange[T] {
+func NewRange[T cmp.Ordered](min, max T, t IntervalType) IRange[T] {
 	return &Range[T]{
 		max: max,
 		min: min,
@@ -74,11 +76,11 @@ func NewRange[T Ordered](min, max T, t IntervalType) IRange[T] {
 }
 
 // NewOpenRange returns a Range[T] object with OpenInterval type.
-func NewOpenRange[T Ordered](min, max T) IRange[T] {
+func NewOpenRange[T cmp.Ordered](min, max T) IRange[T] {
 	return NewRange(min, max, OpenInterval)
 }
 
 // NewClosedRange returns a Range[T] object with ClosedInterval type.
-func NewClosedRange[T Ordered](min, max T) IRange[T] {
+func NewClosedRange[T cmp.Ordered](min, max T) IRange[T] {
 	return NewRange(min, max, ClosedInterval)
 }

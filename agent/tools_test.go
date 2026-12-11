@@ -3,7 +3,6 @@ package agentv3
 import (
 	"context"
 	"csust-got/config"
-	"csust-got/log"
 	"csust-got/orm"
 	"encoding/xml"
 	"errors"
@@ -13,7 +12,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/alicebob/miniredis/v2"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	tb "gopkg.in/telebot.v3"
@@ -124,19 +122,7 @@ func TestAnalyzeImageToolSoftFailures(t *testing.T) {
 }
 
 func TestGetContextToolReturnsStoredPhotoMetadataAndMarkdown(t *testing.T) {
-	oldConfig := config.BotConfig
-	testConfig := config.NewBotConfig()
-	miniRedis := miniredis.RunT(t)
-	testConfig.RedisConfig.RedisAddr = miniRedis.Addr()
-	testConfig.RedisConfig.KeyPrefix = "get-context-media:"
-	config.BotConfig = testConfig
-	orm.InitRedis()
-	t.Cleanup(func() {
-		config.BotConfig = oldConfig
-		if oldConfig != nil && oldConfig.RedisConfig != nil {
-			orm.InitRedis()
-		}
-	})
+	setupReplySessionRedis(t)
 
 	chat := &tb.Chat{ID: -100}
 	messages := []*tb.Message{
@@ -165,19 +151,7 @@ func TestGetContextToolReturnsStoredPhotoMetadataAndMarkdown(t *testing.T) {
 }
 
 func TestGetContextToolReturnsLatestEditedContent(t *testing.T) {
-	oldConfig := config.BotConfig
-	testConfig := config.NewBotConfig()
-	miniRedis := miniredis.RunT(t)
-	testConfig.RedisConfig.RedisAddr = miniRedis.Addr()
-	testConfig.RedisConfig.KeyPrefix = "get-context-edited:"
-	config.BotConfig = testConfig
-	orm.InitRedis()
-	t.Cleanup(func() {
-		config.BotConfig = oldConfig
-		if oldConfig != nil && oldConfig.RedisConfig != nil {
-			orm.InitRedis()
-		}
-	})
+	setupReplySessionRedis(t)
 
 	chat := &tb.Chat{ID: -102}
 	now := time.Now().Unix()
@@ -205,19 +179,7 @@ func TestGetContextToolReturnsLatestEditedContent(t *testing.T) {
 }
 
 func TestGetContextToolAdvancedFilters(t *testing.T) {
-	oldConfig := config.BotConfig
-	testConfig := config.NewBotConfig()
-	miniRedis := miniredis.RunT(t)
-	testConfig.RedisConfig.RedisAddr = miniRedis.Addr()
-	testConfig.RedisConfig.KeyPrefix = "get-context-filters:"
-	config.BotConfig = testConfig
-	orm.InitRedis()
-	t.Cleanup(func() {
-		config.BotConfig = oldConfig
-		if oldConfig != nil && oldConfig.RedisConfig != nil {
-			orm.InitRedis()
-		}
-	})
+	setupReplySessionRedis(t)
 
 	chat := &tb.Chat{ID: -101}
 	now := time.Now()
@@ -267,21 +229,8 @@ func TestGetContextToolAdvancedFilters(t *testing.T) {
 }
 
 func TestGetContextToolAdvancedQueryPropagatesRedisError(t *testing.T) {
-	oldConfig := config.BotConfig
-	testConfig := config.NewBotConfig()
-	miniRedis := miniredis.RunT(t)
-	testConfig.RedisConfig.RedisAddr = miniRedis.Addr()
-	testConfig.RedisConfig.KeyPrefix = "get-context-query-error:"
-	config.BotConfig = testConfig
-	log.InitLogger()
-	orm.InitRedis()
+	miniRedis := setupReplySessionRedis(t)
 	miniRedis.Close()
-	t.Cleanup(func() {
-		config.BotConfig = oldConfig
-		if oldConfig != nil && oldConfig.RedisConfig != nil {
-			orm.InitRedis()
-		}
-	})
 
 	ctx := WithTurnContext(t.Context(), &TurnContext{Message: &tb.Message{ID: 10, Chat: &tb.Chat{ID: -100}}})
 	_, err := (&getContextTool{}).InvokableRun(ctx, `{"after_message_id":0}`)

@@ -67,7 +67,7 @@ func prepareAgentV3Turn(ctx context.Context, cc *CompiledAgent, tc *TurnContext,
 	if err := validateAgentV3RuntimeConfig(cfg); err != nil {
 		return nil, err
 	}
-	catalog, _, err := mergeAgentV3SkillSnapshots(cc.AgentV3SkillSources...)
+	catalog, err := cc.resolveAgentV3SkillCatalog()
 	if err != nil {
 		return nil, fmt.Errorf("agent v3 turn skill catalog: %w", err)
 	}
@@ -441,7 +441,7 @@ func buildAgentV3UserMessage(cc *CompiledAgent, tc *TurnContext, history *RichHi
 	dynamic.WriteString("\n</dynamic_suffix>")
 
 	imageRefs := collectAgentV3ImageRefs(tc, history, rawTurns)
-	if tc != nil && tc.V3 != nil {
+	if tc.V3 != nil {
 		tc.V3.ImageRefs = imageRefs
 	}
 	msg := appendAgentV3ImageRefsToUserMessage(buildUserMessage(dynamic.String(), tc, history), dynamic.String(), tc, imageRefs)

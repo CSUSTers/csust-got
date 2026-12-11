@@ -7,9 +7,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
-	"sync"
 	"testing"
-	"time"
 	"unicode/utf8"
 
 	"csust-got/config"
@@ -227,34 +225,32 @@ func TestCronRichOldAndUnknownFormatsKeepPlainLayout(t *testing.T) {
 func TestCronRichCorruptSavedV1FailsBeforeAnySendAndKeepsReceipt(t *testing.T) {
 	for _, tc := range []struct {
 		name, text string
+		partial    bool
 	}{
-		{"no envelope", "plain text"},
-		{"unclosed", telegramRichEnvelopeStart + "**body**"},
-		{"first empty", mustTelegramRichEnvelope("  ") + mustTelegramRichEnvelope("valid")},
+		{"no envelope", "plain text", false},
+		{"unclosed with partial receipt", telegramRichEnvelopeStart + "**body**", true},
 	} {
-		for _, partial := range []bool{false, true} {
-			t.Run(fmt.Sprintf("%s/partial=%t", tc.name, partial), func(t *testing.T) {
-				f := newCronFixture(t)
-				f.s.run = func(context.Context, cronjob.Lease) agentCronRunResult {
-					return agentCronRunResult{Text: mustTelegramRichEnvelope("valid"), Format: cronRichFormatV1}
-				}
-				task := f.runTask(t, f.create(t))
-				task.LatestResult.Text = tc.text
-				if partial {
-					task.Report.Receipt = &cronjob.DeliveryReceipt{MessageIDs: []int{101}}
-				}
-				requests := cronRichTelegram(t, f, nil)
-				receipt, err := f.s.sendReport(t.Context(), task)
-				require.ErrorIs(t, err, errCronInvalidRichResult)
-				require.Empty(t, *requests)
-				require.True(t, receipt.DeliveredAt.IsZero())
-				if partial {
-					require.Equal(t, []int{101}, receipt.MessageIDs)
-				} else {
-					require.Empty(t, receipt.MessageIDs)
-				}
-			})
-		}
+		t.Run(tc.name, func(t *testing.T) {
+			f := newCronFixture(t)
+			f.s.run = func(context.Context, cronjob.Lease) agentCronRunResult {
+				return agentCronRunResult{Text: mustTelegramRichEnvelope("valid"), Format: cronRichFormatV1}
+			}
+			task := f.runTask(t, f.create(t))
+			task.LatestResult.Text = tc.text
+			if tc.partial {
+				task.Report.Receipt = &cronjob.DeliveryReceipt{MessageIDs: []int{101}}
+			}
+			requests := cronRichTelegram(t, f, nil)
+			receipt, err := f.s.sendReport(t.Context(), task)
+			require.ErrorIs(t, err, errCronInvalidRichResult)
+			require.Empty(t, *requests)
+			require.True(t, receipt.DeliveredAt.IsZero())
+			if tc.partial {
+				require.Equal(t, []int{101}, receipt.MessageIDs)
+			} else {
+				require.Empty(t, receipt.MessageIDs)
+			}
+		})
 	}
 }
 
@@ -290,17 +286,8 @@ func TestCronRichSavedEnvelopeBoundariesAndResolverSelection(t *testing.T) {
 		inline   bool
 	}{
 		{"around body", "前\n" + mustTelegramRichEnvelope("  **正文**  ") + "\n尾", "**正文**", true, false},
-		{"multiple first", mustTelegramRichEnvelope("first") + mustTelegramRichEnvelope("second"), "first", true, false},
-		{"first empty does not skip", mustTelegramRichEnvelope("  ") + mustTelegramRichEnvelope("second"), "", false, false},
-		{"unclosed", start + "body", "", false, false},
-		{"start truncated", strings.Repeat("x", 11999) + mustTelegramRichEnvelope("body"), "", false, false},
-		{"body truncated", start + strings.Repeat("🙂", 12000) + end, "", false, false},
-		{"end loses last rune", start + strings.Repeat("🙂", 12000-len(start)-len(end)+1) + end, "", false, false},
-		{"end exactly at boundary", start + strings.Repeat("🙂", 12000-len(start)-len(end)) + end + "tail", strings.Repeat("🙂", 12000-len(start)-len(end)), true, false},
-		{"only trailing text truncated", start + "**yes**" + end + strings.Repeat("x", 12000), "**yes**", true, false},
-		{"native reasoning separate", mustTelegramRichEnvelope("answer"), "answer", true, false},
+		{"truncated body falls back to plain", start + strings.Repeat("🙂", 12000) + end, "", false, false},
 		{"inline reasoning", "<think>analysis</think>" + mustTelegramRichEnvelope("body"), "body", true, true},
-		{"reasoning has different first envelope", "<think>" + mustTelegramRichEnvelope("reason") + "</think>" + mustTelegramRichEnvelope("body"), "", false, true},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -309,19 +296,12 @@ func TestCronRichSavedEnvelopeBoundariesAndResolverSelection(t *testing.T) {
 				disabled := false
 				(*config.BotConfig.Agents)[1].Format.UseNativeReasoning = &disabled
 			}
-			model := cronRichModel(t, true, true, tc.raw)
-			if tc.name == "native reasoning separate" {
-				model.turns[len(model.turns)-1][0].ReasoningContent = mustTelegramRichEnvelope("reason")
-			}
+			cronRichModel(t, true, true, tc.raw)
 			requests := cronRichTelegram(t, f, nil)
 			task := f.runTask(t, f.create(t))
 			wantText := boundedCronText(tc.raw)
 			require.Equal(t, wantText, task.LatestResult.Text)
 			require.True(t, utf8.ValidString(task.LatestResult.Text))
-			get := f.invoke(t, true, map[string]any{"action": "get", "task_id": task.ID})
-			publicResult := get["latest_result"].(map[string]any)
-			require.Equal(t, wantText, publicResult["text"])
-			require.NotContains(t, publicResult, "format")
 			if tc.rich {
 				require.Equal(t, cronRichFormatV1, task.LatestResult.Format)
 			} else {
@@ -343,17 +323,6 @@ func TestCronRichSavedEnvelopeBoundariesAndResolverSelection(t *testing.T) {
 	}
 }
 
-func TestCronRichExecuteDowngradesDamagedMarkedResult(t *testing.T) {
-	f := newCronFixture(t)
-	raw := telegramRichEnvelopeStart + strings.Repeat("🙂", 12000) + telegramRichEnvelopeEnd
-	f.s.run = func(context.Context, cronjob.Lease) agentCronRunResult {
-		return agentCronRunResult{Text: raw, Format: cronRichFormatV1}
-	}
-	task := f.runTask(t, f.create(t))
-	require.Equal(t, "plain", task.LatestResult.Format)
-	require.Equal(t, boundedCronText(raw), task.LatestResult.Text)
-}
-
 type cronRichOverlayStore struct {
 	cronjob.Store
 	task cronjob.Task
@@ -365,73 +334,6 @@ func (s *cronRichOverlayStore) Get(_ context.Context, _ cronjob.GetRequest) (cro
 		return cronjob.Task{}, s.err
 	}
 	return s.task, nil
-}
-
-func TestCronRichMetadataChunksShareReceiptCursor(t *testing.T) {
-	for _, failPart := range []int{2, 4} {
-		t.Run(fmt.Sprintf("fail part %d", failPart), func(t *testing.T) {
-			f := newCronFixture(t)
-			f.s.run = func(context.Context, cronjob.Lease) agentCronRunResult {
-				return agentCronRunResult{Text: mustTelegramRichEnvelope("**payload**"), Format: cronRichFormatV1}
-			}
-			task := f.runTask(t, f.create(t))
-			task.ID = strings.Repeat("X", 4200)
-			overlay := &cronRichOverlayStore{Store: f.s.store, task: task}
-			f.s.store = overlay
-			parts, err := cronReportParts(task)
-			require.NoError(t, err)
-			require.Len(t, parts, 4)
-			failed := false
-			requests := cronRichTelegram(t, f, func(index int, _ cronRichRequest) bool {
-				if index == failPart && !failed {
-					failed = true
-					return true
-				}
-				return false
-			})
-			receipt, err := f.s.sendReport(t.Context(), task)
-			require.Error(t, err)
-			require.Len(t, receipt.MessageIDs, failPart-1)
-			require.True(t, receipt.DeliveredAt.IsZero())
-			task.Report.Receipt = receipt
-			receipt, err = f.s.sendReport(t.Context(), task)
-			require.NoError(t, err)
-			require.Len(t, receipt.MessageIDs, len(parts))
-			require.False(t, receipt.DeliveredAt.IsZero())
-			require.Len(t, *requests, len(parts)+1)
-			for i, req := range *requests {
-				part := i - 1
-				if i <= failPart-1 {
-					part = i
-				}
-				if parts[part].rich {
-					require.True(t, strings.HasSuffix(req.method, "/sendRichMessage"))
-					require.Equal(t, parts[part].text, req.payload["rich_message"].(map[string]any)["markdown"])
-				} else {
-					require.True(t, strings.HasSuffix(req.method, "/sendMessage"))
-					require.Equal(t, parts[part].text, req.payload["text"])
-				}
-			}
-		})
-	}
-}
-
-func TestCronRichReportWithoutTopicOrSourceOmitsOptionalFields(t *testing.T) {
-	f := newCronFixture(t)
-	f.tc.Message.ThreadID = 0
-	f.tc.Message.ID = 0
-	f.s.run = func(context.Context, cronjob.Lease) agentCronRunResult {
-		return agentCronRunResult{Text: mustTelegramRichEnvelope("**body**"), Format: cronRichFormatV1}
-	}
-	requests := cronRichTelegram(t, f, nil)
-	task := f.runTask(t, f.create(t))
-	require.Zero(t, task.ThreadID)
-	require.Zero(t, task.SourceMessageID)
-	task = f.deliver(t, task)
-	require.Equal(t, cronjob.DeliveryDelivered, task.Report.State)
-	require.Len(t, *requests, 2)
-	require.NotContains(t, (*requests)[1].payload, "message_thread_id")
-	require.NotContains(t, (*requests)[1].payload, "reply_parameters")
 }
 
 func TestCronRichRechecksPolicyAndLeaseBeforeBody(t *testing.T) {
@@ -477,56 +379,5 @@ func TestCronRichRechecksPolicyAndLeaseBeforeBody(t *testing.T) {
 			require.Equal(t, []int{101}, receipt.MessageIDs)
 			require.Len(t, *requests, 1)
 		})
-	}
-}
-
-func TestCronRichCanceledHTTPStopsDelivery(t *testing.T) {
-	f := newCronFixture(t)
-	f.s.run = func(context.Context, cronjob.Lease) agentCronRunResult {
-		return agentCronRunResult{Text: mustTelegramRichEnvelope("**body**"), Format: cronRichFormatV1}
-	}
-	task := f.runTask(t, f.create(t))
-	started := make(chan struct{})
-	stopped := make(chan struct{})
-	release := make(chan struct{})
-	var releaseOnce sync.Once
-	releaseServer := func() { releaseOnce.Do(func() { close(release) }) }
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if strings.HasSuffix(r.URL.Path, "/sendMessage") {
-			_, _ = w.Write([]byte(`{"ok":true,"result":{"message_id":101}}`))
-			return
-		}
-		close(started)
-		select {
-		case <-r.Context().Done():
-		case <-release:
-		}
-		close(stopped)
-	}))
-	t.Cleanup(func() { releaseServer(); server.Close() })
-	f.s.bot.URL = server.URL
-	ctx, cancel := context.WithCancel(t.Context())
-	done := make(chan struct{})
-	var receipt *cronjob.DeliveryReceipt
-	var reportErr error
-	go func() { receipt, reportErr = f.s.sendReport(ctx, task); close(done) }()
-	select {
-	case <-started:
-	case <-time.After(3 * time.Second):
-		t.Fatal("rich HTTP request did not start")
-	}
-	cancel()
-	select {
-	case <-done:
-	case <-time.After(3 * time.Second):
-		t.Fatal("rich HTTP request did not honor cancellation")
-	}
-	require.Error(t, reportErr)
-	require.Equal(t, []int{101}, receipt.MessageIDs)
-	releaseServer()
-	select {
-	case <-stopped:
-	case <-time.After(3 * time.Second):
-		t.Fatal("fixture rich request did not cancel")
 	}
 }

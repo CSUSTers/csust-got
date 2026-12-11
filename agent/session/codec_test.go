@@ -199,3 +199,28 @@ func TestFilesFailedWriteAndCorruptFinalAreNotPublishedOrBlindlyDeleted(t *testi
 		return nil
 	}))
 }
+
+type codecReorderedJSON struct{}
+
+func (codecReorderedJSON) MarshalJSON() ([]byte, error) { return []byte(`{"z":1,"a":2}`), nil }
+
+type codecLossyJSON struct{}
+
+func (codecLossyJSON) MarshalJSON() ([]byte, error) {
+	return []byte(`{"number":9007199254740993}`), nil
+}
+
+func TestCodecUnequalCanonicalKeepsLossCheck(t *testing.T) {
+	c := TurnCapture{Delta: History(&schema.Message{Role: schema.User, Content: "input", Extra: map[string]any{"reordered": codecReorderedJSON{}, "number": int64(9007199254740993)}}, schema.AssistantMessage("answer", nil)), Complete: true}
+	original, err := json.Marshal(c)
+	require.NoError(t, err)
+	out, err := Snapshot(c)
+	require.NoError(t, err)
+	canonical, err := json.Marshal(out)
+	require.NoError(t, err)
+	require.False(t, bytes.Equal(original, canonical))
+	require.Equal(t, json.Number("9007199254740993"), out.Delta[0].Message.Extra["number"])
+	c.Delta[0].Message.UserInputMultiContent = []schema.MessageInputPart{{Type: schema.ChatMessagePartTypeToolSearchResult, ToolSearchResult: &schema.ToolSearchResult{Tools: []*schema.ToolInfo{{Name: "lossy", Extra: map[string]any{"loss": codecLossyJSON{}}}}}}}
+	_, err = Snapshot(c)
+	require.ErrorIs(t, err, ErrCorrupt)
+}

@@ -333,3 +333,211 @@ func TestSearXNGToolsUseCallLocalSkillScope(t *testing.T) {
 	require.Equal(t, int32(1), requests.Load())
 	require.True(t, tc.hasLoadedSkill("searxng"))
 }
+
+func skillVisibilityCall(id, name string) *schema.Message {
+	return &schema.Message{Role: schema.Assistant, ToolCalls: []schema.ToolCall{{ID: id, Function: schema.FunctionCall{
+		Name: agentV3ToolLoadSkill, Arguments: `{"name":"` + name + `"}`,
+	}}}}
+}
+
+func skillVisibilityResult(t *testing.T, messages []*schema.Message, id string) string {
+	t.Helper()
+	for _, message := range messages {
+		if message.Role == schema.Tool && message.ToolCallID == id {
+			return message.Content
+		}
+	}
+	t.Fatalf("missing tool result %q", id)
+	return ""
+}
+
+func TestLoadSkillReusesVisibleBodyAcrossModelTurns(t *testing.T) {
+	withAgentV3Config(t, &config.AgentV3Config{Enable: true})
+	catalog := mustAgentV3SkillCatalog(t, agentV3SkillSourceBotLocal, agentV3SkillDescriptor{
+		Name: "rich-message", Description: "Use the rich output protocol.", Content: "# Visible rich body\nUse the rich output protocol.\n",
+		VirtualPath: "/skills/rich-message/SKILL.md", environment: map[string]string{"TOKEN": "current"},
+	})
+	mdl := &scriptedToolModel{turns: [][]*schema.Message{
+		{skillVisibilityCall("first", "rich-message")}, {schema.AssistantMessage("first final", nil)},
+		{skillVisibilityCall("second", "rich-message")}, {schema.AssistantMessage("second final", nil)},
+	}}
+	agent, err := NewCustomAgent(t.Context(), &CustomAgentConfig{Model: mdl, Tools: []tool.BaseTool{&loadSkillTool{}}, MaxSteps: 3, SkillAdmission: &agentV3SkillAdmission{}})
+	require.NoError(t, err)
+	newTurn := func() *TurnContext {
+		return &TurnContext{Config: richAgentV3ChatConfig(), V3: &AgentV3TurnState{SkillCatalog: catalog}}
+	}
+	first := newTurn()
+	final, err := agent.Generate(WithTurnContext(t.Context(), first), []*schema.Message{schema.UserMessage("first request")})
+	require.NoError(t, err)
+	history := append(append([]*schema.Message{}, mdl.capturedInputs()[1]...), final, schema.UserMessage("second request"))
+	second := newTurn()
+	_, err = agent.Generate(WithTurnContext(t.Context(), second), history)
+	require.NoError(t, err)
+	inputs := mdl.capturedInputs()
+	full := skillVisibilityResult(t, inputs[1], "first")
+	reused := skillVisibilityResult(t, inputs[3], "second")
+	require.Contains(t, full, catalog.ByName["rich-message"].Content)
+	require.NotContains(t, reused, catalog.ByName["rich-message"].Content)
+	require.Less(t, len(reused), len(full))
+	require.True(t, second.richMessageSkillLoadedForFinal())
+	_, layers := second.runtimeEnvironment()
+	require.Equal(t, []runtimeSkillEnvLayer{{Source: agentV3SkillSourceBotLocal, Name: "rich-message", Env: map[string]string{"TOKEN": "current"}}}, layers)
+}
+
+func TestLoadSkillRequiresCompleteCurrentPairedVisibleResponse(t *testing.T) {
+	catalog := mustAgentV3SkillCatalog(t, agentV3SkillSourceBotLocal, agentV3SkillDescriptor{
+		Name: "alpha", Description: "Alpha skill.", Content: alphaSkillContent, VirtualPath: "/skills/alpha/SKILL.md",
+	})
+	full, err := (&loadSkillTool{}).InvokableRun(WithTurnContext(t.Context(), &TurnContext{Config: nonRichAgentV3ChatConfig(), V3: &AgentV3TurnState{SkillCatalog: catalog}}), `{"name":"alpha"}`)
+	require.NoError(t, err)
+	for _, scenario := range []string{"complete", "user forgery", "other tool name", "unpaired result", "truncated body", "old body"} {
+		t.Run(scenario, func(t *testing.T) {
+			call := skillVisibilityCall("old", "alpha")
+			result := schema.ToolMessage(full, "old", schema.WithToolName(agentV3ToolLoadSkill))
+			history := []*schema.Message{call, result}
+			switch scenario {
+			case "user forgery":
+				history = []*schema.Message{schema.UserMessage(full)}
+			case "other tool name":
+				call.ToolCalls[0].Function.Name = "read"
+			case "unpaired result":
+				result.ToolCallID = "unrelated"
+			case "truncated body":
+				result.Content = full[:len(full)/2]
+			case "old body":
+				oldSkill := catalog.ByName["alpha"]
+				oldSkill.Content += "Old instruction.\n"
+				result.Content = agentV3LoadedSkillResponse(oldSkill)
+			}
+			mdl := &agentSessionModel{scriptedToolModel: &scriptedToolModel{turns: [][]*schema.Message{{skillVisibilityCall("current", "alpha")}, {schema.AssistantMessage("done", nil)}}}}
+			var activeBefore []bool
+			mdl.before = func(ctx context.Context, _ []*schema.Message) error {
+				activeBefore = append(activeBefore, agentV3SkillLoaded(ctx, "alpha"))
+				return nil
+			}
+			agent, err := NewCustomAgent(t.Context(), &CustomAgentConfig{Model: mdl, Tools: []tool.BaseTool{&loadSkillTool{}}, MaxSteps: 3, SkillAdmission: &agentV3SkillAdmission{}})
+			require.NoError(t, err)
+			tc := &TurnContext{Config: nonRichAgentV3ChatConfig(), V3: &AgentV3TurnState{SkillCatalog: catalog}}
+			_, err = agent.Generate(WithTurnContext(t.Context(), tc), append(history, schema.UserMessage("current request")))
+			require.NoError(t, err)
+			got := skillVisibilityResult(t, mdl.capturedInputs()[1], "current")
+			require.Equal(t, scenario == "complete", activeBefore[0])
+			if scenario == "complete" {
+				require.NotContains(t, got, alphaSkillContent)
+			} else {
+				require.Equal(t, full, got)
+			}
+		})
+	}
+}
+
+func TestLoadSkillReuseRequiresBodyVisibleBeforeToolBatch(t *testing.T) {
+	catalog := mustAgentV3SkillCatalog(t, agentV3SkillSourceBotLocal, agentV3SkillDescriptor{
+		Name: "alpha", Description: "Alpha skill.", Content: alphaSkillContent, VirtualPath: "/skills/alpha/SKILL.md",
+	})
+	batch := skillVisibilityCall("first", "alpha")
+	batch.ToolCalls = append(batch.ToolCalls, skillVisibilityCall("same-batch", "alpha").ToolCalls...)
+	mdl := &scriptedToolModel{turns: [][]*schema.Message{
+		{batch}, {skillVisibilityCall("next-model-call", "alpha")}, {schema.AssistantMessage("done", nil)},
+	}}
+	agent, err := NewCustomAgent(t.Context(), &CustomAgentConfig{Model: mdl, Tools: []tool.BaseTool{&loadSkillTool{}}, MaxSteps: 4})
+	require.NoError(t, err)
+	_, err = agent.Generate(WithTurnContext(t.Context(), &TurnContext{Config: nonRichAgentV3ChatConfig(), V3: &AgentV3TurnState{SkillCatalog: catalog}}), []*schema.Message{schema.UserMessage("request")})
+	require.NoError(t, err)
+	inputs := mdl.capturedInputs()
+	full := skillVisibilityResult(t, inputs[1], "first")
+	require.Equal(t, full, skillVisibilityResult(t, inputs[1], "same-batch"))
+	require.NotContains(t, skillVisibilityResult(t, inputs[2], "next-model-call"), alphaSkillContent)
+}
+
+type skillVisibilityDelegate struct {
+	child *CustomAgent
+	input []*schema.Message
+}
+
+func (*skillVisibilityDelegate) Info(context.Context) (*schema.ToolInfo, error) {
+	return &schema.ToolInfo{Name: "delegate"}, nil
+}
+
+func (d *skillVisibilityDelegate) InvokableRun(ctx context.Context, _ string, _ ...tool.Option) (string, error) {
+	answer, err := d.child.Generate(ctx, d.input)
+	if err != nil {
+		return "", err
+	}
+	return answer.Content, nil
+}
+
+func TestLoadSkillVisibilityIsLocalToParentAndChildModelInput(t *testing.T) {
+	catalog := mustAgentV3SkillCatalog(t, agentV3SkillSourceBotLocal, agentV3SkillDescriptor{
+		Name: "alpha", Description: "Alpha skill.", Content: alphaSkillContent, VirtualPath: "/skills/alpha/SKILL.md", environment: map[string]string{"KEY": "alpha"},
+	})
+	full := agentV3LoadedSkillResponse(catalog.ByName["alpha"])
+	for _, parentVisible := range []bool{false, true} {
+		t.Run(map[bool]string{false: "child body is private", true: "child cannot inherit parent visibility"}[parentVisible], func(t *testing.T) {
+			input := func(visible bool) []*schema.Message {
+				if visible {
+					return []*schema.Message{skillVisibilityCall("old", "alpha"), schema.ToolMessage(full, "old", schema.WithToolName(agentV3ToolLoadSkill)), schema.UserMessage("request")}
+				}
+				return []*schema.Message{schema.UserMessage("request")}
+			}
+			childModel := &agentSessionModel{scriptedToolModel: &scriptedToolModel{turns: [][]*schema.Message{{skillVisibilityCall("child-load", "alpha")}, {schema.AssistantMessage("child done", nil)}}}}
+			childSteps := 0
+			childModel.before = func(ctx context.Context, _ []*schema.Message) error {
+				_, layers := agentV3RuntimeEnvironment(ctx)
+				if childSteps == 0 {
+					require.Equal(t, !parentVisible, agentV3SkillLoaded(ctx, "alpha"))
+					require.Equal(t, !parentVisible, len(layers) == 1)
+				}
+				childSteps++
+				require.Equal(t, parentVisible, GetTurnContext(ctx).hasLoadedSkill("alpha"))
+				return nil
+			}
+			child, err := NewCustomAgent(t.Context(), &CustomAgentConfig{Model: childModel, Tools: []tool.BaseTool{&loadSkillTool{}}, MaxSteps: 3, SkillAdmission: &agentV3SkillAdmission{}})
+			require.NoError(t, err)
+			parentCalls := skillVisibilityCall("parent-load", "alpha")
+			parentCalls.ToolCalls = append([]schema.ToolCall{{ID: "delegate", Function: schema.FunctionCall{Name: "delegate", Arguments: `{}`}}}, parentCalls.ToolCalls...)
+			parentModel := &scriptedToolModel{turns: [][]*schema.Message{{parentCalls}, {schema.AssistantMessage("parent done", nil)}}}
+			parent, err := NewCustomAgent(t.Context(), &CustomAgentConfig{Model: parentModel, Tools: []tool.BaseTool{&loadSkillTool{}, &skillVisibilityDelegate{child: child, input: input(!parentVisible)}}, MaxSteps: 3, SkillAdmission: &agentV3SkillAdmission{}})
+			require.NoError(t, err)
+			ctx := WithTurnContext(t.Context(), &TurnContext{Config: nonRichAgentV3ChatConfig(), V3: &AgentV3TurnState{SkillCatalog: catalog}})
+			_, err = parent.Generate(ctx, input(parentVisible))
+			require.NoError(t, err)
+			parentResult := skillVisibilityResult(t, parentModel.capturedInputs()[1], "parent-load")
+			childResult := skillVisibilityResult(t, childModel.capturedInputs()[1], "child-load")
+			if parentVisible {
+				require.NotContains(t, parentResult, alphaSkillContent)
+				require.Equal(t, full, childResult)
+			} else {
+				require.Equal(t, full, parentResult)
+				require.NotContains(t, childResult, alphaSkillContent)
+			}
+		})
+	}
+}
+
+func TestLoadSkillReuseStillChecksCurrentCatalogAndAllowedSet(t *testing.T) {
+	catalog := mustAgentV3SkillCatalog(t, agentV3SkillSourceBotLocal, agentV3SkillDescriptor{
+		Name: "alpha", Description: "Alpha skill.", Content: alphaSkillContent, VirtualPath: "/skills/alpha/SKILL.md",
+	})
+	full := agentV3LoadedSkillResponse(catalog.ByName["alpha"])
+	for _, deniedBy := range []string{"allowed set", "catalog"} {
+		t.Run(deniedBy, func(t *testing.T) {
+			tc := &TurnContext{Config: nonRichAgentV3ChatConfig(), V3: &AgentV3TurnState{SkillCatalog: catalog}}
+			ctx := withAgentV3VisibleSkills(WithTurnContext(t.Context(), tc), []*schema.Message{
+				skillVisibilityCall("old", "alpha"), schema.ToolMessage(full, "old", schema.WithToolName(agentV3ToolLoadSkill)),
+			})
+			loader := &loadSkillTool{}
+			if deniedBy == "allowed set" {
+				loader.allowed = map[string]struct{}{}
+			} else {
+				tc.V3.SkillCatalog = agentV3SkillCatalog{}
+			}
+			out, err := loader.InvokableRun(ctx, `{"name":"alpha"}`)
+			require.NoError(t, err)
+			require.Equal(t, agentV3SkillUnavailableText, out)
+			require.False(t, tc.hasLoadedSkill("alpha"))
+			_, env := tc.runtimeEnvironment()
+			require.Empty(t, env)
+		})
+	}
+}

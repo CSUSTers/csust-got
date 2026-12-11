@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"image"
 	"image/png"
@@ -11,6 +12,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -20,6 +22,8 @@ import (
 	"csust-got/config"
 
 	"github.com/stretchr/testify/require"
+	"go.uber.org/zap"
+	"go.uber.org/zap/zapcore"
 	tb "gopkg.in/telebot.v3"
 )
 
@@ -293,4 +297,149 @@ func photoDownloaderImage(t *testing.T) []byte {
 	var data bytes.Buffer
 	require.NoError(t, png.Encode(&data, image.NewNRGBA(image.Rect(0, 0, 2, 2))))
 	return data.Bytes()
+}
+
+func TestPhotoContextIOAndSanitizedErrors(t *testing.T) {
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	var buf [16]byte
+	n, err := (photoContextReader{ctx: ctx, reader: bytes.NewReader([]byte("unread"))}).Read(buf[:])
+	require.Zero(t, n)
+	require.ErrorIs(t, err, context.Canceled)
+	var out bytes.Buffer
+	n, err = (photoContextWriter{ctx: ctx, writer: &out}).Write([]byte("unwritten"))
+	require.Zero(t, n)
+	require.ErrorIs(t, err, context.Canceled)
+	require.Empty(t, out.Bytes())
+
+	const token = "PRIVATE_TOKEN_NESTED_CANCELLATION"
+	bot := &tb.Bot{Token: token, URL: "https://private-telegram.invalid"}
+	for _, cause := range []error{context.Canceled, context.DeadlineExceeded} {
+		requestErr := &url.Error{Op: "Post", URL: bot.URL + "/bot" + token + "/getFile", Err: fmt.Errorf("fixture: %w", cause)}
+		safeErr := fmt.Errorf("photo lookup: %w", safeTelegramPhotoError(requestErr, bot))
+		require.ErrorIs(t, safeErr, cause)
+		require.NotContains(t, safeErr.Error(), token)
+		require.NotContains(t, safeErr.Error(), bot.URL)
+		var exposed *url.Error
+		require.False(t, errors.As(safeErr, &exposed))
+	}
+}
+
+func TestPhotoContextErrorDoesNotExposeCredentialsOrResponseBody(t *testing.T) {
+	for _, failure := range []string{"lookup API echo", "download status", "download malformed HTTP"} {
+		t.Run(failure, func(t *testing.T) {
+			setupPhotoDownloaderConfig(t)
+			const token = "PRIVATE_TOKEN_MEDIA_ERROR_BOUNDARY"
+			const rawBody = "RAW_RESPONSE_BODY_MUST_NOT_BE_LOGGED"
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if strings.HasSuffix(r.URL.Path, "/getFile") && strings.HasPrefix(failure, "download") {
+					_, _ = w.Write([]byte(`{"ok":true,"result":{"file_id":"photo","file_path":"photo.jpg"}}`))
+					return
+				}
+				if failure == "lookup API echo" {
+					_ = json.NewEncoder(w).Encode(map[string]any{"ok": false, "error_code": 400, "description": `{"token":"` + token + `","body":"` + rawBody + `"}`})
+					return
+				}
+				if failure == "download status" {
+					w.WriteHeader(http.StatusServiceUnavailable)
+					_, _ = w.Write([]byte(token + " " + rawBody))
+					return
+				}
+				conn, rw, err := w.(http.Hijacker).Hijack()
+				if err != nil {
+					return
+				}
+				defer conn.Close()
+				_, _ = rw.WriteString("INVALID_HTTP_" + token + "_" + rawBody + "\r\n\r\n")
+				_ = rw.Flush()
+			}))
+			defer server.Close()
+			bot, err := tb.NewBot(tb.Settings{Offline: true, Token: token, URL: server.URL})
+			require.NoError(t, err)
+			_, err = encodePhotoForLLM(&TurnContext{Bot: bot, V3: &AgentV3TurnState{renderCtx: t.Context()}}, &tb.Photo{File: tb.File{FileID: "photo"}})
+			require.Error(t, err)
+			var logOutput bytes.Buffer
+			zap.New(zapcore.NewCore(zapcore.NewJSONEncoder(zap.NewProductionEncoderConfig()), zapcore.AddSync(&logOutput), zap.DebugLevel)).Warn("photo failed", zap.Error(err))
+			for _, text := range []string{err.Error(), fmt.Sprintf("%+v", err), logOutput.String()} {
+				require.NotContains(t, text, token)
+				require.NotContains(t, text, server.URL)
+				require.NotContains(t, text, rawBody)
+			}
+		})
+	}
+}
+
+func photoDownloaderLifecycleCounts() (cached, retired, references int) {
+	telegramPhotoDownloaders.mu.Lock()
+	defer telegramPhotoDownloaders.mu.Unlock()
+	cached, retired = len(telegramPhotoDownloaders.entries), len(telegramPhotoDownloaders.retired)
+	for entry := range telegramPhotoDownloaders.retired {
+		references += entry.inUse
+	}
+	for _, entry := range telegramPhotoDownloaders.entries {
+		references += entry.inUse
+	}
+	return
+}
+
+func TestPhotoDownloaderRetirementDefersCloseUntilLastRelease(t *testing.T) {
+	for _, cancelCall := range []bool{false, true} {
+		t.Run(fmt.Sprintf("cancel=%t", cancelCall), func(t *testing.T) {
+			setupPhotoDownloaderConfig(t)
+			imageData := photoDownloaderImage(t)
+			started, release := make(chan struct{}), make(chan struct{})
+			var releaseOnce sync.Once
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if strings.HasSuffix(r.URL.Path, "/getFile") {
+					_, _ = io.Copy(io.Discard, r.Body)
+					close(started)
+					select {
+					case <-release:
+					case <-r.Context().Done():
+						return
+					}
+					_, _ = w.Write([]byte(`{"ok":true,"result":{"file_id":"photo","file_path":"photo.png"}}`))
+					return
+				}
+				_, _ = w.Write(imageData)
+			}))
+			t.Cleanup(server.Close)
+			ctx, cancel := context.WithCancel(t.Context())
+			done := make(chan error, 1)
+			workerDone := make(chan struct{})
+			t.Cleanup(func() {
+				cancel()
+				releaseOnce.Do(func() { close(release) })
+				<-workerDone
+			})
+			go func() {
+				defer close(workerDone)
+				_, err := encodePhotoForLLM(&TurnContext{Bot: &tb.Bot{Token: "retired-token", URL: server.URL}, V3: &AgentV3TurnState{renderCtx: ctx}}, &tb.Photo{File: tb.File{FileID: "photo"}})
+				done <- err
+			}()
+			select {
+			case <-started:
+			case err := <-done:
+				t.Fatalf("download ended before reaching handler: %v", err)
+			}
+			closeTelegramPhotoDownloaders()
+			telegramPhotoDownloaders.mu.Lock()
+			require.Len(t, telegramPhotoDownloaders.retired, 1)
+			telegramPhotoDownloaders.mu.Unlock()
+			if cancelCall {
+				cancel()
+			} else {
+				releaseOnce.Do(func() { close(release) })
+			}
+			err := <-done
+			if cancelCall {
+				require.ErrorIs(t, err, context.Canceled)
+			} else {
+				require.NoError(t, err)
+			}
+			telegramPhotoDownloaders.mu.Lock()
+			require.Empty(t, telegramPhotoDownloaders.retired)
+			telegramPhotoDownloaders.mu.Unlock()
+		})
+	}
 }

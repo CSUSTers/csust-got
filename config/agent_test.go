@@ -360,24 +360,18 @@ func validAgentV3SearXNGConfig() AgentV3SearXNGConfig {
 	}
 }
 
-func TestAgentV3RuntimeFetchDefaultsDisabled(t *testing.T) {
+func TestAgentV3RuntimeFetchEnabled(t *testing.T) {
 	var nilConfig *AgentV3Config
 	assert.False(t, nilConfig.RuntimeFetchEnabled())
 
-	omitted := &AgentV3Config{}
-	assert.False(t, omitted.RuntimeFetchEnabled())
-	omitted.checkConfig()
-	assert.False(t, omitted.RuntimeFetchEnabled())
-}
-
-func TestAgentV3RuntimeFetchRequiresExplicitTrue(t *testing.T) {
 	cfg := &AgentV3Config{}
-
-	disabled := false
-	cfg.Runtime.FetchEnabled = &disabled
+	assert.False(t, cfg.RuntimeFetchEnabled())
+	cfg.checkConfig()
 	assert.False(t, cfg.RuntimeFetchEnabled())
 
-	enabled := true
+	disabled, enabled := false, true
+	cfg.Runtime.FetchEnabled = &disabled
+	assert.False(t, cfg.RuntimeFetchEnabled())
 	cfg.Runtime.FetchEnabled = &enabled
 	assert.True(t, cfg.RuntimeFetchEnabled())
 }

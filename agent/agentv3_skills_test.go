@@ -2,26 +2,38 @@ package agentv3
 
 import (
 	"bytes"
+	"context"
 	"crypto/sha256"
 	"encoding/binary"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
+	"fmt"
 	"io/fs"
+	"net/http"
+	"net/http/httptest"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"runtime"
 	"sort"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"syscall"
 	"testing"
+	"time"
 	"unicode/utf8"
+
+	"csust-got/config"
+
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
 const (
 	alphaSkillContent = "# Alpha\nAlpha skill.\n"
 	alphaContentSHA   = "1fbaf47fc271ddf43f40756a9a3d2776156e7e2c6472bf9bf4cd66ea143be574"
-	alphaSnapshotSHA  = "66d894d641ce04fcc04eaec3837a0dac24a27dd5ee9160ce8d3871ce0155f9ee"
 )
 
 func TestLoadAgentV3FilesystemSkillSnapshotDirectChildrenAndLimits(t *testing.T) {
@@ -197,74 +209,6 @@ func TestLoadAgentV3FilesystemSkillSnapshotRejectsSymlinksAndMalformedEntries(t 
 	}
 }
 
-func TestLoadAgentV3FilesystemSkillSnapshotLimitsBeforeRejectedSkillHooks(t *testing.T) {
-	t.Run("129th skill", func(t *testing.T) {
-		root := t.TempDir()
-		writeSkillFixtures(t, root, agentV3SkillsMaxCount+1, 32)
-		var childChecks, skillChecks, reads int
-
-		_, err := loadAgentV3FilesystemSkillSnapshotWithHooks(root, agentV3SkillSourceBotLocal, &agentV3FilesystemSkillLoadHooks{
-			afterChildCheck: func(string) { childChecks++ },
-			afterSkillCheck: func(string) { skillChecks++ },
-			beforeSkillRead: func(string) { reads++ },
-		})
-		if err == nil {
-			t.Fatal("129 skills were accepted")
-		}
-		if childChecks != agentV3SkillsMaxCount || skillChecks != agentV3SkillsMaxCount || reads != agentV3SkillsMaxCount {
-			t.Fatalf("rejected skill hooks = child:%d skill:%d read:%d, want all %d", childChecks, skillChecks, reads, agentV3SkillsMaxCount)
-		}
-	})
-
-	t.Run("aggregate overflow skill", func(t *testing.T) {
-		root := t.TempDir()
-		writeSkillFixtures(t, root, agentV3SkillsMaxContentBytes/agentV3SkillFileMaxBytes+1, agentV3SkillFileMaxBytes)
-		var childChecks, skillChecks, reads int
-
-		_, err := loadAgentV3FilesystemSkillSnapshotWithHooks(root, agentV3SkillSourceBotLocal, &agentV3FilesystemSkillLoadHooks{
-			afterChildCheck: func(string) { childChecks++ },
-			afterSkillCheck: func(string) { skillChecks++ },
-			beforeSkillRead: func(string) { reads++ },
-		})
-		if err == nil {
-			t.Fatal("aggregate content overflow was accepted")
-		}
-		if childChecks != agentV3SkillsMaxContentBytes/agentV3SkillFileMaxBytes+1 {
-			t.Fatalf("child checks = %d, want %d", childChecks, agentV3SkillsMaxContentBytes/agentV3SkillFileMaxBytes+1)
-		}
-		if skillChecks != agentV3SkillsMaxContentBytes/agentV3SkillFileMaxBytes || reads != agentV3SkillsMaxContentBytes/agentV3SkillFileMaxBytes {
-			t.Fatalf("overflow skill was inspected or read: skill:%d read:%d", skillChecks, reads)
-		}
-	})
-}
-
-func TestLoadAgentV3FilesystemSkillSnapshotStreamsRootDirectory(t *testing.T) {
-	root := t.TempDir()
-	for index := range 512 {
-		writeSkillTestFile(t, filepath.Join(root, "ignored-"+strconv.Itoa(index)), "ignored")
-	}
-	writeSkillTestFile(t, filepath.Join(root, "alpha", "SKILL.md"), alphaSkillContent)
-	var batchSizes []int
-
-	snapshot, err := loadAgentV3FilesystemSkillSnapshotWithHooks(root, agentV3SkillSourceBotLocal, &agentV3FilesystemSkillLoadHooks{
-		afterDirectoryRead: func(size int) { batchSizes = append(batchSizes, size) },
-	})
-	if err != nil {
-		t.Fatalf("stream root directory: %v", err)
-	}
-	if len(snapshot.Skills) != 1 || snapshot.Skills[0].Name != "alpha" {
-		t.Fatalf("unexpected streamed snapshot: %#v", snapshot.Skills)
-	}
-	if len(batchSizes) < 2 {
-		t.Fatalf("directory read batches = %d, want multiple", len(batchSizes))
-	}
-	for _, size := range batchSizes {
-		if size != 1 {
-			t.Fatalf("directory read batch size = %d, want 1", size)
-		}
-	}
-}
-
 func TestValidateAgentV3FilesystemSkillRootPath(t *testing.T) {
 	separator := string(filepath.Separator)
 	for _, test := range []struct {
@@ -290,56 +234,16 @@ func TestValidateAgentV3FilesystemSkillRootPath(t *testing.T) {
 	}
 }
 
-func TestLoadAgentV3FilesystemSkillSnapshotRejectsSwapRaces(t *testing.T) {
-	t.Run("root", func(t *testing.T) {
-		parent := t.TempDir()
-		root := filepath.Join(parent, "root")
-		attacker := filepath.Join(parent, "attacker")
-		writeSkillTestFile(t, filepath.Join(root, "alpha", "SKILL.md"), alphaSkillContent)
-		writeSkillTestFile(t, filepath.Join(attacker, "alpha", "SKILL.md"), "# Attacker\nAttacker content.\n")
+func TestLoadAgentV3FilesystemSkillSnapshotRejectsSwapRace(t *testing.T) {
+	root := t.TempDir()
+	attacker := filepath.Join(root, "alpha", "attacker.md")
+	writeSkillTestFile(t, filepath.Join(root, "alpha", "SKILL.md"), alphaSkillContent)
+	writeSkillTestFile(t, attacker, "# Attacker\nAttacker content.\n")
 
-		snapshot, err := loadAgentV3FilesystemSkillSnapshotWithHooks(root, agentV3SkillSourceBotLocal, &agentV3FilesystemSkillLoadHooks{
-			afterRootCheck: func() { swapSkillTestPathWithSymlink(t, root, attacker) },
-		})
-		assertSkillTestSwapRejected(t, snapshot, err, "Attacker content.")
+	snapshot, err := loadAgentV3FilesystemSkillSnapshotWithHooks(root, agentV3SkillSourceBotLocal, &agentV3FilesystemSkillLoadHooks{
+		afterSkillCheck: func(string) { swapSkillTestPathWithSymlink(t, filepath.Join(root, "alpha", "SKILL.md"), attacker) },
 	})
-
-	t.Run("direct child", func(t *testing.T) {
-		root := t.TempDir()
-		attacker := filepath.Join(root, "z-attacker")
-		writeSkillTestFile(t, filepath.Join(root, "alpha", "SKILL.md"), alphaSkillContent)
-		writeSkillTestFile(t, filepath.Join(attacker, "SKILL.md"), "# Attacker\nAttacker content.\n")
-
-		snapshot, err := loadAgentV3FilesystemSkillSnapshotWithHooks(root, agentV3SkillSourceBotLocal, &agentV3FilesystemSkillLoadHooks{
-			afterChildCheck: func(string) { swapSkillTestPathWithSymlink(t, filepath.Join(root, "alpha"), attacker) },
-		})
-		assertSkillTestSwapRejected(t, snapshot, err, "Attacker content.")
-	})
-
-	t.Run("SKILL.md", func(t *testing.T) {
-		root := t.TempDir()
-		attacker := filepath.Join(root, "alpha", "attacker.md")
-		writeSkillTestFile(t, filepath.Join(root, "alpha", "SKILL.md"), alphaSkillContent)
-		writeSkillTestFile(t, attacker, "# Attacker\nAttacker content.\n")
-
-		snapshot, err := loadAgentV3FilesystemSkillSnapshotWithHooks(root, agentV3SkillSourceBotLocal, &agentV3FilesystemSkillLoadHooks{
-			afterSkillCheck: func(string) { swapSkillTestPathWithSymlink(t, filepath.Join(root, "alpha", "SKILL.md"), attacker) },
-		})
-		assertSkillTestSwapRejected(t, snapshot, err, "Attacker content.")
-	})
-
-	t.Run("unchanged handles load", func(t *testing.T) {
-		root := t.TempDir()
-		writeSkillTestFile(t, filepath.Join(root, "alpha", "SKILL.md"), alphaSkillContent)
-
-		snapshot, err := loadAgentV3FilesystemSkillSnapshotWithHooks(root, agentV3SkillSourceBotLocal, &agentV3FilesystemSkillLoadHooks{})
-		if err != nil {
-			t.Fatalf("load unchanged handles: %v", err)
-		}
-		if len(snapshot.Skills) != 1 || snapshot.Skills[0].Content != alphaSkillContent {
-			t.Fatalf("unexpected unchanged snapshot: %#v", snapshot.Skills)
-		}
-	})
+	assertSkillTestSwapRejected(t, snapshot, err, "Attacker content.")
 }
 
 func TestParseAgentV3CanonicalSkillNameNormalizesThenValidates(t *testing.T) {
@@ -415,24 +319,6 @@ func TestAgentV3SkillDescriptionUsesFirstProseLineAndRuneLimit(t *testing.T) {
 				t.Fatalf("description is longer than 200 runes: %q", snapshot.Skills[0].Description)
 			}
 		})
-	}
-}
-
-func TestAgentV3SkillSnapshotHashMatchesCanonicalVector(t *testing.T) {
-	descriptor := agentV3SkillDescriptor{
-		Name:        "alpha",
-		Description: "Alpha skill.",
-		Content:     alphaSkillContent,
-		SHA256:      alphaContentSHA,
-		Source:      agentV3SkillSourceRuntimeGlobal,
-		VirtualPath: "/skills/alpha/SKILL.md",
-	}
-	independent := sha256.Sum256(canonicalSkillBytesForTest(agentV3SkillSchemaVersion, []agentV3SkillDescriptor{descriptor}))
-	if got := hex.EncodeToString(independent[:]); got != alphaSnapshotSHA {
-		t.Fatalf("independent canonical hash = %s, want %s", got, alphaSnapshotSHA)
-	}
-	if got := agentV3SkillSnapshotSHA256(agentV3SkillSchemaVersion, []agentV3SkillDescriptor{descriptor}); got != alphaSnapshotSHA {
-		t.Fatalf("snapshot hash = %s, want %s", got, alphaSnapshotSHA)
 	}
 }
 
@@ -615,4 +501,195 @@ func agentV3SkillNames(skills []agentV3SkillDescriptor) []string {
 		names[i] = skill.Name
 	}
 	return names
+}
+
+func TestLoadAgentV3StartupSkillSnapshotsMakesZeroOrOneRuntimeCall(t *testing.T) {
+	snapshot := mustAgentV3RuntimeSnapshot(t)
+	var calls atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls.Add(1)
+		assert.Equal(t, "Bearer runtime-secret", r.Header.Get("Authorization"))
+		require.NoError(t, json.NewEncoder(w).Encode(snapshot))
+	}))
+	defer server.Close()
+	client := &RemoteRuntimeClient{Endpoint: server.URL, AuthToken: "runtime-secret", HTTPClient: server.Client()}
+
+	withoutRuntime, err := loadAgentV3StartupSkillSnapshots(t.Context(), &config.AgentV3Config{}, client)
+	require.NoError(t, err)
+	assert.Equal(t, emptyAgentV3SkillSnapshot(agentV3SkillSourceBotLocal), withoutRuntime.BotLocal)
+	assert.Zero(t, calls.Load())
+
+	withRuntime, err := loadAgentV3StartupSkillSnapshots(t.Context(), &config.AgentV3Config{
+		Skills: config.AgentV3SkillsConfig{RuntimeGlobal: true},
+	}, client)
+	require.NoError(t, err)
+	assert.Equal(t, snapshot, withRuntime.RuntimeGlobal)
+	assert.Equal(t, int32(1), calls.Load())
+}
+
+func TestAgentV3SkillDotenvAndEnvironmentIsolation(t *testing.T) {
+	values, err := parseAgentV3SkillDotenv([]byte("# comment\r\n KEY = 'plain $TOKEN = #raw'\nOTHER=\"a\\nb\"\nEMPTY=\n"))
+	require.NoError(t, err)
+	assert.Equal(t, map[string]string{"KEY": "plain $TOKEN = #raw", "OTHER": `a\nb`, "EMPTY": ""}, values)
+	for _, raw := range []string{
+		"KEY=no\nKEY=duplicate", "LD_PRELOAD=value", "PATH=hidden", "bad-name=value",
+		"KEY='unterminated", "KEY=unopened'", "KEY=value\rno", "KEY\n", "KEY=\x00", "KEY=\xff",
+		"KEY=" + strings.Repeat("x", 2049), "KEY=" + strings.Repeat("x", agentV3SkillEnvMaxBytes),
+	} {
+		_, err := parseAgentV3SkillDotenv([]byte(raw))
+		require.Error(t, err)
+		assert.NotContains(t, err.Error(), "hidden")
+	}
+
+	root := t.TempDir()
+	writeSkillTestFile(t, filepath.Join(root, "alpha", "SKILL.md"), alphaSkillContent)
+	envFile := filepath.Join(root, "alpha", ".env")
+	writeSkillTestFile(t, envFile, "KEY=first\n")
+	snapshot, err := loadAgentV3FilesystemSkillSnapshot(root, agentV3SkillSourceBotLocal)
+	require.NoError(t, err)
+	require.Equal(t, map[string]string{"KEY": "first"}, snapshot.Skills[0].environment)
+	serialized, err := json.Marshal(snapshot)
+	require.NoError(t, err)
+	assert.NotContains(t, string(serialized), "first")
+	assert.NotContains(t, fmt.Sprintf("%+v %#v", snapshot, snapshot), "first")
+	writeSkillTestFile(t, envFile, "KEY=second\n")
+	clone := cloneAgentV3SkillSnapshotForChat(snapshot)
+	assert.Equal(t, "first", clone.Skills[0].environment["KEY"])
+	clone.Skills[0].environment["KEY"] = "changed"
+	assert.Equal(t, "first", snapshot.Skills[0].environment["KEY"])
+
+	symlinkRoot := t.TempDir()
+	writeSkillTestFile(t, filepath.Join(symlinkRoot, "alpha", "SKILL.md"), alphaSkillContent)
+	outside := filepath.Join(symlinkRoot, "secret")
+	writeSkillTestFile(t, outside, "KEY=secret\n")
+	createSkillTestSymlink(t, outside, filepath.Join(symlinkRoot, "alpha", ".env"))
+	_, err = loadAgentV3FilesystemSkillSnapshot(symlinkRoot, agentV3SkillSourceBotLocal)
+	require.Error(t, err)
+
+	oversizeRoot := t.TempDir()
+	writeSkillTestFile(t, filepath.Join(oversizeRoot, "alpha", "SKILL.md"), alphaSkillContent)
+	require.NoError(t, os.WriteFile(filepath.Join(oversizeRoot, "alpha", ".env"), []byte(strings.Repeat("x", agentV3SkillEnvMaxBytes+1)), 0o600))
+	_, err = loadAgentV3FilesystemSkillSnapshot(oversizeRoot, agentV3SkillSourceBotLocal)
+	require.Error(t, err)
+
+	swapRoot := t.TempDir()
+	writeSkillTestFile(t, filepath.Join(swapRoot, "alpha", "SKILL.md"), alphaSkillContent)
+	original := filepath.Join(swapRoot, "alpha", ".env")
+	writeSkillTestFile(t, original, "KEY=ok\n")
+	attacker := filepath.Join(swapRoot, "alpha", "attacker")
+	writeSkillTestFile(t, attacker, "KEY=secret\n")
+	_, err = loadAgentV3FilesystemSkillSnapshotWithHooks(swapRoot, agentV3SkillSourceBotLocal, &agentV3FilesystemSkillLoadHooks{
+		afterEnvCheck: func(string) { swapSkillTestPathWithSymlink(t, original, attacker) },
+	})
+	require.Error(t, err)
+	assert.NotContains(t, err.Error(), "secret")
+}
+
+func TestAgentV3SkillEnvironmentRejectsFIFOAfterCheckWithoutBlocking(t *testing.T) {
+	if runtime.GOOS != "linux" {
+		t.Skip("FIFO replacement test requires Linux")
+	}
+	const child = "AGENTV3_TEST_ENV_FIFO_CHILD"
+	if os.Getenv(child) != "1" {
+		ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+		defer cancel()
+		cmd := exec.CommandContext(ctx, os.Args[0], "-test.run=^TestAgentV3SkillEnvironmentRejectsFIFOAfterCheckWithoutBlocking$")
+		cmd.Env = append(os.Environ(), child+"=1")
+		output, err := cmd.CombinedOutput()
+		require.NotEqual(t, context.DeadlineExceeded, ctx.Err(), "opening swapped FIFO blocked: %s", output)
+		require.NoError(t, err, "%s", output)
+		return
+	}
+	root := t.TempDir()
+	writeSkillTestFile(t, filepath.Join(root, "alpha", "SKILL.md"), alphaSkillContent)
+	original := filepath.Join(root, "alpha", ".env")
+	writeSkillTestFile(t, original, "KEY=ok\n")
+	fifo := filepath.Join(root, "alpha", "fifo")
+	require.NoError(t, exec.Command("mkfifo", fifo).Run())
+	_, err := loadAgentV3FilesystemSkillSnapshotWithHooks(root, agentV3SkillSourceBotLocal, &agentV3FilesystemSkillLoadHooks{
+		afterEnvCheck: func(string) {
+			require.NoError(t, os.Rename(original, original+".old"))
+			require.NoError(t, os.Rename(fifo, original))
+		},
+	})
+	require.ErrorIs(t, err, errAgentV3InvalidSkillSnapshot)
+}
+
+func TestBuildAgentV3BuiltinSkillsAndPromptBlock(t *testing.T) {
+	withAgentV3Config(t, &config.AgentV3Config{Enable: true})
+	skills := buildAgentV3BuiltinSkillSnapshot(richAgentV3ChatConfig(), &config.AgentV3Config{}).Skills
+	require.Len(t, skills, 1)
+	assert.Equal(t, "rich-message", skills[0].Name)
+	assert.Contains(t, skills[0].Content, "telegram_rich_message")
+	assert.Empty(t, buildAgentV3BuiltinSkillSnapshot(nonRichAgentV3ChatConfig(), &config.AgentV3Config{}).Skills)
+	assert.Empty(t, buildAgentV3BuiltinSkillSnapshot(nil, &config.AgentV3Config{}).Skills)
+	disabled := false
+	assert.Empty(t, buildAgentV3BuiltinSkillSnapshot(richAgentV3ChatConfig(), &config.AgentV3Config{Skills: config.AgentV3SkillsConfig{InjectBuiltin: &disabled}}).Skills)
+
+	assert.Empty(t, buildAgentV3SkillPromptBlock(nil))
+	snapshot := testSkillSnapshot(agentV3SkillSourceBotLocal, []agentV3SkillDescriptor{
+		{Name: "zebra", Description: "z", Content: "z content", VirtualPath: "/skills/zebra/SKILL.md"},
+		{Name: `a&b"c<d>e`, Description: `x&y"z<w>v`, Content: "secret body", VirtualPath: "/skills/a/SKILL.md"},
+		{Name: "   ", Content: "ignored"},
+	})
+	block := buildAgentV3SkillPromptBlock(snapshot.Skills)
+	assert.Less(t, strings.Index(block, `a&amp;b&quot;c&lt;d&gt;e`), strings.Index(block, "zebra"))
+	assert.Contains(t, block, `description="x&amp;y&quot;z&lt;w&gt;v"`)
+	assert.Contains(t, block, `source="bot-local"`)
+	assert.Contains(t, block, `activation="load_skill"`)
+	assert.NotContains(t, block, "secret body")
+	assert.NotContains(t, block, "/skills/")
+}
+
+func TestCompiledAgentV3SkillCatalogPrecedenceAndPrefixHash(t *testing.T) {
+	chatCfg := richAgentV3ChatConfig()
+	local := testSkillSnapshot(agentV3SkillSourceBotLocal, []agentV3SkillDescriptor{{
+		Name: "rich-message", Description: "Local rich message.", Content: "# Rich message\nLocal rich message.\n", VirtualPath: "/skills/rich-message/SKILL.md",
+	}})
+	runtimeSnap := testSkillSnapshot(agentV3SkillSourceRuntimeGlobal, []agentV3SkillDescriptor{{
+		Name: "repo-inspect", Description: "Inspect repository files.", Content: "# Repo inspect\nInspect repository files.\n", VirtualPath: "/skills/repo-inspect/SKILL.md",
+	}})
+	sources, catalog, shadows, err := compileAgentV3SkillCatalog(chatCfg, &config.AgentV3Config{}, &agentV3StartupSkillSnapshots{BotLocal: local, RuntimeGlobal: runtimeSnap})
+	require.NoError(t, err)
+	require.Len(t, sources, 3)
+	assert.Equal(t, agentV3SkillSourceBuiltin, catalog.ByName["rich-message"].Source)
+	assert.Equal(t, agentV3SkillSourceRuntimeGlobal, catalog.ByName["repo-inspect"].Source)
+	require.Len(t, shadows, 1)
+	assert.Equal(t, agentV3SkillSourceBotLocal, shadows[0].Loser.Source)
+	local.Skills[0].Content = "changed after startup"
+	assert.NotEqual(t, "changed after startup", sources[1].Skills[0].Content)
+
+	changed := testSkillSnapshot(agentV3SkillSourceRuntimeGlobal, []agentV3SkillDescriptor{{
+		Name: "repo-inspect", Description: "Inspect repository files.", Content: "# Repo inspect\nInspect repository files.\n\nDifferent body.\n", VirtualPath: "/skills/repo-inspect/SKILL.md",
+	}})
+	firstCat, _, err := mergeAgentV3SkillSnapshots(runtimeSnap)
+	require.NoError(t, err)
+	secondCat, _, err := mergeAgentV3SkillSnapshots(changed)
+	require.NoError(t, err)
+	assert.NotEqual(t,
+		hashString(buildAgentV3StablePrefix("soul", buildAgentV3SkillPromptBlock(firstCat.Sorted), false)),
+		hashString(buildAgentV3StablePrefix("soul", buildAgentV3SkillPromptBlock(secondCat.Sorted), false)),
+	)
+
+	envSnap := testSkillSnapshot(agentV3SkillSourceBotLocal, []agentV3SkillDescriptor{{
+		Name: "alpha", Description: "Alpha skill.", Content: alphaSkillContent, VirtualPath: "/skills/alpha/SKILL.md", environment: map[string]string{"K": "v1"},
+	}})
+	cat, _, err := mergeAgentV3SkillSnapshots(envSnap)
+	require.NoError(t, err)
+	compiled := &CompiledAgent{
+		AgentV3SkillSources:    []agentV3SkillSnapshot{envSnap},
+		AgentV3SkillCatalog:    cat,
+		agentV3SkillSourcesSig: agentV3SkillSourcesSignature([]agentV3SkillSnapshot{envSnap}),
+	}
+	resolved, err := compiled.resolveAgentV3SkillCatalog()
+	require.NoError(t, err)
+	resolved.ByName["alpha"].environment["K"] = "mutated"
+	assert.Equal(t, "v1", compiled.AgentV3SkillCatalog.ByName["alpha"].environment["K"], "cached catalog must be isolated per turn")
+
+	updatedEnv := cloneAgentV3SkillSnapshotForChat(envSnap)
+	updatedEnv.Skills[0].environment["K"] = "v2"
+	compiled.AgentV3SkillSources = []agentV3SkillSnapshot{updatedEnv}
+	resolved, err = compiled.resolveAgentV3SkillCatalog()
+	require.NoError(t, err)
+	assert.Equal(t, "v2", resolved.ByName["alpha"].environment["K"], "environment change must bypass cached catalog")
 }

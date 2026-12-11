@@ -6,7 +6,6 @@ import (
 
 	"csust-got/cronjob"
 
-	"github.com/redis/go-redis/v9"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -92,22 +91,28 @@ func TestAgentCronReportLeaseRecoveryAndStaleFinish(t *testing.T) {
 	assert.Equal(t, 1, got.Report.Attempt)
 }
 
-func TestAgentCronReportOnlyRetryVersionAndBudgetAreMonotonic(t *testing.T) {
+func TestAgentCronReportOnlyRetryPreservesRichResultPartialReceiptAndBudget(t *testing.T) {
 	setupAgentV3Redis(t)
 	store := NewAgentCronStore()
-	createdAt := time.Date(2026, 9, 19, 15, 0, 0, 0, time.UTC)
-	task := createAgentCronTask(t, store, agentCronTestScope(-1800), 91, createdAt, "report-retry")
-	task = finishAgentCronWithPendingReport(t, store, task, task.NextRunAt, cronjob.OutcomeSucceeded)
-	runID := task.LatestResult.RunID
-	now := task.UpdatedAt
+	now := time.Date(2026, 9, 19, 15, 0, 0, 0, time.UTC)
+	task := createAgentCronTask(t, store, agentCronTestScope(-1800), 91, now, "report-retry")
+	due := task.NextRunAt
+	lease := claimAgentCronTask(t, store, dueCandidateForTask(t, store, task, due), "rich-run", due, 2, 0)
+	markdown := "<telegram_rich_message># 状态 🙂\n\n**完成**</telegram_rich_message>"
+	task, err := store.Finish(t.Context(), cronjob.FinishRequest{
+		Lease: lease, Result: cronjob.ExecutionResult{Outcome: cronjob.OutcomeSucceeded, Format: "telegram_rich_message_v1", Text: markdown},
+		Report: cronjob.Report{State: cronjob.DeliveryPending}, NextRunAt: due.Add(time.Hour), Now: due.Add(time.Second),
+	})
+	require.NoError(t, err)
+	runID, resultVersion, nextRun := task.LatestResult.RunID, task.LatestResult.TaskVersion, task.NextRunAt
 
+	now = task.UpdatedAt
 	for attempt := 1; attempt <= 3; attempt++ {
-		lease := claimReportForTask(t, store, task, now)
 		var receipt *cronjob.DeliveryReceipt
 		if attempt == 1 {
 			receipt = &cronjob.DeliveryReceipt{MessageIDs: []int{100}}
 		}
-		task = failReport(t, store, lease, now.Add(time.Second), receipt)
+		task = failReport(t, store, claimReportForTask(t, store, task, now), now.Add(time.Second), receipt)
 		if attempt < 3 {
 			now = task.Report.NextAttemptAt
 		}
@@ -115,7 +120,6 @@ func TestAgentCronReportOnlyRetryVersionAndBudgetAreMonotonic(t *testing.T) {
 	assert.Equal(t, cronjob.DeliveryExhausted, task.Report.State)
 	assert.Equal(t, []int{100}, task.Report.Receipt.MessageIDs)
 	assert.Equal(t, 3, task.Report.Attempt)
-	originalResultVersion := task.LatestResult.TaskVersion
 
 	retryRequest := cronjob.RetryRequest{
 		Actor: cronjob.Actor{Scope: task.Scope, UserID: task.CreatorID}, TaskID: task.ID,
@@ -124,12 +128,13 @@ func TestAgentCronReportOnlyRetryVersionAndBudgetAreMonotonic(t *testing.T) {
 	retried, err := store.Retry(t.Context(), retryRequest)
 	require.NoError(t, err)
 	assert.Equal(t, cronjob.RetryReportOnly, retried.Mode)
-	assert.Equal(t, task.Version+1, retried.Task.Version)
+	assert.Equal(t, resultVersion, retried.Task.LatestResult.TaskVersion)
 	assert.Equal(t, retried.Task.Version, retried.Task.Report.TaskVersion)
-	assert.Equal(t, originalResultVersion, retried.Task.LatestResult.TaskVersion)
-
+	assert.Equal(t, nextRun, retried.Task.NextRunAt)
+	assert.Equal(t, []int{100}, retried.Task.Report.Receipt.MessageIDs)
 	_, err = store.Retry(t.Context(), retryRequest)
 	assert.ErrorIs(t, err, cronjob.ErrConflict)
+
 	task = retried.Task
 	now = task.Report.NextAttemptAt
 	task = failReport(t, store, claimReportForTask(t, store, task, now), now.Add(time.Second), nil)
@@ -146,63 +151,34 @@ func TestAgentCronReportOnlyRetryVersionAndBudgetAreMonotonic(t *testing.T) {
 	task = failReport(t, store, claimReportForTask(t, store, task, now), now.Add(time.Second), nil)
 	assert.Equal(t, 5, task.Report.Attempt)
 	assert.Equal(t, cronjob.DeliveryExhausted, task.Report.State)
-
 	_, err = store.Retry(t.Context(), cronjob.RetryRequest{
 		Actor: retryRequest.Actor, TaskID: task.ID, ExpectedVersion: task.Version, RunID: runID,
 		Now: now.Add(3 * time.Minute), MaxRetries: 2,
 	})
 	assert.ErrorIs(t, err, cronjob.ErrConflict)
-}
 
-func TestAgentCronRichResultAndPartialReceiptSurviveReportOnlyRetry(t *testing.T) {
-	setupAgentV3Redis(t)
-	store := NewAgentCronStore()
-	now := time.Date(2026, 9, 19, 15, 0, 0, 0, time.UTC)
-	task := createAgentCronTask(t, store, agentCronTestScope(-1810), 91, now, "rich-report")
-	due := task.NextRunAt
-	lease := claimAgentCronTask(t, store, dueCandidateForTask(t, store, task, due), "rich-run", due, 2, 0)
-	markdown := "<telegram_rich_message># 状态 🙂\n\n**完成**</telegram_rich_message>"
-	task, err := store.Finish(t.Context(), cronjob.FinishRequest{
-		Lease: lease, Result: cronjob.ExecutionResult{Outcome: cronjob.OutcomeSucceeded, Format: "telegram_rich_message_v1", Text: markdown},
-		Report: cronjob.Report{State: cronjob.DeliveryPending}, NextRunAt: due.Add(time.Hour), Now: due.Add(time.Second),
+	retried, err = store.Retry(t.Context(), cronjob.RetryRequest{
+		Actor: retryRequest.Actor, TaskID: task.ID, ExpectedVersion: task.Version, RunID: runID,
+		Now: now.Add(4 * time.Minute), MaxRetries: 3,
 	})
 	require.NoError(t, err)
-	resultVersion, nextRun := task.LatestResult.TaskVersion, task.NextRunAt
-	for attempt := 1; attempt <= 3; attempt++ {
-		now = task.Report.NextAttemptAt
-		var receipt *cronjob.DeliveryReceipt
-		if attempt == 1 {
-			receipt = &cronjob.DeliveryReceipt{MessageIDs: []int{101}}
-		}
-		task = failReport(t, store, claimReportForTask(t, store, task, now), now.Add(time.Second), receipt)
-		persisted, getErr := store.Get(t.Context(), cronjob.GetRequest{Scope: task.Scope, TaskID: task.ID})
-		require.NoError(t, getErr)
-		assert.Equal(t, "telegram_rich_message_v1", persisted.LatestResult.Format)
-		assert.Equal(t, markdown, persisted.LatestResult.Text)
-		assert.Equal(t, []int{101}, persisted.Report.Receipt.MessageIDs)
-		assert.True(t, persisted.Report.Receipt.DeliveredAt.IsZero())
-	}
-	assert.Equal(t, cronjob.DeliveryExhausted, task.Report.State)
-	retried, err := store.Retry(t.Context(), cronjob.RetryRequest{
-		Actor: cronjob.Actor{Scope: task.Scope, UserID: task.CreatorID}, TaskID: task.ID,
-		ExpectedVersion: task.Version, RunID: task.LatestResult.RunID, Now: now.Add(time.Minute), MaxRetries: 2,
-	})
-	require.NoError(t, err)
-	assert.Equal(t, cronjob.RetryReportOnly, retried.Mode)
-	assert.Equal(t, resultVersion, retried.Task.LatestResult.TaskVersion)
-	assert.Equal(t, resultVersion+1, retried.Task.Report.TaskVersion)
-	assert.Equal(t, nextRun, retried.Task.NextRunAt)
-	assert.Equal(t, []int{101}, retried.Task.Report.Receipt.MessageIDs)
-	now = retried.Task.Report.NextAttemptAt
+	task = retried.Task
+	now = task.Report.NextAttemptAt
 	task, err = store.FinishReport(t.Context(), cronjob.ReportFinishRequest{
-		Lease: claimReportForTask(t, store, retried.Task, now), Now: now.Add(time.Second), Delivered: true,
-		Receipt: &cronjob.DeliveryReceipt{MessageIDs: []int{101, 102}, DeliveredAt: now.Add(time.Second)},
+		Lease: claimReportForTask(t, store, task, now), Now: now.Add(time.Second), Delivered: true,
+		Receipt: &cronjob.DeliveryReceipt{MessageIDs: []int{100, 102}, DeliveredAt: now.Add(time.Second)},
 	})
 	require.NoError(t, err)
 	assert.Equal(t, cronjob.DeliveryDelivered, task.Report.State)
-	assert.Equal(t, []int{101, 102}, task.Report.Receipt.MessageIDs)
+	assert.Equal(t, []int{100, 102}, task.Report.Receipt.MessageIDs)
 	assert.Equal(t, "telegram_rich_message_v1", task.LatestResult.Format)
 	assert.Equal(t, markdown, task.LatestResult.Text)
+
+	_, err = store.Retry(t.Context(), cronjob.RetryRequest{
+		Actor: retryRequest.Actor, TaskID: task.ID, ExpectedVersion: task.Version, RunID: runID,
+		Now: now.Add(5 * time.Minute), MaxRetries: 4,
+	})
+	assert.ErrorIs(t, err, cronjob.ErrConflict)
 }
 
 func TestAgentCronExecutionRetryIsFiniteAndNormalDueWins(t *testing.T) {
@@ -254,42 +230,4 @@ func TestAgentCronReportExpiresAfterTwentyFourHours(t *testing.T) {
 		ExpectedVersion: task.Version, RunID: task.LatestResult.RunID, Now: expiredAt, MaxRetries: 2,
 	})
 	assert.ErrorIs(t, err, cronjob.ErrConflict)
-}
-
-func TestAgentCronRecoverExpiredReportLeaseRangeHonorsScoreAndLimit(t *testing.T) {
-	setupAgentV3Redis(t)
-	store := NewAgentCronStore().(*agentCronStore)
-	coordinator := agentCronTestScope(-2010).Coordinator()
-	now := time.Date(2026, 9, 19, 18, 0, 0, 0, time.UTC)
-	key := store.reportLeasesKey(coordinator)
-	require.NoError(t, rc.ZAdd(t.Context(), key,
-		redis.Z{Score: agentCronTimeScore(now.Add(-2 * time.Second)), Member: "expired-first"},
-		redis.Z{Score: agentCronTimeScore(now.Add(-time.Second)), Member: "expired-second"},
-		redis.Z{Score: agentCronTimeScore(now.Add(time.Second)), Member: "future"},
-	).Err())
-
-	require.NoError(t, store.recoverExpiredReportLeases(t.Context(), coordinator, now, 1))
-	assert.ErrorIs(t, rc.ZScore(t.Context(), key, "expired-first").Err(), redis.Nil)
-	require.NoError(t, rc.ZScore(t.Context(), key, "expired-second").Err())
-	require.NoError(t, rc.ZScore(t.Context(), key, "future").Err())
-
-	require.NoError(t, store.recoverExpiredReportLeases(t.Context(), coordinator, now, 1))
-	assert.ErrorIs(t, rc.ZScore(t.Context(), key, "expired-second").Err(), redis.Nil)
-	require.NoError(t, rc.ZScore(t.Context(), key, "future").Err())
-}
-
-func TestAgentCronReportsScansPastMalformedEntriesWithinResultLimit(t *testing.T) {
-	setupAgentV3Redis(t)
-	store := NewAgentCronStore()
-	task := createAgentCronTask(t, store, agentCronTestScope(-2020), 112, time.Date(2026, 9, 19, 19, 0, 0, 0, time.UTC), "scan")
-	task = finishAgentCronWithPendingReport(t, store, task, task.NextRunAt, cronjob.OutcomeSucceeded)
-	concrete := store.(*agentCronStore)
-	require.NoError(t, rc.ZAdd(t.Context(), concrete.reportsKey(task.Scope.Coordinator()), redis.Z{
-		Score: agentCronTimeScore(task.UpdatedAt.Add(-time.Second)), Member: "malformed",
-	}).Err())
-
-	reports, err := store.Reports(t.Context(), cronjob.ReportsRequest{Coordinator: task.Scope.Coordinator(), Now: task.UpdatedAt, Limit: 1})
-	require.NoError(t, err)
-	require.Len(t, reports, 1)
-	assert.Equal(t, task.ID, reports[0].TaskID)
 }

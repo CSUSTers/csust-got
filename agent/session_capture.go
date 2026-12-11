@@ -74,15 +74,37 @@ func (c *SessionCapture) Done() <-chan struct{} {
 func (c *SessionCapture) Snapshot() SessionCaptureResult {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	source := c.result
-	source.Err = nil
-	result, err := cloneSessionCaptureValue(reflect.ValueOf(source), make(map[sessionCaptureVisit]bool))
+	input, err := cloneSessionCaptureMessages(c.result.Input)
 	if err != nil {
 		return SessionCaptureResult{Err: err}
 	}
-	snapshot := result.Interface().(SessionCaptureResult)
-	snapshot.Err = c.result.Err
-	return snapshot
+	modelInput, err := cloneSessionCaptureMessages(c.result.ModelInput)
+	if err != nil {
+		return SessionCaptureResult{Err: err}
+	}
+	messages, err := cloneSessionCaptureMessages(c.result.Messages)
+	if err != nil {
+		return SessionCaptureResult{Err: err}
+	}
+	var guidance []SessionCaptureGuidance
+	if c.result.Guidance != nil {
+		guidance = make([]SessionCaptureGuidance, len(c.result.Guidance))
+		for i, g := range c.result.Guidance {
+			msg, err := cloneSessionCaptureMessage(g.Message)
+			if err != nil {
+				return SessionCaptureResult{Err: err}
+			}
+			guidance[i] = SessionCaptureGuidance{Index: g.Index, Message: msg}
+		}
+	}
+	return SessionCaptureResult{
+		Input:      input,
+		ModelInput: modelInput,
+		Messages:   messages,
+		Guidance:   guidance,
+		Complete:   c.result.Complete,
+		Err:        c.result.Err,
+	}
 }
 
 func (c *SessionCapture) begin(input []*schema.Message) ([]*schema.Message, bool) {
@@ -126,14 +148,14 @@ func (c *SessionCapture) record(message *schema.Message, guidance bool) {
 	if c.result.Err != nil {
 		return
 	}
-	messages, err := cloneSessionCaptureMessages([]*schema.Message{message})
+	cloned, err := cloneSessionCaptureMessage(message)
 	if err != nil {
 		c.result.Err = err
 		return
 	}
-	c.result.Messages = append(c.result.Messages, messages[0])
+	c.result.Messages = append(c.result.Messages, cloned)
 	if guidance {
-		c.result.Guidance = append(c.result.Guidance, SessionCaptureGuidance{Index: len(c.result.Messages) - 1, Message: messages[0]})
+		c.result.Guidance = append(c.result.Guidance, SessionCaptureGuidance{Index: len(c.result.Messages) - 1, Message: cloned})
 	}
 }
 
@@ -174,11 +196,51 @@ func (t *sessionCaptureSubAgentTool) InvokableRun(ctx context.Context, args stri
 }
 
 func cloneSessionCaptureMessages(messages []*schema.Message) ([]*schema.Message, error) {
-	value, err := cloneSessionCaptureValue(reflect.ValueOf(messages), make(map[sessionCaptureVisit]bool))
+	if messages == nil {
+		return nil, nil
+	}
+	out := make([]*schema.Message, len(messages))
+	for i, msg := range messages {
+		cloned, err := cloneSessionCaptureMessage(msg)
+		if err != nil {
+			return nil, err
+		}
+		out[i] = cloned
+	}
+	return out, nil
+}
+
+func cloneSessionCaptureMessage(msg *schema.Message) (*schema.Message, error) {
+	if msg == nil {
+		return nil, nil
+	}
+	if msg.MultiContent == nil && msg.UserInputMultiContent == nil && msg.AssistantGenMultiContent == nil &&
+		msg.ResponseMeta == nil && msg.Extra == nil {
+		cp := *msg
+		if msg.ToolCalls != nil {
+			cp.ToolCalls = make([]schema.ToolCall, len(msg.ToolCalls))
+			for i, tc := range msg.ToolCalls {
+				if tc.Index != nil {
+					idx := *tc.Index
+					tc.Index = &idx
+				}
+				if tc.Extra != nil {
+					v, err := cloneSessionCaptureValue(reflect.ValueOf(tc.Extra), make(map[sessionCaptureVisit]bool))
+					if err != nil {
+						return nil, err
+					}
+					tc.Extra = v.Interface().(map[string]any)
+				}
+				cp.ToolCalls[i] = tc
+			}
+		}
+		return &cp, nil
+	}
+	value, err := cloneSessionCaptureValue(reflect.ValueOf(msg), make(map[sessionCaptureVisit]bool))
 	if err != nil {
 		return nil, err
 	}
-	return value.Interface().([]*schema.Message), nil
+	return value.Interface().(*schema.Message), nil
 }
 
 type sessionCaptureVisit struct {

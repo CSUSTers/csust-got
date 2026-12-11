@@ -11,6 +11,7 @@ import (
 	"net/url"
 	"os"
 	"strings"
+	"sync/atomic"
 	"time"
 	"unicode/utf8"
 
@@ -40,6 +41,7 @@ type RemoteRuntimeClient struct {
 	HTTPClient     *http.Client
 	CommandTimeout time.Duration
 	MaxOutputChars int
+	envCapEndpoint atomic.Pointer[string]
 }
 
 type runtimeCommonRequest struct {
@@ -232,6 +234,9 @@ func (c *RemoteRuntimeClient) Bash(ctx context.Context, req runtimeBashRequest) 
 		}
 	}
 	err := c.postWithProtection(ctx, "/v1/bash", req, &out, protected)
+	if protected && (err != nil || out.BashEnvVersion != agentV3BashEnvVersion) {
+		c.envCapEndpoint.Store(nil)
+	}
 	if protected && err == nil && out.BashEnvVersion != agentV3BashEnvVersion {
 		return runtimeBashResponse{}, errRuntimeEnvCapability
 	}
@@ -249,6 +254,9 @@ func (c *RemoteRuntimeClient) Bash(ctx context.Context, req runtimeBashRequest) 
 func (c *RemoteRuntimeClient) checkRuntimeEnvCapability(ctx context.Context) error {
 	if c == nil || c.Endpoint == "" {
 		return errRuntimeEnvCapability
+	}
+	if verified := c.envCapEndpoint.Load(); verified != nil && *verified == c.Endpoint {
+		return nil
 	}
 	u, err := url.JoinPath(c.Endpoint, "v1/status")
 	if err != nil {
@@ -283,6 +291,8 @@ func (c *RemoteRuntimeClient) checkRuntimeEnvCapability(ctx context.Context) err
 	if err := json.Unmarshal(body, &status); err != nil || !status.OK || !status.RuntimeEnv || status.BashEnvVersion != agentV3BashEnvVersion {
 		return errRuntimeEnvCapability
 	}
+	endpoint := c.Endpoint
+	c.envCapEndpoint.Store(&endpoint)
 	return nil
 }
 

@@ -26,6 +26,10 @@ func TestAgentV3CronDefaults(t *testing.T) {
 
 	var nilConfig *AgentV3Config
 	assert.Equal(t, defaults, nilConfig.CronConfig())
+
+	cfg := &AgentV3Config{}
+	cfg.checkConfig()
+	assert.Equal(t, defaults, cfg.Cron)
 }
 
 func TestAgentV3CronConfigUnmarshalAndPreserveOverrides(t *testing.T) {
@@ -80,10 +84,4 @@ func TestAgentV3CronValidationRejectsOutOfBounds(t *testing.T) {
 			require.Error(t, cfg.Validate())
 		})
 	}
-}
-
-func TestAgentV3CheckConfigAppliesCronDefaults(t *testing.T) {
-	cfg := &AgentV3Config{}
-	cfg.checkConfig()
-	assert.Equal(t, DefaultAgentV3CronConfig(), cfg.Cron)
 }

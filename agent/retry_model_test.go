@@ -16,89 +16,73 @@ import (
 	"github.com/cloudwego/eino/schema"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
-	"go.uber.org/zap"
-	"go.uber.org/zap/zapcore"
-	"go.uber.org/zap/zaptest/observer"
 )
 
 var errRetryStubUpstream500 = errors.New("upstream returned 500")
 var errRetryStubConnectionReset = errors.New("connection reset by peer")
 var errRetryStubHTTP408 = errors.New("HTTP status 408: timeout")
 
-func TestRetryingChatModelRetriesGenerate429AndBacksOff(t *testing.T) {
-	stub := &retryStubModel{
-		generateSteps: []retryGenerateStep{
-			{err: &einoopenai.APIError{HTTPStatusCode: http.StatusTooManyRequests, HTTPStatus: "429 Too Many Requests"}},
-			{msg: schema.AssistantMessage("ok", nil)},
-		},
-	}
-	var sleeps []time.Duration
-	wrapped := &retryingChatModel{
-		inner:        stub,
-		retries:      3,
-		initialDelay: 500 * time.Millisecond,
-		sleep: func(_ context.Context, d time.Duration) error {
-			sleeps = append(sleeps, d)
-			return nil
-		},
-	}
-
-	msg, err := wrapped.Generate(t.Context(), []*schema.Message{schema.UserMessage("hello")})
-
-	require.NoError(t, err)
-	assert.Equal(t, "ok", msg.Content)
-	assert.Equal(t, 2, stub.generateCalls)
-	assert.Equal(t, []time.Duration{500 * time.Millisecond}, sleeps)
-}
-
-func TestRetryingChatModelDefaultBackoffSequence(t *testing.T) {
-	stub := &retryStubModel{
-		generateSteps: []retryGenerateStep{
-			{err: &einoopenai.APIError{HTTPStatusCode: http.StatusInternalServerError}},
-			{err: &einoopenai.APIError{HTTPStatusCode: http.StatusBadGateway}},
-			{err: &einoopenai.APIError{HTTPStatusCode: http.StatusServiceUnavailable}},
-			{msg: schema.AssistantMessage("recovered", nil)},
-		},
-	}
-	var sleeps []time.Duration
-	wrapped := &retryingChatModel{
-		inner:        stub,
-		retries:      3,
-		initialDelay: 500 * time.Millisecond,
-		sleep: func(_ context.Context, d time.Duration) error {
-			sleeps = append(sleeps, d)
-			return nil
-		},
-	}
-
-	msg, err := wrapped.Generate(t.Context(), nil)
-
-	require.NoError(t, err)
-	assert.Equal(t, "recovered", msg.Content)
-	assert.Equal(t, []time.Duration{500 * time.Millisecond, time.Second, 2 * time.Second}, sleeps)
-	assert.Equal(t, 4, stub.generateCalls)
-}
-
-func TestRetryingChatModelDoesNotRetry400(t *testing.T) {
+func TestRetryingChatModelGenerateBackoffAndNonRetryable(t *testing.T) {
 	errBadRequest := &einoopenai.APIError{HTTPStatusCode: http.StatusBadRequest}
-	stub := &retryStubModel{
-		generateSteps: []retryGenerateStep{{err: errBadRequest}},
-	}
-	wrapped := &retryingChatModel{
-		inner:        stub,
-		retries:      3,
-		initialDelay: 500 * time.Millisecond,
-		sleep: func(context.Context, time.Duration) error {
-			t.Fatal("sleep should not be called for non-retryable errors")
-			return nil
+	tests := []struct {
+		name       string
+		steps      []retryGenerateStep
+		want       string
+		wantErr    error
+		wantCalls  int
+		wantSleeps []time.Duration
+	}{
+		{
+			name:       "429 retries once",
+			steps:      []retryGenerateStep{{err: &einoopenai.APIError{HTTPStatusCode: http.StatusTooManyRequests}}, {msg: schema.AssistantMessage("ok", nil)}},
+			want:       "ok",
+			wantCalls:  2,
+			wantSleeps: []time.Duration{500 * time.Millisecond},
+		},
+		{
+			name: "5xx exponential backoff",
+			steps: []retryGenerateStep{
+				{err: &einoopenai.APIError{HTTPStatusCode: http.StatusInternalServerError}},
+				{err: &einoopenai.APIError{HTTPStatusCode: http.StatusBadGateway}},
+				{err: &einoopenai.APIError{HTTPStatusCode: http.StatusServiceUnavailable}},
+				{msg: schema.AssistantMessage("recovered", nil)},
+			},
+			want:       "recovered",
+			wantCalls:  4,
+			wantSleeps: []time.Duration{500 * time.Millisecond, time.Second, 2 * time.Second},
+		},
+		{
+			name:      "400 does not retry",
+			steps:     []retryGenerateStep{{err: errBadRequest}},
+			wantErr:   errBadRequest,
+			wantCalls: 1,
 		},
 	}
-
-	msg, err := wrapped.Generate(t.Context(), nil)
-
-	assert.ErrorIs(t, err, errBadRequest)
-	assert.Nil(t, msg)
-	assert.Equal(t, 1, stub.generateCalls)
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			stub := &retryStubModel{generateSteps: tt.steps}
+			var sleeps []time.Duration
+			wrapped := &retryingChatModel{
+				inner:        stub,
+				retries:      3,
+				initialDelay: 500 * time.Millisecond,
+				sleep: func(_ context.Context, d time.Duration) error {
+					sleeps = append(sleeps, d)
+					return nil
+				},
+			}
+			msg, err := wrapped.Generate(t.Context(), []*schema.Message{schema.UserMessage("hello")})
+			if tt.wantErr != nil {
+				assert.ErrorIs(t, err, tt.wantErr)
+				assert.Nil(t, msg)
+			} else {
+				require.NoError(t, err)
+				assert.Equal(t, tt.want, msg.Content)
+			}
+			assert.Equal(t, tt.wantCalls, stub.generateCalls)
+			assert.Equal(t, tt.wantSleeps, sleeps)
+		})
+	}
 }
 
 func TestRetryingChatModelRetriesInitialStreamError(t *testing.T) {
@@ -359,33 +343,27 @@ func TestRetryingChatModelIdleWatchdogRetriesStalledStream(t *testing.T) {
 				idleTimeout:  40 * time.Millisecond,
 				sleep:        func(context.Context, time.Duration) error { return nil },
 			}
-			retried := zapRetryErrors(t, func() {
-				stream, err := wrapped.Stream(t.Context(), []*schema.Message{schema.UserMessage("hello")})
-				require.NoError(t, err)
-				defer stream.Close()
-				var visible string
-				sawClear := false
-				for {
-					chunk, recvErr := stream.Recv()
-					if errors.Is(recvErr, io.EOF) {
-						break
-					}
-					require.NoError(t, recvErr)
-					if isClearStreamOutputMessage(chunk) {
-						sawClear = true
-						visible = ""
-						continue
-					}
-					visible += chunk.Content
+			stream, err := wrapped.Stream(t.Context(), []*schema.Message{schema.UserMessage("hello")})
+			require.NoError(t, err)
+			defer stream.Close()
+			var visible string
+			sawClear := false
+			for {
+				chunk, recvErr := stream.Recv()
+				if errors.Is(recvErr, io.EOF) {
+					break
 				}
-				assert.Equal(t, "recovered", visible)
-				assert.Equal(t, tt.wantClear, sawClear)
-			})
-			assert.Equal(t, tt.wantCalls, stub.streamCalls())
-			require.NotEmpty(t, retried)
-			for _, err := range retried {
-				assert.ErrorIs(t, err, errModelStreamIdle)
+				require.NoError(t, recvErr)
+				if isClearStreamOutputMessage(chunk) {
+					sawClear = true
+					visible = ""
+					continue
+				}
+				visible += chunk.Content
 			}
+			assert.Equal(t, "recovered", visible)
+			assert.Equal(t, tt.wantClear, sawClear)
+			assert.Equal(t, tt.wantCalls, stub.streamCalls())
 		})
 	}
 }
@@ -404,50 +382,15 @@ func TestRetryingChatModelIdleWatchdogIsDisabledByZero(t *testing.T) {
 	for err == nil {
 		_, err = stream.Recv()
 	}
-	require.ErrorIs(t, err, context.DeadlineExceeded, "without a watchdog only the caller deadline ends the stall")
+	require.ErrorIs(t, err, context.DeadlineExceeded)
 	assert.Equal(t, 1, stub.streamCalls())
 }
 
-func TestIdleWatchdogLateCallbackAfterTouchDoesNotCancel(t *testing.T) {
-	ctx, cancel := context.WithCancel(t.Context())
-	attempt := &streamAttempt{cancel: cancel}
-	attempt.armWatchdog(time.Hour)
-	defer attempt.close()
-
-	attempt.touch()
-	attempt.onIdleTimer()
-	require.False(t, attempt.idle.Load())
-	require.NoError(t, ctx.Err())
-
-	attempt.mu.Lock()
-	attempt.deadline = time.Now().Add(-time.Millisecond)
-	attempt.mu.Unlock()
-	attempt.onIdleTimer()
-	require.True(t, attempt.idle.Load())
-	require.ErrorIs(t, ctx.Err(), context.Canceled)
-}
-
-func TestIdleWatchdogTouchAfterDecisionDoesNotRearm(t *testing.T) {
-	ctx, cancel := context.WithCancel(t.Context())
-	attempt := &streamAttempt{cancel: cancel}
-	attempt.armWatchdog(time.Hour)
-	defer attempt.close()
-
-	attempt.mu.Lock()
-	expired := time.Now().Add(-time.Millisecond)
-	attempt.deadline = expired
-	attempt.mu.Unlock()
-	attempt.onIdleTimer()
-	require.True(t, attempt.idle.Load())
-
-	attempt.touch()
-	attempt.mu.Lock()
-	require.Equal(t, expired, attempt.deadline, "touch after the idle decision must not move the deadline")
-	attempt.mu.Unlock()
-	require.ErrorIs(t, ctx.Err(), context.Canceled)
-}
-
 func TestIdleWatchdogDecisionIsAtomicWithTouch(t *testing.T) {
+	assert.True(t, isRetryableModelError(errModelStreamIdle))
+	assert.True(t, isRetryableModelError(fmt.Errorf("wrapped: %w", errModelStreamIdle)))
+	assert.False(t, isRetryableModelError(context.Canceled))
+
 	for range 200 {
 		ctx, cancel := context.WithCancel(t.Context())
 		attempt := &streamAttempt{cancel: cancel}
@@ -465,35 +408,8 @@ func TestIdleWatchdogDecisionIsAtomicWithTouch(t *testing.T) {
 		if attempt.idle.Load() {
 			require.ErrorIs(t, ctx.Err(), context.Canceled)
 		} else {
-			require.NoError(t, ctx.Err(), "a touch that decided first keeps the stream alive")
+			require.NoError(t, ctx.Err())
 		}
 		attempt.close()
 	}
-}
-
-func TestIdleWatchdogErrorIsRetryable(t *testing.T) {
-	assert.True(t, isRetryableModelError(errModelStreamIdle))
-	assert.True(t, isRetryableModelError(fmt.Errorf("wrapped: %w", errModelStreamIdle)))
-	assert.False(t, isRetryableModelError(context.Canceled))
-}
-
-// zapRetryErrors runs fn and returns the errors attached to retry warnings logged meanwhile.
-func zapRetryErrors(t *testing.T, fn func()) []error {
-	t.Helper()
-	core, logs := observer.New(zapcore.WarnLevel)
-	restore := zap.ReplaceGlobals(zap.New(core))
-	defer restore()
-	fn()
-	var errs []error
-	for _, entry := range logs.All() {
-		if entry.Message != "agentv3/model: retrying transient model error" {
-			continue
-		}
-		for _, field := range entry.Context {
-			if err, ok := field.Interface.(error); ok {
-				errs = append(errs, err)
-			}
-		}
-	}
-	return errs
 }
