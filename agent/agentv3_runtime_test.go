@@ -440,20 +440,54 @@ func TestRenderAgentV3SoulIncludesSkillPromptAddons(t *testing.T) {
 	assert.Equal(t, "static soul for bot\n\nskill addon", got)
 }
 
-func TestRenderAgentV3SoulPathOverridesDynamicSystemPrompt(t *testing.T) {
+func TestRenderAgentV3SoulCombinesSoulPathAndSystemPrompt(t *testing.T) {
 	old := config.BotConfig
 	defer func() { config.BotConfig = old }()
 	soulPath := filepath.Join(t.TempDir(), "soul.md")
-	require.NoError(t, os.WriteFile(soulPath, []byte("static soul"), 0o644))
+	require.NoError(t, os.WriteFile(soulPath, []byte("global persona"), 0o644))
 	config.BotConfig = &config.Config{AgentV3: &config.AgentV3Config{SoulPath: soulPath}}
 
 	cc := &CompiledAgent{
-		SystemTemplate:    template.Must(template.New("system").Parse("now {{ .CurrentDateCN }} {{ .Input }}")),
+		Config:            &config.AgentConfig{Name: "chat"},
+		SystemTemplate:    template.Must(template.New("system").Parse("agent rules for {{ .BotUsername }}")),
 		SkillPromptAddons: "skill addon",
 	}
-	got, err := renderAgentV3Soul(cc, &TurnContext{})
+	got, err := renderAgentV3Soul(cc, &TurnContext{Config: cc.Config, BotUser: &tb.User{Username: "bot"}})
 	require.NoError(t, err)
-	assert.Equal(t, "static soul\n\nskill addon", got)
+	assert.Equal(t, "global persona\n\nagent rules for bot\n\nskill addon", got)
+
+	// Updated soul file reloads automatically via mtime/size check.
+	require.NoError(t, os.WriteFile(soulPath, []byte("updated global persona"), 0o644))
+	got, err = renderAgentV3Soul(cc, &TurnContext{Config: cc.Config, BotUser: &tb.User{Username: "bot"}})
+	require.NoError(t, err)
+	assert.Equal(t, "updated global persona\n\nagent rules for bot\n\nskill addon", got)
+
+	// Explicit use_soul: false omits global soul while keeping system_prompt.
+	useFalse := false
+	cc.Config.UseSoul = &useFalse
+	got, err = renderAgentV3Soul(cc, &TurnContext{Config: cc.Config, BotUser: &tb.User{Username: "bot"}})
+	require.NoError(t, err)
+	assert.Equal(t, "agent rules for bot\n\nskill addon", got)
+
+	// Omitted use_soul skips global soul on background runs (e.g., cron) unless explicitly opted in.
+	cc.Config.UseSoul = nil
+	got, err = renderAgentV3Soul(cc, &TurnContext{Config: cc.Config, Background: true, BotUser: &tb.User{Username: "bot"}})
+	require.NoError(t, err)
+	assert.Equal(t, "agent rules for bot\n\nskill addon", got)
+
+	useTrue := true
+	cc.Config.UseSoul = &useTrue
+	got, err = renderAgentV3Soul(cc, &TurnContext{Config: cc.Config, Background: true, BotUser: &tb.User{Username: "bot"}})
+	require.NoError(t, err)
+	assert.Equal(t, "updated global persona\n\nagent rules for bot\n\nskill addon", got)
+
+	// Dynamic fields in system_prompt are still rejected even when soul_path is set.
+	badCC := &CompiledAgent{
+		SystemTemplate: template.Must(template.New("system").Parse("now {{ .CurrentDateCN }} {{ .Input }}")),
+	}
+	_, err = renderAgentV3Soul(badCC, &TurnContext{})
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "dynamic field")
 }
 
 func TestAgentV3UserMessageRendersPromptWithHistoryContext(t *testing.T) {

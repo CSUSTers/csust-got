@@ -59,6 +59,8 @@ message:
 # agent_v3: 所有 agent 共享的运行时配置
 agent_v3:
   enable: true
+  # 全局交互人格文件（纯文本）；与各 agent 的 system_prompt 共存拼接生效。
+  # 交互 agent 默认加载，后台定时任务（cron）默认不加载；可用 agents[].use_soul 显式覆盖。
   soul_path: "docs/agent_v3_soul.md"
   # 完整模型会话归档，详见 docs/agent_session_context.md；默认目录 data/agent-sessions。
   # 同 Redis prefix/bot/platform/chat 的实例须共享同卷（sharedVolume）并支持跨进程锁。
@@ -280,6 +282,7 @@ agents:
   # 无交互触发器的专用后台 runner；把 agent_v3.cron.runner_agent 设为 cron-runner 并将 enable 改为 true 后生效。
   - name: cron-runner
     model: *main_model
+    use_soul: false # 后台定时任务默认不注入全局 soul_path；此处显式标注
     trigger: []
     agent:
       enable: false

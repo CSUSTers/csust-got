@@ -8,8 +8,10 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"strings"
+	"sync"
 	"time"
 	"unicode/utf8"
 
@@ -444,44 +446,113 @@ func buildAgentV3UserMessage(cc *CompiledAgent, tc *TurnContext, history *RichHi
 	return sealAgentV3SenderBlock(msg, senderMarker, senderBlock), nil
 }
 
+type agentV3SoulFileCache struct {
+	mu      sync.Mutex
+	path    string
+	size    int64
+	modTime time.Time
+	content string
+}
+
+var soulFileCache agentV3SoulFileCache
+
+func readAgentV3SoulFile(path string) (string, error) {
+	info, err := os.Stat(path)
+	if err != nil {
+		return "", fmt.Errorf("agent v3 read soul_path: %w", err)
+	}
+	soulFileCache.mu.Lock()
+	if soulFileCache.path == path && soulFileCache.size == info.Size() && soulFileCache.modTime.Equal(info.ModTime()) {
+		cached := soulFileCache.content
+		soulFileCache.mu.Unlock()
+		return cached, nil
+	}
+	soulFileCache.mu.Unlock()
+
+	f, err := os.Open(path)
+	if err != nil {
+		return "", fmt.Errorf("agent v3 read soul_path: %w", err)
+	}
+	defer func() { _ = f.Close() }()
+
+	openedInfo, err := f.Stat()
+	if err != nil {
+		return "", fmt.Errorf("agent v3 read soul_path: %w", err)
+	}
+	data, err := io.ReadAll(f)
+	if err != nil {
+		return "", fmt.Errorf("agent v3 read soul_path: %w", err)
+	}
+	content := strings.TrimSpace(string(data))
+
+	soulFileCache.mu.Lock()
+	soulFileCache.path = path
+	soulFileCache.size = openedInfo.Size()
+	soulFileCache.modTime = openedInfo.ModTime()
+	soulFileCache.content = content
+	soulFileCache.mu.Unlock()
+	return content, nil
+}
+
 func renderAgentV3Soul(cc *CompiledAgent, tc *TurnContext) (string, error) {
+	var agentCfg *config.AgentConfig
+	if cc != nil && cc.Config != nil {
+		agentCfg = cc.Config
+	} else if tc != nil {
+		agentCfg = tc.Config
+	}
+	background := tc != nil && tc.Background
+
 	soul := ""
-	if config.BotConfig != nil && config.BotConfig.AgentV3 != nil && strings.TrimSpace(config.BotConfig.AgentV3.SoulPath) != "" {
-		data, err := os.ReadFile(strings.TrimSpace(config.BotConfig.AgentV3.SoulPath))
-		if err != nil {
-			return "", fmt.Errorf("agent v3 read soul_path: %w", err)
-		}
-		soul = strings.TrimSpace(string(data))
-	} else if cc.SystemTemplate != nil {
-		if tc != nil && tc.Config != nil && tc.Config.UsesReplyChain() {
-			if err := validateReplySessionTemplate(cc.SystemTemplate); err != nil {
-				return "", fmt.Errorf("agent %q: %w", cc.Name, err)
-			}
-			rendered, err := renderReplySessionTemplate(cc.SystemTemplate, tc)
+	if agentCfg.ShouldUseSoul(background) && config.BotConfig != nil && config.BotConfig.AgentV3 != nil {
+		if soulPath := strings.TrimSpace(config.BotConfig.AgentV3.SoulPath); soulPath != "" {
+			var err error
+			soul, err = readAgentV3SoulFile(soulPath)
 			if err != nil {
 				return "", err
 			}
-			soul = rendered
-			return joinAgentV3PromptBlocks(soul, cc.SkillPromptAddons), nil
 		}
-		templateText := ""
-		if cc.SystemTemplate.Tree != nil && cc.SystemTemplate.Tree.Root != nil {
-			templateText = cc.SystemTemplate.Tree.Root.String()
-		}
-		if field := agentV3DynamicSystemField(templateText); field != "" {
-			return "", fmt.Errorf("%w %s; move it to prompt_template or dynamic suffix", errAgentV3DynamicSystemPrompt, field)
-		}
-		pd := PromptData{}
-		if tc.BotUser != nil {
-			pd.BotUsername = tc.BotUser.Username
-		}
-		var buf bytes.Buffer
-		if err := cc.SystemTemplate.Execute(&buf, pd); err != nil {
-			return "", fmt.Errorf("failed to render system prompt: %w", err)
-		}
-		soul = strings.TrimSpace(buf.String())
 	}
-	return joinAgentV3PromptBlocks(soul, cc.SkillPromptAddons), nil
+
+	systemPrompt := ""
+	if cc != nil && cc.SystemTemplate != nil {
+		var err error
+		systemPrompt, err = renderAgentV3SystemTemplate(cc, tc, agentCfg)
+		if err != nil {
+			return "", err
+		}
+	}
+
+	var addons string
+	if cc != nil {
+		addons = cc.SkillPromptAddons
+	}
+	return joinAgentV3PromptBlocks(soul, systemPrompt, addons), nil
+}
+
+func renderAgentV3SystemTemplate(cc *CompiledAgent, tc *TurnContext, agentCfg *config.AgentConfig) (string, error) {
+	if agentCfg != nil && agentCfg.UsesReplyChain() {
+		if err := validateReplySessionTemplate(cc.SystemTemplate); err != nil {
+			return "", fmt.Errorf("agent %q: %w", cc.Name, err)
+		}
+		return renderReplySessionTemplate(cc.SystemTemplate, tc)
+	}
+	templateText := ""
+	if cc.SystemTemplate.Tree != nil && cc.SystemTemplate.Tree.Root != nil {
+		templateText = cc.SystemTemplate.Tree.Root.String()
+	}
+	if field := agentV3DynamicSystemField(templateText); field != "" {
+		return "", fmt.Errorf("%w %s; move it to prompt_template or dynamic suffix", errAgentV3DynamicSystemPrompt, field)
+	}
+	pd := PromptData{}
+	if tc != nil && tc.BotUser != nil {
+		pd.BotUsername = tc.BotUser.Username
+	}
+	var buf bytes.Buffer
+	if err := cc.SystemTemplate.Execute(&buf, pd); err != nil {
+		return "", fmt.Errorf("failed to render system prompt: %w", err)
+	}
+	return strings.TrimSpace(buf.String()), nil
 }
 
 func joinAgentV3PromptBlocks(blocks ...string) string {

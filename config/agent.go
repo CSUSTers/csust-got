@@ -356,6 +356,7 @@ type AgentConfig struct {
 	Temperature     *float32           `mapstructure:"temperature"`
 	PlaceHolder     string             `mapstructure:"place_holder"`
 	ErrorMessage    string             `mapstructure:"error_message"` // 添加错误提示消息配置
+	UseSoul         *bool              `mapstructure:"use_soul"`
 	SystemPrompt    JoinableString     `mapstructure:"system_prompt"`
 	PromptTemplate  JoinableString     `mapstructure:"prompt_template"`
 	Trigger         []*AgentTrigger    `mapstructure:"trigger"`
@@ -367,6 +368,15 @@ type AgentConfig struct {
 	Agent    *AgentOptions       `mapstructure:"agent"`
 	Features FeatureSetting      `mapstructure:"features"`
 	Filters  AgentFilterSettings `mapstructure:"filters"`
+}
+
+// ShouldUseSoul reports whether global agent_v3.soul_path should be prepended to this agent's system prompt.
+// When omitted, interactive agents inherit soul_path while background runs (such as cron) skip it.
+func (ccs *AgentConfig) ShouldUseSoul(background bool) bool {
+	if ccs != nil && ccs.UseSoul != nil {
+		return *ccs.UseSoul
+	}
+	return !background
 }
 
 // AgentSessionConfig controls per-agent DAG context saving and loading.

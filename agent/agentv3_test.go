@@ -238,6 +238,25 @@ func TestValidateAgentV3StartupConfig(t *testing.T) {
 	require.Error(t, err)
 	assert.ErrorContains(t, err, "invalid SearXNG config")
 	assert.ErrorContains(t, err, "agent_v3.skills.searxng.base_url")
+
+	missingSoul := filepath.Join(t.TempDir(), "missing-soul.md")
+	config.BotConfig = &config.Config{
+		Agents: &config.AgentV3Configs{enabledAgent},
+		AgentV3: &config.AgentV3Config{
+			Enable:   true,
+			SoulPath: missingSoul,
+			Runtime:  config.AgentV3RuntimeConfig{Enable: true, Mode: "remote_http"},
+			Skills:   config.AgentV3SkillsConfig{Mode: "system_prompt"},
+		},
+	}
+	err = validateAgentV3StartupConfig()
+	require.Error(t, err)
+	assert.ErrorContains(t, err, "soul_path")
+
+	useFalse := false
+	noSoulAgent := &config.AgentConfig{Name: "no-soul", UseSoul: &useFalse, Agent: &config.AgentOptions{Enable: true}}
+	config.BotConfig.Agents = &config.AgentV3Configs{noSoulAgent}
+	require.NoError(t, validateAgentV3StartupConfig())
 }
 
 func snapshotCompiledAgents() map[string]*CompiledAgent {
