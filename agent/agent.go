@@ -548,11 +548,8 @@ func CompileAgent(ctx context.Context, chatCfg *config.AgentConfig, mcpMgr *McpM
 		if err := validateReplySessionTemplate(promptTpl); err != nil {
 			return nil, fmt.Errorf("agent %q: %w", chatCfg.Name, err)
 		}
-		hasSoulPath := config.BotConfig != nil && config.BotConfig.AgentV3 != nil && strings.TrimSpace(config.BotConfig.AgentV3.SoulPath) != ""
-		if !hasSoulPath {
-			if err := validateReplySessionTemplate(systemTpl); err != nil {
-				return nil, fmt.Errorf("agent %q: %w", chatCfg.Name, err)
-			}
+		if err := validateReplySessionTemplate(systemTpl); err != nil {
+			return nil, fmt.Errorf("agent %q: %w", chatCfg.Name, err)
 		}
 	}
 

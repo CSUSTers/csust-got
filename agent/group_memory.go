@@ -9,6 +9,7 @@ import (
 
 	"csust-got/config"
 	"csust-got/orm"
+
 	tb "gopkg.in/telebot.v3"
 )
 
@@ -21,9 +22,9 @@ const (
 var (
 	errGroupMemoryDisabled         = errors.New("群记忆已关闭。")
 	errGroupMemoryUnknownSender    = errors.New("无法确认当前聊天或发送者。")
-	errGroupMemoryInvalidDirectory = errors.New("请指定分类和目录，并使用单行目录说明。")
+	errGroupMemoryInvalidDirectory = errors.New("请指定合法的分类和目录（不含 > / [ ] 或换行），目录说明须为单行。")
 	errGroupMemoryEmptyContent     = errors.New("条目内容不能为空。")
-	errGroupMemoryInvalidAdd       = errors.New("新增时请提供目录说明，条目 ID 将自动生成。")
+	errGroupMemoryInvalidAdd       = errors.New("新增群记忆时不需要指定 ID，ID 将自动生成。")
 	errGroupMemoryMissingID        = errors.New("请指定条目完整 ID。")
 	errGroupMemoryUnknownAction    = errors.New("未知的群记忆操作。")
 )
@@ -43,23 +44,39 @@ func manageGroupMemory(ctx context.Context, scope orm.AgentV3Scope, chat *tb.Cha
 	if denial := agentV3MemoryPolicyDenial(admin); denial != "" {
 		return "", groupMemoryDenialError(denial)
 	}
-	category, directory, description = strings.TrimSpace(category), strings.TrimSpace(directory), strings.TrimSpace(description)
-	if category == "" || directory == "" || strings.ContainsAny(category+directory, ">/[]\r\n") || strings.ContainsAny(description, "\r\n") {
+	category = strings.TrimSpace(category)
+	directory = strings.TrimSpace(directory)
+	description = strings.TrimSpace(description)
+	id = strings.TrimSpace(id)
+	content = strings.TrimSpace(content)
+
+	if strings.ContainsAny(category+directory, ">/[]\r\n") || strings.ContainsAny(description, "\r\n") {
 		return "", errGroupMemoryInvalidDirectory
 	}
-	content = strings.TrimSpace(content)
 	if (action == groupMemoryActionAdd || action == groupMemoryActionReplace) && content == "" {
 		return "", errGroupMemoryEmptyContent
 	}
+
 	var denial string
 	var err error
 	switch action {
 	case groupMemoryActionAdd:
-		if id != "" || description == "" {
+		if id != "" {
 			return "", errGroupMemoryInvalidAdd
 		}
+		if category == "" || directory == "" {
+			return "", errGroupMemoryInvalidDirectory
+		}
 		id = newAgentV3MemoryID()
-		item := orm.AgentV3MemoryItem{ID: id, Category: category, Directory: directory, Description: description, Content: content, CreatedBy: sender.ID, CreatedAt: time.Now()}
+		item := orm.AgentV3MemoryItem{
+			ID:          id,
+			Category:    category,
+			Directory:   directory,
+			Description: description,
+			Content:     content,
+			CreatedBy:   sender.ID,
+			CreatedAt:   time.Now(),
+		}
 		denial, err = orm.AddGroupMemory(ctx, scope, item, func(items []orm.AgentV3MemoryItem) string {
 			return agentV3MemoryWriteDenial(items, admin, sender.ID, content)
 		})
@@ -80,13 +97,12 @@ func manageGroupMemory(ctx context.Context, scope orm.AgentV3Scope, chat *tb.Cha
 					return "只能修改或删除自己添加的群记忆。"
 				}
 				if replacement != nil {
-					// Replacing a fact consumes no new slot, only its updated content size.
 					others := slices.Concat(items[:i], items[i+1:])
 					return agentV3MemoryWriteDenial(others, true, sender.ID, content)
 				}
 				return ""
 			}
-			return "该目录中没有这个条目 ID。"
+			return "未找到此条目 ID。"
 		})
 	default:
 		return "", errGroupMemoryUnknownAction

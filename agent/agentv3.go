@@ -92,22 +92,37 @@ func validateAgentV3StartupConfig() error {
 		return nil
 	}
 
+	var runtimeChecked bool
+	var needsSoul bool
+	cronRunner := config.BotConfig.AgentV3.CronConfig().RunnerAgent
 	for _, agentConfig := range *config.BotConfig.Agents {
 		if !agentConfig.IsAgentV3Enabled() {
 			continue
 		}
 
-		runtimeCfg := *config.BotConfig.AgentV3
-		runtimeCfg.Skills.Root = ""
-		if err := validateAgentV3RuntimeConfig(&runtimeCfg); err != nil {
-			return fmt.Errorf("agentv3: agent %q cannot use runtime: %w", agentConfig.Name, err)
+		if !runtimeChecked {
+			runtimeCfg := *config.BotConfig.AgentV3
+			runtimeCfg.Skills.Root = ""
+			if err := validateAgentV3RuntimeConfig(&runtimeCfg); err != nil {
+				return fmt.Errorf("agentv3: agent %q cannot use runtime: %w", agentConfig.Name, err)
+			}
+			if config.BotConfig.AgentV3.Skills.BuiltinInjectionEnabled() {
+				if err := config.BotConfig.AgentV3.ValidateSearXNG(); err != nil {
+					return fmt.Errorf("agentv3: agent %q has invalid SearXNG config: %w", agentConfig.Name, err)
+				}
+			}
+			runtimeChecked = true
 		}
-		if config.BotConfig.AgentV3.Skills.BuiltinInjectionEnabled() {
-			if err := config.BotConfig.AgentV3.ValidateSearXNG(); err != nil {
-				return fmt.Errorf("agentv3: agent %q has invalid SearXNG config: %w", agentConfig.Name, err)
+		if agentConfig.ShouldUseSoul(cronRunner != "" && agentConfig.Name == cronRunner) {
+			needsSoul = true
+		}
+	}
+	if needsSoul {
+		if soulPath := strings.TrimSpace(config.BotConfig.AgentV3.SoulPath); soulPath != "" {
+			if _, err := readAgentV3SoulFile(soulPath); err != nil {
+				return fmt.Errorf("agentv3: %w", err)
 			}
 		}
-		return nil
 	}
 
 	return nil

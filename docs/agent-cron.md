@@ -94,15 +94,16 @@ The `cron` field accepts these schedules:
 | `@at <duration>` | Once after a delay, e.g. `@at 10m` or `@at 1h30m` |
 | `@at <datetime>` | Once at RFC3339 with offset/Z, or local `YYYY-MM-DD HH:MM` |
 | `@at HH:MM` | Once at the next strictly future occurrence of this local time |
-| `@at tomorro HH:MM` | Once on the next local calendar day, e.g. `@at tomorro 09:00` |
+| `@at tomorrow HH:MM` | Once on the next local calendar day, e.g. `@at tomorrow 09:00` (case-insensitive; legacy `tomorro` still accepted) |
 | `@daily HH:MM` | Daily, e.g. `@daily 09:05` |
 | `@month <1-31> HH:MM` / `@monthly <1-31> HH:MM` | Monthly on this day; skip months without it |
 | `@week <0-7\|weekday> HH:MM` / `@weekly <0-7\|weekday> HH:MM` | Weekly, e.g. `@weekly 1 09:00` or `@weekly Wednesday 09:00`; 0/7 is Sunday |
 | `@every <weekday> HH:MM` | Weekly calendar schedule, e.g. `@every Wed 09:00`; weekday must be a name, not a number |
 | `@every <duration>` | Fixed delay, e.g. `@every 90s` |
 
-Times are 24-hour `HH:MM`, without seconds. `tomorro` is the exact accepted spelling;
-`tomorrow`, bare `@daily`, and other macros are not supported. Weekly aliases require
+Times are 24-hour `HH:MM`, without seconds. `tomorrow` is case-insensitive
+(legacy spelling `tomorro` remains accepted for compatibility); bare `@daily`
+and other macros are not supported. Weekly aliases require
 both a weekday and `HH:MM` (e.g. `@every Wed` and `@weekly Wed` are invalid); there
 is no default time. Names are case-insensitive, with exactly three-letter or full
 English forms (`Sun`/`Sunday` through `Sat`/`Saturday`). Numeric weekdays 0–7 remain
@@ -119,7 +120,7 @@ timezone. New absolute deadlines at or before now are rejected. Once resolved,
 relative delay on restart. Equal absolute deadlines deduplicate; the same `@at 10m`
 at different request times does **not** promise idempotency.
 
-Explicit local dates and `tomorro` reject nonexistent DST times. Repeated local
+Explicit local dates and `tomorrow` reject nonexistent DST times. Repeated local
 times choose the earliest strictly future instant and execute once only. Bare
 `@at HH:MM` skips a nonexistent local time to the next date where it exists.
 Tomorrow means the next calendar date, not a 24-hour delay. Daily/monthly/weekly
@@ -270,6 +271,10 @@ Candidate discovery selects at most one eligible task per chat per poll and scan
 past duplicates, so one chat's task backlog cannot fill the candidate batch and
 hide other eligible chats. Background tool errors are also redacted before being
 returned to the model, including through the production error-wrapper path.
+In interactive cron tool calls (`delegate` / `cron_tasks`), validation and domain
+errors return both `code` and a specific static `message` (for example missing
+prompt sections, invalid schedule syntax, or version conflicts), while raw
+storage/transport errors remain redacted as `unavailable: task operation was not completed`.
 
 ## 部署与配置
 

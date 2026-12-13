@@ -14,11 +14,21 @@ agents:
     # Keep the existing model, agent, triggers, filters, and format settings.
 ```
 
-`context_mode` is not a trigger setting. Accepted values are `chat`, `reply_chain`, and the omitted default; other values stop startup validation. `soul_path` still takes precedence over `system_prompt` and is always loaded as plain text.
+`context_mode` is not a trigger setting. Accepted values are `chat`, `reply_chain`, and the omitted default; other values stop startup validation. `agent_v3.soul_path` (plain text, validated at startup and cached by mtime/size) and `agents[].system_prompt` combine in order (`soul_path` followed by `system_prompt`). Set `agents[].use_soul: false` to omit the global soul on a specific agent; when `use_soul` is omitted, interactive agents inherit `soul_path` (`true`) while background cron runs skip it (`false`).
+
+### 部署与配置（Soul 与 `system_prompt`）
+
+| 键名与路径 | 默认值 | 不配置时的行为 | 挂载 / 环境变量 / TZ |
+| --- | --- | --- | --- |
+| `agent_v3.soul_path` | `""`（示例 `docs/agent_v3_soul.md`） | 仅使用各 agent 的 `system_prompt` | 指向外部文件时需只读挂载到容器对应路径；无额外环境变量或 TZ 依赖 |
+| `agents[].use_soul` | 省略（交互 `true` / 后台 cron `false`） | 交互 agent 自动叠加全局 `soul_path` 与自身 `system_prompt`；后台 cron 自动跳过全局 `soul_path` | 无 |
+
+- **迁移说明**：已有部署若同时配置了 `agent_v3.soul_path` 与 `agents[].system_prompt`，升级后两段提示词会共同生效（不再静默忽略 `system_prompt`），且启动期会校验 `soul_path` 可读与 `reply_chain` 下 `system_prompt` 模板合法性。后台 `cron-runner` 无需修改配置即可自动跳过全局 `soul_path`；如某个交互 agent 不希望混入全局人设，显式设 `use_soul: false` 即可。
+- **回滚方式**：直接切回旧版本镜像即可，无持久化数据迁移。
 
 ## Template migration
 
-In `reply_chain` mode, `system_prompt` (when it is effective) and `prompt_template` may use only `DateTime`, `CurrentDateCN`, and `BotUsername`. Remove `Input`, `ContextMessages`, `ContextText`, `ContextXml`, and `ReplyToXml` interpolation rather than removing the real user message: selected reply-session messages are supplied directly to the model. Use `context_mode: chat` when a template genuinely needs the old chat interpolation surface.
+In `reply_chain` mode, `system_prompt` and `prompt_template` may use only `DateTime`, `CurrentDateCN`, and `BotUsername`. Remove `Input`, `ContextMessages`, `ContextText`, `ContextXml`, and `ReplyToXml` interpolation rather than removing the real user message: selected reply-session messages are supplied directly to the model. Use `context_mode: chat` when a template genuinely needs the old chat interpolation surface.
 
 ## Session boundaries and limits
 
