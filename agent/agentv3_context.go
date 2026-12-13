@@ -116,7 +116,7 @@ func prepareAgentV3Turn(ctx context.Context, cc *CompiledAgent, tc *TurnContext,
 		}
 		lines := make([]string, 0, len(directories))
 		for _, dir := range directories {
-			lines = append(lines, fmt.Sprintf("- %s > %s：%s", dir.Category, dir.Directory, dir.Description))
+			lines = append(lines, fmt.Sprintf("- %s > %s：%s（%d条）", dir.Category, dir.Directory, dir.Description, len(dir.IDs)))
 		}
 		directory = strings.Join(lines, "\n")
 	}
@@ -358,10 +358,6 @@ func prepareAgentV3Turn(ctx context.Context, cc *CompiledAgent, tc *TurnContext,
 		}
 	}
 	if !tc.Background {
-		tc.memoryHasHistory = lo.ContainsBy(messages[len(frame):currentStart], func(m *schema.Message) bool {
-			return (m.Role == schema.User || m.Role == schema.Assistant) && len(m.ToolCalls) == 0 &&
-				(strings.TrimSpace(m.Content) != "" || len(m.UserInputMultiContent) != 0)
-		})
 		setAgentV3SessionBaseline(tc, messages, len(frame), currentStart)
 	}
 

@@ -238,3 +238,82 @@ func TestGroupMemoryRechecksCapacityAfterConcurrentChange(t *testing.T) {
 		})
 	}
 }
+
+func TestGroupMemoryListSearchAndIDOnlyOperations(t *testing.T) {
+	setupAgentV3Redis(t)
+	ctx := t.Context()
+	scope := AgentV3Scope{Bot: "bot", Platform: "tg", ChatID: -100}
+
+	denial, err := AddGroupMemory(ctx, scope, AgentV3MemoryItem{
+		ID: "no-desc", Category: "活动", Directory: "例会", Content: "周五开会",
+	}, nil)
+	require.NoError(t, err)
+	require.NotEmpty(t, denial, "creating a new directory requires a description")
+
+	t1 := time.Date(2026, 12, 1, 10, 0, 0, 0, time.UTC)
+	t2 := t1.Add(time.Minute)
+	for _, item := range []AgentV3MemoryItem{
+		{ID: "mem_1", Category: "活动", Directory: "例会", Description: "例会时间地点", Content: "周五下午三点图书馆开会", CreatedBy: 7, CreatedAt: t1},
+		{ID: "mem_2", Category: "活动", Directory: "例会", Content: "自带笔记本电脑", CreatedBy: 7, CreatedAt: t2},
+		{ID: "mem_3", Category: "校园", Directory: "教务", Description: "教务联系方式", Content: "教务处电话 0731-85258000", CreatedBy: 8, CreatedAt: t2},
+	} {
+		denial, err := AddGroupMemory(ctx, scope, item, nil)
+		require.NoError(t, err)
+		require.Empty(t, denial)
+	}
+
+	byID, err := ReadGroupMemory(ctx, scope, "", "", "mem_2")
+	require.NoError(t, err)
+	require.NotNil(t, byID)
+	require.Equal(t, "例会时间地点", byID.Description, "existing directory description is inherited")
+	require.Equal(t, "自带笔记本电脑", byID.Content)
+
+	dirItems, err := ListGroupMemoryItems(ctx, scope, "活动", "例会")
+	require.NoError(t, err)
+	require.Len(t, dirItems, 2)
+	require.Equal(t, "mem_1", dirItems[0].ID)
+	require.Equal(t, "mem_2", dirItems[1].ID)
+
+	catItems, err := ListGroupMemoryItems(ctx, scope, "校园", "")
+	require.NoError(t, err)
+	require.Len(t, catItems, 1)
+	require.Equal(t, "mem_3", catItems[0].ID)
+
+	allItems, err := ListGroupMemoryItems(ctx, scope, "", "")
+	require.NoError(t, err)
+	require.Len(t, allItems, 3)
+
+	hits, err := SearchGroupMemory(ctx, scope, "", "", "图书馆 周五")
+	require.NoError(t, err)
+	require.Len(t, hits, 1)
+	require.Equal(t, "mem_1", hits[0].ID)
+
+	hits, err = SearchGroupMemory(ctx, scope, "校园", "", "8525")
+	require.NoError(t, err)
+	require.Len(t, hits, 1)
+	require.Equal(t, "mem_3", hits[0].ID)
+
+	hits, err = SearchGroupMemory(ctx, scope, "活动", "", "8525")
+	require.NoError(t, err)
+	require.Empty(t, hits, "category filter applies together with query")
+
+	hits, err = SearchGroupMemory(ctx, scope, "", "", "不存在的关键词")
+	require.NoError(t, err)
+	require.Empty(t, hits)
+
+	updated := "改到周六上午十点"
+	denial, err = ChangeGroupMemory(ctx, scope, "", "", "mem_1", &updated, nil)
+	require.NoError(t, err)
+	require.Empty(t, denial)
+	reloaded, err := ReadGroupMemory(ctx, scope, "", "", "mem_1")
+	require.NoError(t, err)
+	require.Equal(t, updated, reloaded.Content)
+
+	denial, err = ChangeGroupMemory(ctx, scope, "", "", "mem_3", nil, nil)
+	require.NoError(t, err)
+	require.Empty(t, denial)
+	catalog, err := GroupMemoryCatalog(ctx, scope)
+	require.NoError(t, err)
+	require.Len(t, catalog, 1, "emptied directory is removed from catalog")
+	require.Equal(t, "活动", catalog[0].Category)
+}
