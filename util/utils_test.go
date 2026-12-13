@@ -33,3 +33,9 @@ func TestFloodRetryAfterIgnoresOtherErrors(t *testing.T) {
 		assert.Zero(t, wait)
 	}
 }
+
+func TestGetNameHandlesNilAndFormatsNames(t *testing.T) {
+	assert.Equal(t, "", GetName(nil))
+	assert.Equal(t, "Alice", GetName(&tb.User{FirstName: "Alice"}))
+	assert.Equal(t, "Alice Smith", GetName(&tb.User{FirstName: "Alice", LastName: "Smith"}))
+}

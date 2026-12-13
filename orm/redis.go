@@ -177,24 +177,27 @@ func ResetBannedDuration(chatID int64, bannedID int64, d time.Duration) bool {
 
 // AddBanDuration add ban duration.
 func AddBanDuration(chatID int64, bannerID, bannedID int64, ad time.Duration) bool {
+	d := GetBannedDuration(chatID, bannedID)
+	if d <= 0 || !ResetBannedDuration(chatID, bannedID, ad+d) {
+		return false
+	}
 	// SYSTEM has SUPER SUPER POWER, so no need to CD
 	if bannerID != 0 {
 		MakeBannerCD(chatID, bannerID, util.GetBanCD(ad))
 	}
-	d := GetBannedDuration(chatID, bannedID)
-	return d != 0 && ResetBannedDuration(chatID, bannedID, ad+d)
+	return true
 }
 
 // Ban ban someone.
 func Ban(chatID int64, bannerID, bannedID int64, d time.Duration) bool {
-	// SYSTEM has SUPER SUPER POWER, so no need to CD
-	if bannerID != 0 {
-		MakeBannerCD(chatID, bannerID, util.GetBanCD(d))
-	}
 	err := WriteBool(wrapKeyWithChatMember("banned", chatID, bannedID), true, d)
 	if err != nil {
 		log.Error("Ban failed", zap.Int64("chatID", chatID), zap.Int64("userID", bannedID), zap.Error(err))
 		return false
+	}
+	// SYSTEM has SUPER SUPER POWER, so no need to CD
+	if bannerID != 0 {
+		MakeBannerCD(chatID, bannerID, util.GetBanCD(d))
 	}
 	return true
 }

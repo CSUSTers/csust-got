@@ -1,4 +1,4 @@
-.PHONY: get build test fmt deploy run clean
+.PHONY: deps build test fmt deploy run clean
 
 PROJECT := csust-got
 ifeq ($(VERSION),) 
@@ -20,13 +20,10 @@ LDFLAGS += -X $(FLAGPKG).buildTime=$(BUILDTIME)
 CGOFLAG = 0
 OUTPUT = got
 
-get:
-	go get -v .
-
 deps:
 	go mod download
 
-build: get
+build:
 	CGO_ENABLED=$(CGOFLAG) \
 	go build -o $(OUTPUT) .
 
