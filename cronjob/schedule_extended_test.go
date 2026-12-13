@@ -45,17 +45,19 @@ func TestScheduleC03BareAtWallTimeFindsNextExistingDay(t *testing.T) {
 	}
 }
 
-func TestScheduleC04TomorroUsesLocalCalendarDate(t *testing.T) {
-	for _, tt := range []struct{ now, want string }{
-		{"2026-09-23T10:00:00+08:00", "2026-09-24T01:00:00Z"},
-		{"2026-01-31T23:30:00+08:00", "2026-02-01T01:00:00Z"},
-		{"2026-12-31T23:30:00+08:00", "2027-01-01T01:00:00Z"},
-	} {
-		now, err := time.Parse(time.RFC3339, tt.now)
-		require.NoError(t, err)
-		s, err := Resolve("@at tomorro 09:00", "Asia/Shanghai", now)
-		require.NoError(t, err)
-		assert.Equal(t, "@at "+tt.want, s.Expression())
+func TestScheduleC04TomorrowUsesLocalCalendarDate(t *testing.T) {
+	for _, keyword := range []string{"tomorrow", "TOMORROW", "tomorro"} {
+		for _, tt := range []struct{ now, want string }{
+			{"2026-09-23T10:00:00+08:00", "2026-09-24T01:00:00Z"},
+			{"2026-01-31T23:30:00+08:00", "2026-02-01T01:00:00Z"},
+			{"2026-12-31T23:30:00+08:00", "2027-01-01T01:00:00Z"},
+		} {
+			now, err := time.Parse(time.RFC3339, tt.now)
+			require.NoError(t, err)
+			s, err := Resolve("@at "+keyword+" 09:00", "Asia/Shanghai", now)
+			require.NoError(t, err, keyword)
+			assert.Equal(t, "@at "+tt.want, s.Expression())
+		}
 	}
 }
 
@@ -190,7 +192,7 @@ func TestScheduleC08C09RejectUnrecognizedOrOutOfRangeSyntax(t *testing.T) {
 		"@every 0s", "@every -1s", "@every 1ns", "@every 1.5ms", "@every 2562048h",
 		"@at 1ns", "@at 10000000000000000000h", "@at 1d", "@daily 24:00", "@daily 09:60",
 		"@month 0 09:00", "@monthly 32 09:00", "@weekly 8 09:00", "@weekly -1 09:00",
-		"@daily", "@yearly", "@daily 09:00 extra", "@at tomorrow 09:00",
+		"@daily", "@yearly", "@daily 09:00 extra", "@at tomorrow 09:00 extra",
 		"@every Wed", "@weekly Wed", "@week Wednesday", "@every 90s 09:00", "@every 3 09:00",
 		"@week Weds 09:00", "@weekly Thurs 09:00", "@every 星期三 09:00", "@week ſaturday 09:00",
 		"@weekly Mon,Tue 09:00", "@week Mon-Fri 09:00", "@every Wed 09:00 extra",
@@ -210,7 +212,7 @@ func TestScheduleC08C09RejectUnrecognizedOrOutOfRangeSyntax(t *testing.T) {
 }
 
 func TestScheduleC10NewYorkGapFoldAndRecurringFold(t *testing.T) {
-	for _, input := range []string{"@at 2026-03-08 02:30", "@at tomorro 02:30"} {
+	for _, input := range []string{"@at 2026-03-08 02:30", "@at tomorrow 02:30", "@at tomorro 02:30"} {
 		now := time.Date(2026, 3, 7, 12, 0, 0, 0, time.UTC)
 		_, err := Resolve(input, "America/New_York", now)
 		require.ErrorIs(t, err, ErrInvalidArgument)
@@ -244,8 +246,10 @@ func TestScheduleC10NewYorkGapFoldAndRecurringFold(t *testing.T) {
 func TestScheduleC11LordHoweHalfHourGapFoldAndTomorro(t *testing.T) {
 	_, err := Resolve("@at 2026-10-04 02:15", "Australia/Lord_Howe", time.Date(2026, 10, 3, 12, 0, 0, 0, time.UTC))
 	require.ErrorIs(t, err, ErrInvalidArgument)
-	_, err = Resolve("@at tomorro 02:15", "Australia/Lord_Howe", time.Date(2026, 10, 2, 15, 0, 0, 0, time.UTC))
-	require.ErrorIs(t, err, ErrInvalidArgument)
+	for _, input := range []string{"@at tomorrow 02:15", "@at tomorro 02:15"} {
+		_, err = Resolve(input, "Australia/Lord_Howe", time.Date(2026, 10, 2, 15, 0, 0, 0, time.UTC))
+		require.ErrorIs(t, err, ErrInvalidArgument, input)
+	}
 	for _, tt := range []struct{ now, want string }{
 		{"2026-04-04T13:00:00Z", "@at 2026-04-04T14:45:00Z"},
 		{"2026-04-04T14:45:00Z", "@at 2026-04-04T15:15:00Z"},
@@ -256,9 +260,11 @@ func TestScheduleC11LordHoweHalfHourGapFoldAndTomorro(t *testing.T) {
 		require.NoError(t, err)
 		assert.Equal(t, tt.want, s.Expression())
 	}
-	tomorrow, err := Resolve("@at tomorro 03:00", "Australia/Lord_Howe", time.Date(2026, 10, 3, 12, 0, 0, 0, time.UTC))
-	require.NoError(t, err)
-	assert.Equal(t, "@at 2026-10-03T16:00:00Z", tomorrow.Expression())
+	for _, input := range []string{"@at tomorrow 03:00", "@at tomorro 03:00"} {
+		tomorrow, err := Resolve(input, "Australia/Lord_Howe", time.Date(2026, 10, 3, 12, 0, 0, 0, time.UTC))
+		require.NoError(t, err, input)
+		assert.Equal(t, "@at 2026-10-03T16:00:00Z", tomorrow.Expression())
+	}
 }
 
 func TestScheduleC12ExpiredAbsoluteCanBeReparsedInAnyTimezone(t *testing.T) {

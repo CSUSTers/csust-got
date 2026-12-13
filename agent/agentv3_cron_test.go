@@ -140,12 +140,17 @@ func (f *cronFixture) deliver(t *testing.T, task cronjob.Task) cronjob.Task {
 
 func TestCronToolsValidationOwnershipAndScope(t *testing.T) {
 	f := newCronFixture(t)
-	for _, args := range []map[string]any{
-		{"cron": "@daily", "prompt": testCronPrompt},
-		{"cron": "* * * * *", "prompt": "missing sections"},
-		{"cron": "* * * * *", "prompt": testCronPrompt, "chat_id": 9},
+	for _, tc := range []struct {
+		args    map[string]any
+		wantMsg string
+	}{
+		{args: map[string]any{"cron": "@daily", "prompt": testCronPrompt}, wantMsg: "@daily requires HH:MM"},
+		{args: map[string]any{"cron": "* * * * *", "prompt": "missing sections"}, wantMsg: "missing ## Context"},
+		{args: map[string]any{"cron": "* * * * *", "prompt": testCronPrompt, "chat_id": 9}, wantMsg: `unknown field "chat_id"`},
 	} {
-		require.Equal(t, "invalid_argument", f.invoke(t, false, args)["code"])
+		resp := f.invoke(t, false, tc.args)
+		require.Equal(t, "invalid_argument", resp["code"])
+		require.Contains(t, resp["message"], tc.wantMsg)
 	}
 	task := f.create(t)
 	require.Equal(t, int64(77), task.ThreadID)
@@ -155,18 +160,39 @@ func TestCronToolsValidationOwnershipAndScope(t *testing.T) {
 	out := f.invoke(t, true, map[string]any{"action": "get", "task_id": task.ID})
 	require.Equal(t, testCronPrompt, out["prompt"])
 	f.tc.Message.Sender.ID = 8
-	require.Equal(t, "forbidden", f.invoke(t, true, map[string]any{"action": "delete", "task_id": task.ID, "expected_version": task.Version})["code"])
+	forbidden := f.invoke(t, true, map[string]any{"action": "delete", "task_id": task.ID, "expected_version": task.Version})
+	require.Equal(t, "forbidden", forbidden["code"])
+	require.Contains(t, forbidden["message"], "only the task creator may delete it")
 	f.tc.Message.Sender.ID = 7
-	require.Equal(t, "conflict", f.invoke(t, true, map[string]any{"action": "update", "task_id": task.ID, "expected_version": 99, "cron": "0 * * * *"})["code"])
+	conflict := f.invoke(t, true, map[string]any{"action": "update", "task_id": task.ID, "expected_version": 99, "cron": "0 * * * *"})
+	require.Equal(t, "conflict", conflict["code"])
+	require.Contains(t, conflict["message"], "task version changed")
 	updated := f.invoke(t, true, map[string]any{"action": "update", "task_id": task.ID, "expected_version": task.Version, "cron": "0 * * * *"})
 	require.Equal(t, float64(task.Version+1), updated["version"])
 	f.tc.ChatID, f.tc.Message.Chat.ID = -200, -200
 	require.Equal(t, "not_found", f.invoke(t, true, map[string]any{"action": "get", "task_id": task.ID})["code"])
 	f.tc.ChatID, f.tc.Message.Chat.ID = -100, -100
+	invalidAction := f.invoke(t, true, map[string]any{"action": "cancel", "task_id": task.ID})
+	require.Equal(t, "invalid_argument", invalidAction["code"])
+	require.Contains(t, invalidAction["message"], "action must be one of list, get, delete, update, retry")
 	require.Equal(t, true, f.invoke(t, true, map[string]any{"action": "delete", "task_id": task.ID, "expected_version": task.Version + 1})["deleted"])
+	tomorrowTask := f.createSchedule(t, "@at tomorrow 09:00")
+	require.True(t, strings.HasPrefix(tomorrowTask.Cron, "@at "))
+	redactedJSON, err := cronToolError(errCronRedisSecretUnderTest)
+	require.NoError(t, err)
+	require.Contains(t, redactedJSON, "unavailable: task operation was not completed")
+	require.NotContains(t, redactedJSON, "Redis")
+	require.NotContains(t, redactedJSON, "secret")
+	for _, manage := range []bool{false, true} {
+		info, err := (&cronTool{manage: manage}).Info(t.Context())
+		require.NoError(t, err)
+		require.NotContains(t, info.Desc, cronScheduleDesc)
+		require.NotContains(t, info.Desc, cronUntilDesc)
+	}
 	defs := agentV3ToolDefinitionsText(false, false, false, true, false)
 	require.Contains(t, defs, "expected_version")
 	require.Contains(t, defs, "## Context")
+	require.Contains(t, defs, "tomorrow HH:MM")
 	require.NotContains(t, agentV3ToolDefinitionsText(false, false, false, false, false), "delegate")
 }
 

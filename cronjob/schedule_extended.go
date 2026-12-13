@@ -103,7 +103,7 @@ func resolveAt(parts []string, timezone string, now time.Time) (*Schedule, error
 			}
 			deadline = now.Add(duration)
 		}
-	case len(parts) == 3 && parts[1] == "tomorro":
+	case len(parts) == 3 && (strings.EqualFold(parts[1], "tomorrow") || strings.EqualFold(parts[1], "tomorro")):
 		minute, hour, parseErr := parseWallTime(parts[2])
 		if parseErr != nil {
 			return nil, parseErr
@@ -179,9 +179,6 @@ func asciiDigits(raw string) bool {
 }
 
 func resolveAlias(parts []string) (string, error) {
-	if len(parts) != 2 && len(parts) != 3 {
-		return "", NewError(CodeInvalidArgument, "invalid recurring schedule")
-	}
 	var wall string
 	day, weekday := "*", "*"
 	switch parts[0] {
@@ -213,6 +210,8 @@ func resolveAlias(parts []string) (string, error) {
 		}
 		weekday = strconv.Itoa(value)
 		wall = parts[2]
+	default:
+		return "", NewError(CodeInvalidArgument, "invalid recurring schedule")
 	}
 	minute, hour, err := parseWallTime(wall)
 	if err != nil {

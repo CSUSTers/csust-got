@@ -617,6 +617,8 @@ func TestBuildAgentV3StablePrefixIncludesSkillPromptBlockOnlyWhenProvided(t *tes
 	assert.Contains(t, withoutRich, "<agent_v3_execution_protocol>")
 	assert.NotContains(t, withoutRich, "<group_memory_directory>")
 	assert.NotContains(t, withoutRich, "\n<agent_v3_skills>\n")
+	assert.NotContains(t, withoutRich, "rich-message")
+	assert.NotContains(t, withoutRich, "telegram_rich_message")
 	assert.NotContains(t, withoutRich, "<tool_definitions>")
 
 	skillBlock := buildAgentV3SkillPromptBlock([]agentV3SkillDescriptor{{
