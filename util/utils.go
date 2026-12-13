@@ -122,6 +122,9 @@ func DeleteMessage(m *tb.Message) {
 
 // GetName can get user's name.
 func GetName(user *tb.User) string {
+	if user == nil {
+		return ""
+	}
 	name := user.FirstName
 	if user.LastName != "" {
 		name += " " + user.LastName

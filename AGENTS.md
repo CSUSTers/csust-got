@@ -134,6 +134,3 @@ MCP and MCPO servers are configured per agent, subagent, or skill with `ToolServ
 3. **`config.yaml` 示例同步更新**：新键必须出现在仓库内的 `config.yaml` 示例中，并带默认值或注释。
 4. **PR 描述勾选部署检查项**：按 `.github/PULL_REQUEST_TEMPLATE.md` 填写，未勾选或勾选不实视为未完成。
 5. 启动时未知配置键会以 warning 记录到日志。运维据此发现"代码已删、文档未改"或"文档写了、代码不认"的不一致，PR 作者在改键名时同样要检查这类告警。
-
-## Files to Ignore
-- `dict/` - Dictionary files, not part of core logic
