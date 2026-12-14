@@ -24,6 +24,7 @@ type TurnContext struct {
 	Trigger       *config.AgentTrigger
 	BotUser       *tb.User
 	RunID         string
+	SessionID     string
 	Namespace     string
 	RuntimeClient *RemoteRuntimeClient
 	V3            *AgentV3TurnState

@@ -32,10 +32,10 @@ type acceptanceRepo struct {
 	confirm    func(context.Context, session.Scope, session.Lease, time.Duration) error
 }
 
-func (r *acceptanceRepo) ConfirmLoaded(ctx context.Context, scope session.Scope, lease session.Lease, duration time.Duration) error {
+func (r *acceptanceRepo) ConfirmLoaded(ctx context.Context, scope session.Scope, lease session.Lease, duration time.Duration) (string, error) {
 	r.confirmed.Add(1)
 	if r.confirm != nil {
-		return r.confirm(ctx, scope, lease, duration)
+		return "", r.confirm(ctx, scope, lease, duration)
 	}
 	return r.Repository.ConfirmLoaded(ctx, scope, lease, duration)
 }

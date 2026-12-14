@@ -67,7 +67,7 @@ func (r *AgentV3SessionRepository) reserveRoot(t *sessionTxn, s sessionScopeKeys
 	if err != nil {
 		return nil, session.Lease{}, err
 	}
-	meta := &sessionMeta{Layout: sessionRedisLayout, Scope: req.Scope, ID: ids[1], Generation: ids[2], State: sessionDAGActive, LastActive: now.UnixMilli()}
+	meta := &sessionMeta{Layout: sessionRedisLayout, Scope: req.Scope, ID: ids[1], SessionID: req.SessionID, Generation: ids[2], State: sessionDAGActive, LastActive: now.UnixMilli()}
 	lease := session.Lease{DAGID: meta.ID, Generation: meta.Generation, Token: ids[3], Deadline: now.UnixMilli() + duration.Milliseconds()}
 	t.write(sessionRedisSet, d.meta, sessionEncode(meta))
 	t.write("hset", d.leases, lease.Token, sessionEncode(lease))

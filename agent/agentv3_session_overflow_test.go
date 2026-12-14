@@ -42,13 +42,13 @@ func (r *agentSessionGateRepository) ResolveAndPin(ctx context.Context, selectio
 	return r.Repository.ResolveAndPin(ctx, selection, token, duration)
 }
 
-func (r *agentSessionGateRepository) ConfirmLoaded(ctx context.Context, scope session.Scope, lease session.Lease, duration time.Duration) error {
+func (r *agentSessionGateRepository) ConfirmLoaded(ctx context.Context, scope session.Scope, lease session.Lease, duration time.Duration) (string, error) {
 	r.confirms.Add(1)
 	if r.onConfirm != nil {
 		r.onConfirm()
 	}
 	if r.confirmError != nil {
-		return r.confirmError
+		return "", r.confirmError
 	}
 	return r.Repository.ConfirmLoaded(ctx, scope, lease, duration)
 }

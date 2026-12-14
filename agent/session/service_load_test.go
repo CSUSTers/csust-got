@@ -83,7 +83,7 @@ func (r *fakeRepository) Renew(ctx context.Context, _ Scope, lease Lease, durati
 	return nil
 }
 
-func (r *fakeRepository) ConfirmLoaded(ctx context.Context, _ Scope, lease Lease, duration time.Duration) error {
+func (r *fakeRepository) ConfirmLoaded(ctx context.Context, _ Scope, lease Lease, duration time.Duration) (string, error) {
 	if r.confirm != nil {
 		r.confirm(ctx)
 	}
@@ -91,14 +91,14 @@ func (r *fakeRepository) ConfirmLoaded(ctx context.Context, _ Scope, lease Lease
 	defer r.mu.Unlock()
 	r.confirmed++
 	if err := ctx.Err(); err != nil {
-		return err
+		return "", err
 	}
 	if !r.valid(lease) {
-		return ErrFence
+		return "", ErrFence
 	}
 	r.lastActive = time.Now()
 	r.lease.Deadline = time.Now().Add(duration).UnixMilli()
-	return nil
+	return "", nil
 }
 
 func (r *fakeRepository) Release(ctx context.Context, _ Scope, lease Lease) error {

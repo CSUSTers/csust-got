@@ -33,10 +33,11 @@ var (
 )
 
 type agentV3SessionCompactJob struct {
-	scope  session.Scope
-	node   session.Node
-	agent  *config.AgentConfig
-	tokens int64
+	scope     session.Scope
+	node      session.Node
+	sessionID string
+	agent     *config.AgentConfig
+	tokens    int64
 }
 
 // agentV3SessionCompactor summarizes long DAG histories into a new root in the background.
@@ -133,7 +134,7 @@ func scheduleAgentV3SessionCompaction(tc *TurnContext, node session.Node, input 
 	if estimate.Tokens <= threshold && !estimate.Capped {
 		return
 	}
-	if s.compactor.enqueue(agentV3SessionCompactJob{scope: tc.Session.scope, node: node, agent: tc.Config, tokens: estimate.Tokens}) {
+	if s.compactor.enqueue(agentV3SessionCompactJob{scope: tc.Session.scope, node: node, sessionID: tc.SessionID, agent: tc.Config, tokens: estimate.Tokens}) {
 		zap.L().Debug("agentv3: session compaction scheduled", zap.String("agent", tc.Config.Name), zap.Int64("chat_id", tc.ChatID), zap.String("dag_id", node.Ref.DAGID), zap.String("node_id", node.Ref.NodeID), zap.Int64("estimated_tokens", estimate.Tokens), zap.Int64("threshold_tokens", threshold))
 	}
 }
@@ -174,6 +175,7 @@ func (c *agentV3SessionCompactor) compact(ctx context.Context, job agentV3Sessio
 	if modelCfg == nil {
 		return session.Node{}, errAgentV3SessionCompactNoModel
 	}
+	ctx = WithTurnContext(ctx, &TurnContext{Background: true, SessionID: job.sessionID})
 	mdl, err := c.newModel(ctx, modelCfg)
 	if err != nil {
 		return session.Node{}, err
@@ -195,7 +197,7 @@ func (c *agentV3SessionCompactor) compact(ctx context.Context, job agentV3Sessio
 		return session.Node{}, err
 	}
 	ref := job.node.Ref
-	return c.service.Commit(ctx, session.CommitRequest{Scope: job.scope, Agent: job.node.Agent, RunID: runID, Capture: capture, Receipt: session.DeliveryReceipt{MessageIDs: job.node.ReplyMessageIDs, RedirectFrom: &ref}})
+	return c.service.Commit(ctx, session.CommitRequest{Scope: job.scope, Agent: job.node.Agent, RunID: runID, SessionID: job.sessionID, Capture: capture, Receipt: session.DeliveryReceipt{MessageIDs: job.node.ReplyMessageIDs, RedirectFrom: &ref}})
 }
 
 // splitAgentV3SessionTurns separates the root bootstrap plus older deltas from the most

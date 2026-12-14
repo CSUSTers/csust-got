@@ -241,8 +241,11 @@ func (s *Service) LoadWithAcceptance(ctx context.Context, selection Selection, a
 	}
 	confirmCtx, cancelConfirm := context.WithTimeout(op, s.options.OperationTimeout)
 	defer cancelConfirm()
+	var sessionID string
 	err = s.files.WithScopeLock(confirmCtx, selection.Scope, func(*ScopeFiles) error {
-		return s.repo.ConfirmLoaded(confirmCtx, selection.Scope, pinned.Lease, s.options.LeaseDuration)
+		var err error
+		sessionID, err = s.repo.ConfirmLoaded(confirmCtx, selection.Scope, pinned.Lease, s.options.LeaseDuration)
+		return err
 	})
 	if err == nil {
 		err = confirmCtx.Err()
@@ -265,7 +268,7 @@ func (s *Service) LoadWithAcceptance(ctx context.Context, selection Selection, a
 	s.parents[parent] = struct{}{}
 	s.mu.Unlock()
 	go parent.heartbeat()
-	return LoadResult{Messages: messages, Parent: parent}, nil
+	return LoadResult{Messages: messages, Parent: parent, SessionID: sessionID}, nil
 }
 
 func loadBaseline(messages []*schema.Message, loadOnly bool) ([]Record, error) {
@@ -515,7 +518,7 @@ func (s *Service) Commit(ctx context.Context, req CommitRequest) (Node, error) {
 			node = *published
 			return nil
 		}
-		reservation := Reservation{Scope: req.Scope, Agent: req.Agent, RunID: req.RunID}
+		reservation := Reservation{Scope: req.Scope, Agent: req.Agent, RunID: req.RunID, SessionID: req.SessionID}
 		if req.Parent != nil {
 			if req.Parent.alive() {
 				err = s.repo.Renew(op, req.Scope, req.Parent.lease, s.options.LeaseDuration)

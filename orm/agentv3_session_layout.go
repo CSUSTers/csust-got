@@ -27,6 +27,7 @@ type sessionMeta struct {
 	Layout     int           `json:"layout"`
 	Scope      session.Scope `json:"scope"`
 	ID         string        `json:"id"`
+	SessionID  string        `json:"session_id,omitempty"`
 	Generation string        `json:"generation"`
 	State      string        `json:"state"`
 	LastActive int64         `json:"last_active"`
