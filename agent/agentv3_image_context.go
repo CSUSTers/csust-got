@@ -67,7 +67,7 @@ func agentV3RawTurnFileIDs(turns []orm.AgentV3Turn) map[string]struct{} {
 func appendAgentV3ImageRefsToUserMessage(msg *schema.Message, dynamicText string, tc *TurnContext, refs []orm.AgentV3ImageRef) *schema.Message {
 	imageRefs := agentV3ImageRefsContext(refs)
 	if len(msg.UserInputMultiContent) == 0 {
-		return schema.UserMessage(joinUserMessageSections(dynamicText, imageRefs, strings.Join(collectDocumentHints(tc), "\n")))
+		return schema.UserMessage(joinUserMessageSections(dynamicText, imageRefs, strings.Join(collectMediaHints(tc), "\n")))
 	}
 	if imageRefs != "" {
 		msg.UserInputMultiContent[0].Text = joinUserMessageSections(msg.UserInputMultiContent[0].Text, imageRefs)

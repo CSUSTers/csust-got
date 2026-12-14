@@ -62,7 +62,7 @@ func buildUserMessage(text string, tc *TurnContext, history *RichHistory) *schem
 		return buildPlainUserMessage(text, tc)
 	}
 
-	text = joinUserMessageSections(text, buildImageContextManifest(entries), strings.Join(collectDocumentHints(tc), "\n"))
+	text = joinUserMessageSections(text, buildImageContextManifest(entries), strings.Join(collectMediaHints(tc), "\n"))
 	parts := make([]schema.MessageInputPart, 0, len(entries)+1)
 	parts = append(parts, schema.MessageInputPart{
 		Type: schema.ChatMessagePartTypeText,
@@ -90,7 +90,7 @@ func buildUserMessage(text string, tc *TurnContext, history *RichHistory) *schem
 }
 
 func buildPlainUserMessage(text string, tc *TurnContext) *schema.Message {
-	sections := []string{text, strings.Join(collectImageToolHints(tc), "\n"), strings.Join(collectDocumentHints(tc), "\n")}
+	sections := []string{text, strings.Join(collectImageToolHints(tc), "\n"), strings.Join(collectMediaHints(tc), "\n")}
 	return &schema.Message{
 		Role:    schema.User,
 		Content: joinUserMessageSections(sections...),
@@ -317,29 +317,6 @@ func collectImageToolHints(tc *TurnContext) []string {
 	return hints
 }
 
-func collectDocumentHints(tc *TurnContext) []string {
-	if tc == nil || tc.Message == nil {
-		return nil
-	}
-
-	var hints []string
-	if tc.Message.Document != nil {
-		doc := tc.Message.Document
-		hints = append(hints, fmt.Sprintf(
-			"[This message has an attached file: %s (file_id: %s, mime: %s).]",
-			doc.FileName, doc.FileID, doc.MIME,
-		))
-	}
-	if tc.Message.ReplyTo != nil && tc.Message.ReplyTo.Document != nil {
-		doc := tc.Message.ReplyTo.Document
-		hints = append(hints, fmt.Sprintf(
-			"[Referenced message has an attached file: %s (file_id: %s, mime: %s).]",
-			doc.FileName, doc.FileID, doc.MIME,
-		))
-	}
-	return hints
-}
-
 func joinUserMessageSections(sections ...string) string {
 	nonEmpty := make([]string, 0, len(sections))
 	for _, section := range sections {
@@ -462,9 +439,11 @@ func safeTelegramPhotoError(err error, bot *tb.Bot) error {
 		}
 	}
 	message = telegramPhotoErrorURL.ReplaceAllString(message, "[redacted URL]")
-	for _, secret := range []string{bot.Token, url.PathEscape(bot.Token), url.QueryEscape(bot.Token), bot.URL} {
-		if secret != "" {
-			message = strings.ReplaceAll(message, secret, "[redacted]")
+	if bot != nil {
+		for _, secret := range []string{bot.Token, url.PathEscape(bot.Token), url.QueryEscape(bot.Token), bot.URL} {
+			if secret != "" {
+				message = strings.ReplaceAll(message, secret, "[redacted]")
+			}
 		}
 	}
 	return &telegramPhotoError{message: message, cause: err}

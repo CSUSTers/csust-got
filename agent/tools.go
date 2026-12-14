@@ -143,13 +143,14 @@ type modelConfigurable interface {
 // builtinToolFactories maps tool names to factory functions.
 // Each factory creates a tool.InvokableTool instance.
 var builtinToolFactories = map[string]func() tool.InvokableTool{
-	agentV3ToolDelegate:  func() tool.InvokableTool { return &cronTool{} },
-	agentV3ToolCronTasks: func() tool.InvokableTool { return &cronTool{manage: true} },
-	contextToolName:      func() tool.InvokableTool { return &getContextTool{} },
-	"get_image":          func() tool.InvokableTool { return &getImageTool{} },
-	"get_message":        func() tool.InvokableTool { return &getMessageTool{} },
-	"analyze_image":      func() tool.InvokableTool { return &analyzeImageTool{} },
-	"update_progress":    func() tool.InvokableTool { return &updateProgressTool{} },
+	agentV3ToolDelegate:           func() tool.InvokableTool { return &cronTool{} },
+	agentV3ToolCronTasks:          func() tool.InvokableTool { return &cronTool{manage: true} },
+	contextToolName:               func() tool.InvokableTool { return &getContextTool{} },
+	"get_image":                   func() tool.InvokableTool { return &getImageTool{} },
+	"get_message":                 func() tool.InvokableTool { return &getMessageTool{} },
+	"analyze_image":               func() tool.InvokableTool { return &analyzeImageTool{} },
+	"update_progress":             func() tool.InvokableTool { return &updateProgressTool{} },
+	agentV3ToolStageTelegramMedia: func() tool.InvokableTool { return &stageTelegramMediaTool{} },
 }
 
 // BuildBuiltinTools creates tool instances from a list of tool names.

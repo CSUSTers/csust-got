@@ -524,3 +524,38 @@ agents:
 		assert.Equal(t, 7, agents[0].MessageContext)
 	})
 }
+
+func TestAgentV3RuntimeMaxMediaBytes(t *testing.T) {
+	t.Run("defaults to 64MiB when unset or nil", func(t *testing.T) {
+		var nilCfg *AgentV3Config
+		assert.Equal(t, agentV3DefaultRuntimeMaxMediaBytes, nilCfg.RuntimeMaxMediaBytes())
+
+		cfg := &AgentV3Config{}
+		cfg.checkConfig()
+		assert.Equal(t, agentV3DefaultRuntimeMaxMediaBytes, cfg.Runtime.MaxMediaBytes)
+		assert.Equal(t, agentV3DefaultRuntimeMaxMediaBytes, cfg.RuntimeMaxMediaBytes())
+	})
+
+	t.Run("preserves explicit positive value and resets negative value", func(t *testing.T) {
+		cfg := &AgentV3Config{Runtime: AgentV3RuntimeConfig{MaxMediaBytes: 100 * 1024 * 1024}}
+		cfg.checkConfig()
+		assert.Equal(t, int64(100*1024*1024), cfg.RuntimeMaxMediaBytes())
+
+		bad := &AgentV3Config{Runtime: AgentV3RuntimeConfig{MaxMediaBytes: -1}}
+		bad.checkConfig()
+		assert.Equal(t, agentV3DefaultRuntimeMaxMediaBytes, bad.RuntimeMaxMediaBytes())
+	})
+
+	t.Run("yaml key is recognized without unknown key diagnostic", func(t *testing.T) {
+		t.Cleanup(viper.Reset)
+		viper.Reset()
+		viper.SetConfigType("yaml")
+		require.NoError(t, viper.ReadConfig(strings.NewReader("agent_v3:\n  runtime:\n    max_media_bytes: 52428800\n")))
+		assert.NotContains(t, UnknownConfigKeys(), "agent_v3.runtime.max_media_bytes")
+
+		var cfg AgentV3Config
+		cfg.readConfig()
+		cfg.checkConfig()
+		assert.Equal(t, int64(52428800), cfg.RuntimeMaxMediaBytes())
+	})
+}

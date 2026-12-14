@@ -22,6 +22,11 @@ func InitRedis() {
 	rc = NewClient()
 }
 
+// IsRedisReady reports whether the global Redis client has been initialized.
+func IsRedisReady() bool {
+	return rc != nil
+}
+
 // NewClient new redis client.
 func NewClient() *redis.Client {
 	return redis.NewClient(&redis.Options{

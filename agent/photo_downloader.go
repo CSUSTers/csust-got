@@ -8,6 +8,7 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"strings"
 	"sync"
 	"time"
 
@@ -146,7 +147,13 @@ func (d *telegramPhotoDownloader) file(ctx context.Context, fileID string) (io.R
 	if err != nil {
 		return nil, err
 	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, d.key.endpoint+"/file/bot"+d.key.token+"/"+file.FilePath, nil)
+	return d.downloadPath(ctx, file.FilePath)
+}
+
+func (d *telegramPhotoDownloader) downloadPath(ctx context.Context, filePath string) (io.ReadCloser, error) {
+	endpoint := strings.TrimRight(d.key.endpoint, "/")
+	cleanPath := strings.TrimLeft(filePath, "/")
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint+"/file/bot"+d.key.token+"/"+cleanPath, nil)
 	if err != nil {
 		return nil, err
 	}
@@ -166,7 +173,8 @@ func (d *telegramPhotoDownloader) lookup(ctx context.Context, fileID string) (tb
 	if err != nil {
 		return tb.File{}, err
 	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, d.key.endpoint+"/bot"+d.key.token+"/getFile", bytes.NewReader(payload))
+	endpoint := strings.TrimRight(d.key.endpoint, "/")
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint+"/bot"+d.key.token+"/getFile", bytes.NewReader(payload))
 	if err != nil {
 		return tb.File{}, err
 	}

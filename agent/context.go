@@ -28,6 +28,7 @@ type ContextMessage struct {
 	Text        string
 	Type        string
 	PhotoFileID string
+	Media       *ContextMedia
 }
 
 // userNames represents a user's first and last name
@@ -84,6 +85,24 @@ func contextMessageFromTelegram(msg *tb.Message) *ContextMessage {
 	case msg.Photo != nil:
 		contextMsg.Type = contextMessageTypePhoto
 		contextMsg.PhotoFileID = msg.Photo.FileID
+	case msg.Voice != nil:
+		contextMsg.Type = contextMessageTypeVoice
+		contextMsg.Media = primaryMessageMedia(msg)
+	case msg.Audio != nil:
+		contextMsg.Type = contextMessageTypeAudio
+		contextMsg.Media = primaryMessageMedia(msg)
+		if contextMsg.Text == "" {
+			contextMsg.Text = mediaFallbackText(contextMsg.Media)
+		}
+	case msg.Video != nil:
+		contextMsg.Type = contextMessageTypeVideo
+		contextMsg.Media = primaryMessageMedia(msg)
+		if contextMsg.Text == "" {
+			contextMsg.Text = mediaFallbackText(contextMsg.Media)
+		}
+	case msg.VideoNote != nil:
+		contextMsg.Type = contextMessageTypeVideoNote
+		contextMsg.Media = primaryMessageMedia(msg)
 	case msg.Sticker != nil:
 		contextMsg.Type = contextMessageTypeSticker
 		if contextMsg.Text == "" {
@@ -91,6 +110,7 @@ func contextMessageFromTelegram(msg *tb.Message) *ContextMessage {
 		}
 	case msg.Document != nil:
 		contextMsg.Type = contextMessageTypeDocument
+		contextMsg.Media = primaryMessageMedia(msg)
 		if contextMsg.Text == "" {
 			contextMsg.Text = msg.Document.FileName
 		}

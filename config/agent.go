@@ -199,6 +199,7 @@ const (
 	agentV3DefaultSkillsMode              = "system_prompt"
 	agentV3DefaultRuntimeEndpoint         = "http://agent-runtime:8080"
 	agentV3DefaultCommandTimeout          = "120s"
+	agentV3DefaultRuntimeMaxMediaBytes    = int64(64 * 1024 * 1024)
 	agentV3DefaultObservabilityJSONL      = "logs/agentv3-traces.jsonl"
 	agentV3DefaultTraceMaxSizeMB          = 50
 	agentV3DefaultTraceMaxBackups         = 5
@@ -885,6 +886,7 @@ type AgentV3RuntimeConfig struct {
 	NamespaceScope string            `mapstructure:"namespace_scope"`
 	CommandTimeout string            `mapstructure:"command_timeout"`
 	MaxOutputChars int               `mapstructure:"max_output_chars"`
+	MaxMediaBytes  int64             `mapstructure:"max_media_bytes"`
 	RequestTimeout string            `mapstructure:"request_timeout"`
 	FetchEnabled   *bool             `mapstructure:"fetch_enabled"`
 }
@@ -1287,6 +1289,13 @@ func (c *AgentV3Config) checkConfig() {
 	if c.Runtime.MaxOutputChars <= 0 {
 		c.Runtime.MaxOutputChars = 12000
 	}
+	if c.Runtime.MaxMediaBytes < 0 {
+		zap.L().Warn("invalid agent_v3 runtime max_media_bytes, reset to default", zap.Int64("max_media_bytes", c.Runtime.MaxMediaBytes))
+		c.Runtime.MaxMediaBytes = agentV3DefaultRuntimeMaxMediaBytes
+	}
+	if c.Runtime.MaxMediaBytes == 0 {
+		c.Runtime.MaxMediaBytes = agentV3DefaultRuntimeMaxMediaBytes
+	}
 	if !sameStringSet(c.Tools.ExposeOnly, agentV3FixedTools) {
 		if len(c.Tools.ExposeOnly) > 0 {
 			zap.L().Warn("agent_v3 tools.expose_only must stay fixed to runtime tools, reset to default",
@@ -1383,6 +1392,14 @@ func (c *AgentV3Config) RuntimeRequestTimeout() time.Duration {
 // RuntimeFetchEnabled reports whether controlled external fetch guidance is enabled.
 func (c *AgentV3Config) RuntimeFetchEnabled() bool {
 	return c != nil && c.Runtime.FetchEnabled != nil && *c.Runtime.FetchEnabled
+}
+
+// RuntimeMaxMediaBytes returns the single-file byte limit for staging Telegram media into Runtime.
+func (c *AgentV3Config) RuntimeMaxMediaBytes() int64 {
+	if c == nil || c.Runtime.MaxMediaBytes <= 0 {
+		return agentV3DefaultRuntimeMaxMediaBytes
+	}
+	return c.Runtime.MaxMediaBytes
 }
 
 // ValidateSearXNG validates the enabled SearXNG skill configuration.

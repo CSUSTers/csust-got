@@ -12,6 +12,7 @@ import (
 	"os"
 	"os/signal"
 	"regexp"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"syscall"
@@ -242,7 +243,42 @@ func handleAgentConfig(ctx Context, agentConfig *config.AgentConfig, trigger *co
 	return agentv3.Chat(ctx, agentConfig, trigger)
 }
 
+var captionCommandRegex = regexp.MustCompile(`^/([0-9a-zA-Z_]+)(?:@([^\s@]+))?(?:\s+([\s\S]*))?$`)
+
+func dispatchCaptionCommand(ctx Context) (bool, error) {
+	msg := ctx.Message()
+	if msg == nil || msg.Text != "" || msg.Caption == "" {
+		return false, nil
+	}
+	match := captionCommandRegex.FindStringSubmatch(strings.TrimSpace(msg.Caption))
+	if len(match) == 0 {
+		return false, nil
+	}
+	cmdName, botName, payload := match[1], match[2], strings.TrimSpace(match[3])
+	if botName != "" && (ctx.Bot() == nil || ctx.Bot().Me == nil || !strings.EqualFold(ctx.Bot().Me.Username, botName)) {
+		return true, nil
+	}
+	if config.BotConfig == nil || config.BotConfig.Agents == nil {
+		return true, nil
+	}
+	for _, agentConfig := range *config.BotConfig.Agents {
+		if agentConfig == nil {
+			continue
+		}
+		for _, trigger := range agentConfig.Trigger {
+			if trigger != nil && trigger.Command == cmdName {
+				msg.Payload = payload
+				return true, handleAgentConfig(ctx, agentConfig, agentInvocationTrigger(trigger, agentTriggerCommand))
+			}
+		}
+	}
+	return true, nil
+}
+
 func customHandler(ctx Context) error {
+	if ctx.Message() == nil {
+		return nil
+	}
 
 	cmd := entities.FromMessage(ctx.Message())
 	if cmd != nil {
@@ -254,13 +290,19 @@ func customHandler(ctx Context) error {
 		return nil
 	}
 
+	if handled, err := dispatchCaptionCommand(ctx); handled {
+		return err
+	}
+
 	text := ctx.Message().Text
 	if text == "" {
 		text = ctx.Message().Caption
 	}
-	for _, v := range regexHandlers {
-		if v.Regex.MatchString(text) {
-			return v.Func(ctx)
+	if text != "" {
+		for _, v := range regexHandlers {
+			if v.Regex.MatchString(text) {
+				return v.Func(ctx)
+			}
 		}
 	}
 
@@ -302,10 +344,11 @@ func registerEventHandler(bot *Bot) {
 	bot.Handle(OnAnimation, base.DoNothing)
 	bot.Handle(OnMedia, base.DoNothing)
 	bot.Handle(OnPhoto, customHandler)
-	bot.Handle(OnVideo, base.DoNothing)
-	bot.Handle(OnVoice, base.DoNothing)
-	bot.Handle(OnVideoNote, base.DoNothing)
-	bot.Handle(OnDocument, base.DoNothing)
+	bot.Handle(OnAudio, customHandler)
+	bot.Handle(OnVideo, customHandler)
+	bot.Handle(OnVoice, customHandler)
+	bot.Handle(OnVideoNote, customHandler)
+	bot.Handle(OnDocument, customHandler)
 }
 
 func registerAgentConfigHandler(bot *Bot) {
@@ -615,7 +658,8 @@ func messageStoreMiddleware(next HandlerFunc) HandlerFunc {
 }
 
 func shouldStoreMessage(m *Message) bool {
-	return m != nil && (m.Text != "" || m.Caption != "" || m.Photo != nil || m.Sticker != nil || m.Document != nil)
+	return m != nil && (m.Text != "" || m.Caption != "" || m.Photo != nil || m.Sticker != nil || m.Document != nil ||
+		m.Voice != nil || m.Audio != nil || m.Video != nil || m.VideoNote != nil)
 }
 
 func isChatMessageHasSender(ctx Context) bool {
