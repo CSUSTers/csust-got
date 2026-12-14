@@ -24,6 +24,16 @@
   - **流式分块与现有 Runtime 兼容**：以 `768 KiB` 固定缓冲流式读取 Telegram 响应，通过现有 `agent-runtime` 的 `/v1/write`（单块 base64 约 `1 MiB`，低于 Axum `2 MiB` 默认请求体上限）与 `/v1/bash`（短命令 `base64 -d` 追加写入临时 `.part` 并最终原子 `mv`）完成落盘，无需重编 Rust `agent-runtime` 镜像；任意失败或取消均尽力清理临时文件。
   - **单文件大小上限**：在元数据阶段、`getFile` 阶段与流式读取阶段三重拦截超出 `agent_v3.runtime.max_media_bytes` 的文件（默认 `64 MiB`，对齐现有 `agent-runtime` 默认 `RLIMIT_FSIZE=64MiB`）。
 
+## 4. 多图工作区视觉分析与折叠富文本关键帧
+
+- **`analyze_image` 支持 `workspace_paths` 多图数组**：
+  - 在保留原单图 `file_id` 与公网 `url` 100% 兼容的基础上，新增 `workspace_paths`（1–8 张 `/workspace/...` 本地 `.jpg/.jpeg/.png/.webp` 图片，单张 ≤ 2 MiB、总计 ≤ 10 MiB）与可选 `labels`（如每帧时间戳标注）。
+  - 通过现有 `agent-runtime` `/v1/bash` 分片安全读取（自适应 `max_output_chars` 截断、防路径穿越与符号链接逃逸、SHA256 完整性与 JPEG/PNG/WebP 魔数校验），免重编 Rust Runtime 镜像。
+  - 将多张关键帧组装为单条 `Role: user` 的多模态消息送入当前视觉模型（或 `tool_models.analyze_image` 覆盖模型），仅向主对话返回结构化文本分析，不把 base64 大图永久写入主会话 JSONL 归档。
+- **折叠富文本内嵌本地关键帧**：
+  - 当开启 `agents[].agent.rich: true` 并加载内置 `rich-message` skill 时，模型可在 `<telegram_rich_message>` 的 `<details><summary>...</summary>...</details>` 折叠块内引用 `![00:15 封面](workspace://.tg_media/frames/f01_00m15s.jpg)`；
+  - 投递层优先走 Telegram Bot API 10.2 `sendRichMessage` multipart `attach://` 原生折叠嵌图，失败时自动降级为「纯文本 `sendRichMessage` + `has_spoiler: true` 遮罩图片/相册」（详见 `docs/agent_delivery.md` §1.4）。
+
 ## 部署与配置
 
 | 键名 / 路径 | 类型 | 默认值 | 不配置时的行为 | 需要挂载 / 环境变量 / TZ |

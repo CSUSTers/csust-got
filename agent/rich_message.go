@@ -28,7 +28,19 @@ var (
 var telegramRichMarkdownLinkPattern = regexp.MustCompile(`!?\[([^\]]*)\]\([^)]+\)`)
 
 type inputRichMessage struct {
-	Markdown string `json:"markdown,omitempty"`
+	Markdown string                  `json:"markdown,omitempty"`
+	Media    []inputRichMessageMedia `json:"media,omitempty"`
+}
+
+type inputRichMessageMedia struct {
+	ID    string                   `json:"id"`
+	Media inputRichMessagePhotoRef `json:"media"`
+}
+
+type inputRichMessagePhotoRef struct {
+	Type    string `json:"type"`
+	Media   string `json:"media"`
+	Caption string `json:"caption,omitempty"`
 }
 
 type telegramRichParseResult struct {

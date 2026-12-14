@@ -38,6 +38,8 @@ const (
 	stageMediaSIGXFSZExitCode     = 153
 	stageMediaDefaultBinaryExt    = ".bin"
 	stageMediaPhotoMIME           = "image/jpeg"
+	stageMediaPNGMIME             = "image/png"
+	stageMediaWebPMIME            = "image/webp"
 	stageMediaStreamScanLimit     = int64(replySessionAncestorLimit)
 	stageMediaDefaultChunkBytes   = 768 * 1024
 	stageMediaRedactedPlaceholder = "[redacted]"
@@ -432,9 +434,9 @@ func stageMediaExtensionFromMIME(mimeType string) string {
 		return ".avi"
 	case stageMediaPhotoMIME:
 		return ".jpg"
-	case "image/png":
+	case stageMediaPNGMIME:
 		return ".png"
-	case "image/webp":
+	case stageMediaWebPMIME:
 		return ".webp"
 	case "application/pdf":
 		return ".pdf"

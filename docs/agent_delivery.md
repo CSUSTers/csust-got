@@ -16,7 +16,7 @@ rich 投递使用 `sendRichMessage.rich_message.markdown`，不先转义为 Mark
 交互流式预览在 envelope 拼装期间暂停普通 placeholder 编辑，最终再完成 rich 投递。
 标签外文本不作为 rich 正文发送；缺少授权的 envelope 转成可见文本后走普通文本路径。
 成功 rich 投递后删除原 placeholder，并为普通消息历史保存派生的可见文本。
-此接口不提供 `sendRichMessageDraft` 或媒体上传。
+此接口不提供 `sendRichMessageDraft`；在交互回复中支持通过 `workspace://` 占位符内嵌当前聊天隔离 `/workspace` 中的本地图片（走 Telegram Bot API 10.2 `sendRichMessage` `multipart/form-data` + `attach://` 上传，无需公网图床）。
 
 交互响应的 rich 失败回退见 §1.4；[Cron 报告](agent-cron.md)采用持久化格式标记和回执，
 rich 失败不会降级为普通文本。
@@ -47,9 +47,11 @@ rich 失败不会降级为普通文本。
   - 理由：用户已经看到这些内容，部分可见的回复必须可以续接；删除已投递段会毁掉用户已读的内容，而把整轮当失败又会让会话不提交、回复不入缓存。
 - 流式（`finalize` → `deliverPlainFinal`）与非流式（`nonStreamResponseWithDelivery`）共用这一规则。
 
-### 1.4 Rich 消息回退
+### 1.4 Rich 消息回退与本地图片内嵌
 
-- `sendTelegramRichMessage` 失败时记录 `Warn` 日志，然后把 `delivery.VisibleText` 走普通（可分段）路径投递，不再直接删除 placeholder 并报错。
+- **折叠富文本内嵌本地关键帧**：当 `<telegram_rich_message>`（包括 `<details><summary>...</summary>...</details>` 折叠块内）包含 `![说明](workspace://<相对/workspace路径>)` 时，投递层校验路径安全（仅限 `/workspace` 内 ASCII 路径与 `.jpg/.jpeg/.png/.webp`，单消息最多 10 张、单张 ≤ 5 MiB、总计 ≤ 20 MiB，防路径穿越与符号链接逃逸，并做魔数与 SHA256 校验），从当前聊天隔离 Runtime 分片读取字节后，将 Markdown 改写为 `tg://photo?id=kf_<n>` 并通过自写 `multipart/form-data`（`rich_message.media` + `attach://kf_<n>`）发送 `sendRichMessage`；所有报错严格脱敏 Bot Token 与 URL。
+- **一级降级（Rich 媒体失败）**：若带 `media`/`attach://` 的 `sendRichMessage` 失败，自动剥离 `workspace://` 发出纯文本 `sendRichMessage`，再补充发送带显式 `has_spoiler: true` 遮罩的 `sendMediaGroup`（2–10 张）或 `sendPhoto`（1 张），避免 `telebot.v3` 结构体 tag 差异并保证私密画面按需点击查看。
+- **二级降级（纯文本回退）**：若纯文本 `sendRichMessage` 也失败，记录 `Warn` 日志，然后把 `delivery.VisibleText` 走普通（可分段）路径投递，不再直接删除 placeholder 并报错。
 - 若回退也失败，返回的错误同时包含 rich 错误与回退错误（`%w; plain fallback: %w`）。
 
 ### 1.5 流式预览

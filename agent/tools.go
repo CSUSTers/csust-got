@@ -16,6 +16,7 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"strconv"
 	"strings"
 )
 
@@ -336,9 +337,11 @@ type analyzeImageTool struct {
 }
 
 type analyzeImageArgs struct {
-	FileID string `json:"file_id"`         // Telegram file ID
-	URL    string `json:"url,omitempty"`   // Alternative: direct URL
-	Query  string `json:"query,omitempty"` // What to analyze about the image
+	FileID         string   `json:"file_id,omitempty"`         // Telegram file ID
+	URL            string   `json:"url,omitempty"`             // Alternative: direct URL
+	WorkspacePaths []string `json:"workspace_paths,omitempty"` // Alternative: 1-8 local /workspace/... image paths
+	Labels         []string `json:"labels,omitempty"`          // Optional per-image labels (e.g. timestamps) matching workspace_paths
+	Query          string   `json:"query,omitempty"`           // What to analyze about the image(s)
 }
 
 func (t *analyzeImageTool) SetModelConfig(m *config.Model) {
@@ -347,22 +350,36 @@ func (t *analyzeImageTool) SetModelConfig(m *config.Model) {
 func (t *analyzeImageTool) Info(_ context.Context) (*schema.ToolInfo, error) {
 	return &schema.ToolInfo{
 		Name: "analyze_image",
-		Desc: "Download an image and analyze its content using vision capabilities. " +
-			"Returns a text description or answer about the image. Use this when you need to " +
-			"understand what an image contains. Provide a specific query to focus the analysis.",
+		Desc: "Analyze one or more images using vision capabilities and return a structured text description or answer. " +
+			"Supports three input sources: (1) Telegram file_id, (2) public http/https url, or " +
+			"(3) workspace_paths (up to 8 local .jpg/.jpeg/.png/.webp files under /workspace/, e.g. extracted video keyframes). " +
+			"Provide a specific query (and optional labels such as timestamps for workspace_paths) to focus the analysis.",
 		ParamsOneOf: schema.NewParamsOneOfByParams(map[string]*schema.ParameterInfo{
 			agentV3FieldFileID: {
-				Type:     "string",
-				Desc:     "Telegram file ID of the image to analyze",
-				Required: true,
+				Type: "string",
+				Desc: "Telegram file ID of a single image to analyze",
 			},
 			"url": {
 				Type: "string",
-				Desc: "Alternative: direct URL of the image to analyze",
+				Desc: "Alternative: direct public http/https URL of a single image to analyze",
+			},
+			"workspace_paths": {
+				Type: "array",
+				ElemInfo: &schema.ParameterInfo{
+					Type: "string",
+				},
+				Desc: "Alternative: 1 to 8 image file paths under /workspace/ (only .jpg/.jpeg/.png/.webp, <= 2 MiB each, <= 10 MiB total)",
+			},
+			"labels": {
+				Type: "array",
+				ElemInfo: &schema.ParameterInfo{
+					Type: "string",
+				},
+				Desc: "Optional labels matching workspace_paths (e.g. timestamps like '00:15 架构图'); defaults to each filename",
 			},
 			"query": {
 				Type: "string",
-				Desc: "Specific question about the image, e.g. 'What text is in this image?' Default: describe the image",
+				Desc: "Specific question about the image(s), e.g. '按时间点总结这些视频关键帧中的文字、图表和核心画面' Default: describe the image(s)",
 			},
 		}),
 	}, nil
@@ -376,11 +393,10 @@ func (t *analyzeImageTool) InvokableRun(ctx context.Context, argsJSON string, _ 
 
 	var args analyzeImageArgs
 	if err := json.Unmarshal([]byte(argsJSON), &args); err != nil {
-		return "当前图片分析参数无效。请提供 Telegram 图片的 file_id，或提供一个可直接访问的图片 url。", nil
+		return "当前图片分析参数无效。请提供 Telegram 图片的 file_id、可直接访问的图片 url，或 /workspace/ 下的本地图片路径数组 workspace_paths。", nil
 	}
 
-	// Download image
-	imageData, err := downloadImage(ctx, tc, args.FileID, args.URL)
+	images, err := resolveAnalyzeImageInputs(ctx, tc, args)
 	if err != nil {
 		if msg, ok := recoverableImageToolMessage(err); ok {
 			return msg, nil
@@ -390,8 +406,11 @@ func (t *analyzeImageTool) InvokableRun(ctx context.Context, argsJSON string, _ 
 
 	// Use tool-specific model if configured, otherwise fallback to chat's model
 	modelCfg := t.modelCfg
-	if modelCfg == nil {
+	if modelCfg == nil && tc.Config != nil {
 		modelCfg = tc.Config.Model
+	}
+	if modelCfg == nil {
+		return "", fmt.Errorf("analyze_image: %w", errModelConfigNil)
 	}
 	visionModel, err := buildModel(ctx, modelCfg)
 	if err != nil {
@@ -399,20 +418,58 @@ func (t *analyzeImageTool) InvokableRun(ctx context.Context, argsJSON string, _ 
 	}
 
 	// Prepare query
-	query := args.Query
+	query := strings.TrimSpace(args.Query)
 	if query == "" {
-		query = "请描述这张图片的内容。"
+		if len(images) > 1 {
+			query = "请按顺序逐张描述这些图片中的关键文字、图表和画面内容。"
+		} else {
+			query = "请描述这张图片的内容。"
+		}
 	}
 
 	// Build multimodal messages and call vision model
 	base64Raw := modelCfg.Features.ImageBase64Raw
-	messages := BuildMessagesForSubAgent("", query, imageData, base64Raw)
+	messages := BuildMessagesForSubAgentWithImages("", query, images, base64Raw)
 	result, err := visionModel.Generate(ctx, messages)
 	if err != nil {
 		return "", fmt.Errorf("analyze_image: vision model call failed: %w", err)
 	}
 
 	return result.Content, nil
+}
+
+func resolveAnalyzeImageInputs(ctx context.Context, tc *TurnContext, args analyzeImageArgs) ([]subAgentImageInput, error) {
+	if len(args.WorkspacePaths) > 0 {
+		files, err := readWorkspaceImagesFromRuntime(
+			ctx,
+			tc,
+			args.WorkspacePaths,
+			analyzeImageMaxWorkspaceFiles,
+			analyzeImageMaxSingleBytes,
+			analyzeImageMaxTotalBytes,
+		)
+		if err != nil {
+			return nil, err
+		}
+		images := make([]subAgentImageInput, 0, len(files))
+		for i, f := range files {
+			label := f.Name
+			if i < len(args.Labels) && strings.TrimSpace(args.Labels[i]) != "" {
+				label = strings.TrimSpace(args.Labels[i])
+			}
+			images = append(images, subAgentImageInput{
+				Label:   label,
+				DataURI: f.DataURI(),
+			})
+		}
+		return images, nil
+	}
+
+	imageData, err := downloadImage(ctx, tc, args.FileID, args.URL)
+	if err != nil {
+		return nil, err
+	}
+	return []subAgentImageInput{{DataURI: imageData}}, nil
 }
 
 // ---- Image Download Helper ----
@@ -440,7 +497,7 @@ func downloadImage(ctx context.Context, tc *TurnContext, fileID, imageURL string
 		if err != nil {
 			return "", fmt.Errorf("failed to read file data: %w", err)
 		}
-		mimeType = "image/jpeg" // Telegram typically serves JPEG
+		mimeType = stageMediaPhotoMIME // Telegram typically serves JPEG
 	case imageURL != "":
 		resp, err := fetchPublicImageURL(ctx, imageURL)
 		if err != nil {
@@ -456,7 +513,7 @@ func downloadImage(ctx context.Context, tc *TurnContext, fileID, imageURL string
 		}
 		mimeType = resp.Header.Get("Content-Type")
 		if mimeType == "" {
-			mimeType = "image/jpeg"
+			mimeType = stageMediaPhotoMIME
 		}
 	default:
 		return "", errNoImageSource
@@ -553,6 +610,20 @@ func recoverableImageToolMessage(err error) (string, bool) {
 		return "图片 URL 不被允许：只支持指向公网地址的 http/https 图片链接（80/443 端口），不能是内网、本机或保留地址。", true
 	case isTelegramImageUnavailableError(err):
 		return "当前引用的 Telegram 图片不可用：可能没有真实图片附件，或者 file_id 已失效。请让用户直接发送/回复图片后再试。", true
+	case errors.Is(err, errWorkspaceImageInvalidPath):
+		return "工作区图片路径不合法：仅允许 /workspace/ 下的 ASCII 安全路径，且扩展名必须为 .jpg/.jpeg/.png/.webp（禁止 .. 与符号链接逃逸）。", true
+	case errors.Is(err, errWorkspaceImageTooMany):
+		return "单次分析的工作区图片数量过多：最多支持 " + strconv.Itoa(analyzeImageMaxWorkspaceFiles) + " 张，请减少张数或改用缩略接触表后重试。", true
+	case errors.Is(err, errWorkspaceImageEmpty):
+		return "工作区图片文件为空，无法分析。", true
+	case errors.Is(err, errWorkspaceImageTooLarge):
+		return "工作区单张图片超过大小上限（最大 2 MiB），请压缩尺寸后重试。", true
+	case errors.Is(err, errWorkspaceImageTotalTooLarge):
+		return "工作区多张图片总大小超过上限（最大 10 MiB），请减少张数或压缩后重试。", true
+	case errors.Is(err, errWorkspaceImageInvalidFormat):
+		return "工作区文件不是有效的 JPEG/PNG/WebP 图片，请确认文件路径正确。", true
+	case errors.Is(err, errWorkspaceImageReadFailed), errors.Is(err, errWorkspaceImageTruncated), errors.Is(err, errWorkspaceImageIntegrity):
+		return "无法从当前聊天工作区读取该图片文件（可能文件不存在或读取被中断）。请先确认文件已落盘到 /workspace/ 后再试。", true
 	default:
 		return "", false
 	}

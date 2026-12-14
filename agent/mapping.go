@@ -3,6 +3,7 @@ package agentv3
 import (
 	"csust-got/config"
 	"fmt"
+	"strconv"
 	"strings"
 	"time"
 
@@ -115,36 +116,63 @@ func contextToSchemaMessages(msgs []*ContextMessage, tc *TurnContext) []*schema.
 	return result
 }
 
+type subAgentImageInput struct {
+	Label   string
+	DataURI string
+}
+
 // BuildMessagesForSubAgent creates a minimal message set for a subagent invocation.
 // Used when the subagent needs to process specific content (e.g., image analysis).
 func BuildMessagesForSubAgent(systemPrompt, userInput string, imageData string, base64Raw bool) []*schema.Message {
+	if imageData == "" {
+		return BuildMessagesForSubAgentWithImages(systemPrompt, userInput, nil, base64Raw)
+	}
+	return BuildMessagesForSubAgentWithImages(systemPrompt, userInput, []subAgentImageInput{{DataURI: imageData}}, base64Raw)
+}
+
+// BuildMessagesForSubAgentWithImages builds a single-turn user message carrying zero or more images.
+func BuildMessagesForSubAgentWithImages(systemPrompt, userInput string, images []subAgentImageInput, base64Raw bool) []*schema.Message {
 	var messages []*schema.Message
 
 	if systemPrompt != "" {
 		messages = append(messages, schema.SystemMessage(systemPrompt))
 	}
 
-	if imageData != "" {
-		urlStr := imageData
+	parts := make([]schema.MessageInputPart, 0, 1+len(images)*2)
+	for i, img := range images {
+		if img.DataURI == "" {
+			continue
+		}
+		if len(parts) == 0 {
+			parts = append(parts, schema.MessageInputPart{
+				Type: schema.ChatMessagePartTypeText,
+				Text: userInput,
+			})
+		}
+		if label := strings.TrimSpace(img.Label); label != "" {
+			parts = append(parts, schema.MessageInputPart{
+				Type: schema.ChatMessagePartTypeText,
+				Text: "[Image " + strconv.Itoa(i+1) + ": " + label + "]",
+			})
+		}
+		urlStr := img.DataURI
 		if base64Raw {
 			urlStr = stripDataURIPrefix(urlStr)
 		}
-		messages = append(messages, &schema.Message{
-			Role: schema.User,
-			UserInputMultiContent: []schema.MessageInputPart{
-				{
-					Type: schema.ChatMessagePartTypeText,
-					Text: userInput,
-				},
-				{
-					Type: schema.ChatMessagePartTypeImageURL,
-					Image: &schema.MessageInputImage{
-						MessagePartCommon: schema.MessagePartCommon{
-							URL: &urlStr,
-						},
-					},
+		parts = append(parts, schema.MessageInputPart{
+			Type: schema.ChatMessagePartTypeImageURL,
+			Image: &schema.MessageInputImage{
+				MessagePartCommon: schema.MessagePartCommon{
+					URL: &urlStr,
 				},
 			},
+		})
+	}
+
+	if len(parts) > 0 {
+		messages = append(messages, &schema.Message{
+			Role:                  schema.User,
+			UserInputMultiContent: parts,
 		})
 	} else {
 		messages = append(messages, schema.UserMessage(userInput))

@@ -350,7 +350,7 @@ func (sp *streamProcessor) finalize() (string, string, *tb.Message, error) {
 		if msg := sp.tbCtx.Message(); msg != nil {
 			replyToID = msg.ID
 		}
-		sent, err := sendTelegramRichMessage(sp.telegramRaw(), sp.targetChatID(), replyToID, delivery.RichMessage)
+		sent, err := deliverTelegramRichMessage(sp.ctx, sp.tc, sp.telegramRaw(), sp.targetChatID(), replyToID, delivery.RichMessage, telegramRichSendOptions{})
 		if err == nil {
 			sp.deliveredMsg, _ = telegramDeliveryProof(sent, nil, err)
 			if sp.deliveredMsg != nil {
@@ -736,7 +736,7 @@ func nonStreamResponseWithDelivery(
 		} else if chat := tbCtx.Chat(); chat != nil {
 			chatID = chat.ID
 		}
-		msg, err := sendTelegramRichMessage(raw, chatID, replyToID, delivery.RichMessage)
+		msg, err := deliverTelegramRichMessage(ctx, GetTurnContext(ctx), raw, chatID, replyToID, delivery.RichMessage, telegramRichSendOptions{})
 		result.response = delivery.VisibleText
 		if err == nil {
 			deleteExistingPlaceholderAfterRichSend(tbCtx, existingMsg, msg)
