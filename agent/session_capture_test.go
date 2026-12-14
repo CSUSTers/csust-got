@@ -13,7 +13,6 @@ import (
 
 	"csust-got/config"
 
-	"github.com/cloudwego/eino/adk"
 	"github.com/cloudwego/eino/components/model"
 	"github.com/cloudwego/eino/components/tool"
 	"github.com/cloudwego/eino/schema"
@@ -432,23 +431,26 @@ func TestSessionCaptureSubAgentContextIsExplicitlyDisabled(t *testing.T) {
 	turn := &TurnContext{Background: true, Config: &config.AgentConfig{}}
 	var inheritedCapture *SessionCapture
 	var inheritedTurn *TurnContext
-	childModel := &sessionCaptureTestModel{stream: func(ctx context.Context, _ []*schema.Message) (*schema.StreamReader[*schema.Message], error) {
+	childModel := &sessionCaptureTestModel{stream: func(ctx context.Context, input []*schema.Message) (*schema.StreamReader[*schema.Message], error) {
 		inheritedCapture = sessionCaptureFromContext(ctx)
 		inheritedTurn = GetTurnContext(ctx)
+		if input[len(input)-1].Role == schema.User {
+			assert.Equal(t, "private work", input[len(input)-1].Content)
+			return schema.StreamReaderFromArray([]*schema.Message{
+				schema.AssistantMessage("checking", []schema.ToolCall{lookupToolCall("private-call", "{}")}),
+			}), nil
+		}
 		return schema.StreamReaderFromArray([]*schema.Message{schema.AssistantMessage("private child answer", nil)}), nil
 	}}
-	child, err := adk.NewChatModelAgent(t.Context(), &adk.ChatModelAgentConfig{
-		Name: "same-name", Description: "child", Model: childModel, MaxIterations: 4,
-	})
-	require.NoError(t, err)
-	childTool := &sessionCaptureSubAgentTool{InvokableTool: adk.NewAgentTool(t.Context(), child).(tool.InvokableTool)}
+	child := newSessionCaptureAgent(t, childModel, []tool.BaseTool{lookupTool{}}, 4)
+	childTool := &subAgentTool{agent: child, description: "child", systemPrompt: "work privately"}
 	parentModel := &scriptedToolModel{turns: [][]*schema.Message{
 		{{Role: schema.Assistant, ToolCalls: []schema.ToolCall{{ID: "child-call", Function: schema.FunctionCall{Name: "same-name", Arguments: `{"request":"private work"}`}}}}},
 		{schema.AssistantMessage("parent answer", nil)},
 	}}
 	parent := newSessionCaptureAgent(t, parentModel, []tool.BaseTool{childTool}, 3)
 	capture := NewSessionCapture()
-	_, err = parent.Generate(WithSessionCapture(WithTurnContext(t.Context(), turn), capture), []*schema.Message{schema.UserMessage("parent request")})
+	_, err := parent.Generate(WithSessionCapture(WithTurnContext(t.Context(), turn), capture), []*schema.Message{schema.UserMessage("parent request")})
 	require.NoError(t, err)
 	assert.Nil(t, inheritedCapture)
 	assert.Same(t, turn, inheritedTurn)

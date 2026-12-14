@@ -205,7 +205,7 @@ func TestAgentV3SessionRichRequiresCurrentParentExplicitLoad(t *testing.T) {
 	require.Less(t, len(reused), len(full), "explicit rich activation still reuses a visible full body")
 }
 
-func TestADKSubAgentSkillScopeKeepsEnvironmentAndRichPermissionPrivate(t *testing.T) {
+func TestSubAgentSkillScopeKeepsEnvironmentAndRichPermissionPrivate(t *testing.T) {
 	old := config.BotConfig
 	config.BotConfig = &config.Config{AgentV3: &config.AgentV3Config{Enable: true}}
 	t.Cleanup(func() { config.BotConfig = old })
@@ -296,7 +296,7 @@ func TestADKSubAgentSkillScopeKeepsEnvironmentAndRichPermissionPrivate(t *testin
 		require.Equal(t, tc.RunID, request.RunID)
 		require.Equal(t, map[string]string{"BASE": "shared"}, request.Env)
 		if i%2 == 0 {
-			require.Empty(t, request.SkillEnv, "each real ADK invocation starts without parent or sibling skill environment")
+			require.Empty(t, request.SkillEnv, "each invocation starts without parent or sibling skill environment")
 		} else {
 			require.Equal(t, []runtimeSkillEnvLayer{{Source: agentV3SkillSourceBotLocal, Name: "alpha", Env: map[string]string{"KEY": "child"}}}, request.SkillEnv)
 		}

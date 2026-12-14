@@ -157,7 +157,7 @@ func TestSubAgentSkillBundlesInvokeVisionWithEffectiveModelAndPrompt(t *testing.
 	}
 }
 
-func TestSubAgentSkillBundleToolsClampActualADKSteps(t *testing.T) {
+func TestSubAgentSkillBundleReservesFinalStepForAnswer(t *testing.T) {
 	var mu sync.Mutex
 	var rounds int
 	model := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -167,7 +167,7 @@ func TestSubAgentSkillBundleToolsClampActualADKSteps(t *testing.T) {
 		rounds++
 		current := rounds
 		mu.Unlock()
-		if current == 4 {
+		if len(body.Tools) == 0 {
 			writeFakeOpenAIResponse(w, body.Stream, map[string]any{"role": "assistant", "content": "fourth round complete"}, "stop")
 			return
 		}
@@ -176,7 +176,7 @@ func TestSubAgentSkillBundleToolsClampActualADKSteps(t *testing.T) {
 		}}, "tool_calls")
 	}))
 	t.Cleanup(model.Close)
-	cfg := &config.SubAgentConfig{Name: "steps", MaxSteps: 1, Model: &config.Model{Model: "fixture", BaseUrl: model.URL}, SkillBundles: []*config.SkillConfig{{Tools: []string{"analyze_image"}}}}
+	cfg := &config.SubAgentConfig{Name: "steps", Description: "inspect", MaxSteps: 1, Model: &config.Model{Model: "fixture", BaseUrl: model.URL}, SkillBundles: []*config.SkillConfig{{Tools: []string{"analyze_image"}}}}
 	require.True(t, subAgentHasTools(cfg))
 	ctx, cancel := context.WithTimeout(WithTurnContext(t.Context(), &TurnContext{}), 10*time.Second)
 	defer cancel()
@@ -202,7 +202,7 @@ func TestSubAgentSkillBundleBuildErrorPolicies(t *testing.T) {
 		writeFakeOpenAIResponse(w, body.Stream, map[string]any{"role": "assistant", "content": "without MCP"}, "stop")
 	}))
 	t.Cleanup(model.Close)
-	cfg := &config.SubAgentConfig{Name: "bad", Model: &config.Model{Model: "fixture", BaseUrl: model.URL}, SkillBundles: []*config.SkillConfig{{Tools: []string{"unknown-builtin"}}}}
+	cfg := &config.SubAgentConfig{Name: "bad", Description: "test tools", Model: &config.Model{Model: "fixture", BaseUrl: model.URL}, SkillBundles: []*config.SkillConfig{{Tools: []string{"unknown-builtin"}}}}
 	_, err := buildSubAgentTool(t.Context(), cfg, nil)
 	require.ErrorIs(t, err, errUnknownTool)
 	parentTools, err := buildConfiguredAgentTools(t.Context(), "parent", &config.AgentOptions{Tools: []string{"get_message"}, SubAgents: []*config.SubAgentConfig{cfg}}, nil)
@@ -258,7 +258,7 @@ func TestSubAgentSkillBundleMCPToolsReachModelAndExecute(t *testing.T) {
 	}))
 	t.Cleanup(model.Close)
 	cfg := &config.SubAgentConfig{
-		Name: "mcp_child", Model: &config.Model{Model: "fixture", BaseUrl: model.URL}, MaxSteps: 1,
+		Name: "mcp_child", Description: "read clock", Model: &config.Model{Model: "fixture", BaseUrl: model.URL}, MaxSteps: 1,
 		SkillBundles: []*config.SkillConfig{{McpServers: []*config.ToolServerConfig{{Enable: true, Type: config.ToolServerTypeMCPO, Url: mcp.URL, Tools: config.ToolEntries{{Name: "clock"}}}}}},
 	}
 	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)

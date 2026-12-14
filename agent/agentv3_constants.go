@@ -2,6 +2,7 @@ package agentv3
 
 const (
 	agentV3DefaultBotName         = "bot"
+	agentV3OperationFailed        = "operation failed"
 	agentV3WorkspaceRootDefault   = "/workspace"
 	agentV3RuntimeModeRemoteHTTP  = "remote_http"
 	agentV3SkillsModeSystemPrompt = "system_prompt"
@@ -30,6 +31,7 @@ const (
 	agentV3ToolCommandField   = "command"
 	agentV3ToolTimeoutField   = "timeout"
 	agentV3ToolSkillNameField = "name"
+	agentV3FieldAgent         = "agent"
 	agentV3FieldCron          = "cron"
 	agentV3FieldUntil         = "until"
 	agentV3FieldFileID        = "file_id"

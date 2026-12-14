@@ -9,7 +9,6 @@ import (
 	"reflect"
 	"sync"
 
-	"github.com/cloudwego/eino/components/tool"
 	"github.com/cloudwego/eino/schema"
 )
 
@@ -184,15 +183,6 @@ func (c *SessionCapture) complete(ctx context.Context) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	c.result.Complete = c.result.Err == nil && ctx.Err() == nil
-}
-
-type sessionCaptureSubAgentTool struct {
-	tool.InvokableTool
-}
-
-func (t *sessionCaptureSubAgentTool) InvokableRun(ctx context.Context, args string, opts ...tool.Option) (string, error) {
-	ctx = beginAgentV3SkillScope(WithSessionCapture(ctx, nil), true)
-	return t.InvokableTool.InvokableRun(ctx, args, opts...)
 }
 
 func cloneSessionCaptureMessages(messages []*schema.Message) ([]*schema.Message, error) {

@@ -98,8 +98,8 @@ func prepareAgentV3Turn(ctx context.Context, cc *CompiledAgent, tc *TurnContext,
 		renderCtx:    ctx,
 		frameTime:    beijingNow(),
 	}
-	finishContextSpan := trace.StartSpan("context_build", map[string]any{
-		"agent": cc.Name,
+	finishContextSpan := trace.StartSpan(ctx, "context_build", map[string]any{
+		agentV3FieldAgent: cc.Name,
 	})
 	soul, err := renderAgentV3Soul(cc, tc)
 	if err != nil {
@@ -107,7 +107,7 @@ func prepareAgentV3Turn(ctx context.Context, cc *CompiledAgent, tc *TurnContext,
 		return nil, err
 	}
 	var directory string
-	finishMemorySpan := trace.StartSpan("memory_directory", map[string]any{"enabled": cfg.Memory.Enable})
+	finishMemorySpan := trace.StartSpan(ctx, "memory_directory", map[string]any{"enabled": cfg.Memory.Enable})
 	if cfg.Memory.Enable {
 		directories, err := orm.GroupMemoryCatalog(ctx, scope)
 		if err != nil {
@@ -138,7 +138,7 @@ func prepareAgentV3Turn(ctx context.Context, cc *CompiledAgent, tc *TurnContext,
 	promptCacheKey := ""
 
 	cacheHit := false
-	finishCacheSpan := trace.StartSpan("context_cache", map[string]any{
+	finishCacheSpan := trace.StartSpan(ctx, "context_cache", map[string]any{
 		"enabled": cfg.ContextCache.Enable,
 		"model":   modelName,
 	})
@@ -245,7 +245,7 @@ func prepareAgentV3Turn(ctx context.Context, cc *CompiledAgent, tc *TurnContext,
 		return nil, err
 	}
 
-	finishHotAppendSpan := trace.StartSpan("hot_append", nil)
+	finishHotAppendSpan := trace.StartSpan(ctx, "hot_append", nil)
 	replyChain := tc.Config != nil && tc.Config.UsesReplyChain()
 	sessionLoaded := tc.Session != nil && tc.Session.parent != nil && !tc.Background
 	summary := ""
@@ -602,7 +602,7 @@ func saveAgentV3TurnPair(ctx context.Context, tc *TurnContext, userInput, assist
 				attrs["output_preview"] = preview
 			}
 		}
-		finishSpan = tc.V3.Trace.StartSpan("final_output", attrs)
+		finishSpan = tc.V3.Trace.StartSpan(ctx, "final_output", attrs)
 	}
 	if agentV3SessionLoadedTurn(tc) {
 		if finishSpan != nil {

@@ -3,7 +3,6 @@ package agentv3
 import (
 	"context"
 	"encoding/json"
-	"errors"
 	"io"
 	"strings"
 	"time"
@@ -19,10 +18,10 @@ const (
 	agentV3ToolGroupMemoryManage = "group_memory_manage"
 )
 
-var (
-	errGroupMemoryToolTurn      = errors.New("group memory requires an enabled, foreground main agent")
-	errGroupMemoryEntryNotFound = errors.New("memory entry not found")
-	errGroupMemoryDirectMessage = errors.New("群记忆修改需要由群成员或私聊用户直接发送的消息触发")
+const (
+	errGroupMemoryToolTurn      groupMemoryDenialError = "group memory requires an enabled, foreground main agent"
+	errGroupMemoryEntryNotFound groupMemoryDenialError = "memory entry not found"
+	errGroupMemoryDirectMessage groupMemoryDenialError = "群记忆修改需要由群成员或私聊用户直接发送的消息触发"
 )
 
 type groupMemoryRecallTool struct{}

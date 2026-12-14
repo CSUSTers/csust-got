@@ -5,6 +5,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"csust-got/config"
@@ -180,6 +181,54 @@ func TestLoopDeadlineReserveFinalizesWithoutTools(t *testing.T) {
 	last := inputs[1]
 	assert.Contains(t, last[len(last)-1].Content, deadlineTurnGuidance)
 	assert.Equal(t, inputs[0], last[:len(inputs[0])])
+}
+
+func TestSubAgentTimeoutLeavesParentTimeToAnswer(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		trace := NewAgentV3Trace("subagent-timeout", -100, 1)
+		ctx, cancel := context.WithTimeout(WithTurnContext(t.Context(), &TurnContext{
+			Config: &config.AgentConfig{},
+			V3:     &AgentV3TurnState{Trace: trace},
+		}), 30*time.Second)
+		defer cancel()
+		childModel := &sessionCaptureTestModel{stream: func(ctx context.Context, _ []*schema.Message) (*schema.StreamReader[*schema.Message], error) {
+			<-ctx.Done()
+			return nil, ctx.Err()
+		}}
+		child, err := NewCustomAgent(ctx, &CustomAgentConfig{Name: "research", Model: childModel, MaxSteps: 4})
+		require.NoError(t, err)
+		delegate := &subAgentTool{agent: child, description: "Research a topic"}
+		lookup := &countingLookupTool{}
+		mdl := newToolAwareModel([][]*schema.Message{
+			{schema.AssistantMessage("", []schema.ToolCall{
+				{ID: "research-1", Function: schema.FunctionCall{Name: "research", Arguments: `{"request":"look up the schedule"}`}},
+				lookupToolCall("lookup-2", "{}"),
+			})},
+			{schema.AssistantMessage("No schedule available.", nil)},
+		})
+		parent, err := NewCustomAgent(ctx, &CustomAgentConfig{Name: "assistant", Model: mdl, Tools: []tool.BaseTool{delegate, lookup}, MaxSteps: 6})
+		require.NoError(t, err)
+		result, err := parent.Generate(ctx, []*schema.Message{schema.UserMessage("When is the meeting?")})
+		require.NoError(t, err)
+		assert.Equal(t, "No schedule available.", result.Content)
+		assert.Equal(t, []bool{true, false}, mdl.boundCalls())
+		assert.Zero(t, lookup.callCount())
+		var ids []string
+		for _, msg := range mdl.script.capturedInputs()[1] {
+			if msg.Role == schema.Tool {
+				ids = append(ids, msg.ToolCallID)
+			}
+		}
+		assert.Equal(t, []string{"research-1", "lookup-2"}, ids)
+		assert.Empty(t, trace.Error, "child deadline cancellation must not mark a recovered parent trace as failed")
+		var sawChildTimeoutSpan bool
+		for _, span := range trace.Spans {
+			if span.Name == "model_stream" && span.Attrs[agentV3FieldAgent] == "research" && strings.Contains(span.Error, context.DeadlineExceeded.Error()) {
+				sawChildTimeoutSpan = true
+			}
+		}
+		assert.True(t, sawChildTimeoutSpan)
+	})
 }
 
 func TestEffectiveFinalReserveClampsToAThirdOfTheBudget(t *testing.T) {
