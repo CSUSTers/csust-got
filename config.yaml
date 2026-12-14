@@ -127,6 +127,8 @@ agent_v3:
     command_timeout: "120s"
     max_output_chars: 12000
     max_media_bytes: 67108864 # 单次暂存 Telegram 媒体到 Runtime /workspace/.tg_media 的大小上限（默认 64MiB，对齐 agent-runtime 默认 RLIMIT_FSIZE）
+    max_send_file_bytes: 20971520 # send_telegram_file 发送工作区文件的单文件大小上限（默认 20MiB，硬上限 50MiB）
+    max_send_files_per_turn: 3 # send_telegram_file 单轮最多发送文件数（默认 3，硬上限 10）
     fetch_enabled: false
   tools:
     expose_only:
@@ -224,7 +226,7 @@ agents:
     error_message: "😔很抱歉，我无法处理您的请求"
     agent:
       enable: true
-      # tools: [get_context, get_message, analyze_image, stage_telegram_media] # 可选内置工具；analyze_image 支持 file_id/url/workspace_paths 多图视觉分析，stage_telegram_media 用于将当前聊天的 Telegram 音视频/文档安全暂存到 /workspace/.tg_media
+      # tools: [get_context, get_message, analyze_image, stage_telegram_media, send_telegram_file] # 可选内置工具；analyze_image 支持 file_id/url/workspace_paths 多图视觉分析，stage_telegram_media 暂存 Telegram 媒体到 /workspace/.tg_media，send_telegram_file 将 /workspace 非隐藏文件经 sendDocument 发回当前聊天
       final_reserve: "90s" # 截止前为最后一次无工具模型调用预留的时间，默认 90s，"0s" 关闭 (见 docs/agent_loop.md)
       # subagents: 主 agent 可调用的子 agent；独立配置及隔离规则见 docs/agent_subagents.md
       subagents:

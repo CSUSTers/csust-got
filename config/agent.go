@@ -181,42 +181,46 @@ const (
 	// OutputFormatHTML is the HTML format type
 	OutputFormatHTML = "html"
 
-	defaultSubAgentMaxSteps               = 5
-	defaultRuntimeSubAgentMaxSteps        = 8
-	defaultSubAgentMaxResultChars         = 4000
-	agentV3MemoryWritePolicyExplicitQuota = "explicit_quota"
-	agentV3DefaultMemoryMaxEntriesPerUser = 20
-	defaultAgentMaxSteps                  = 12
-	defaultModelRetryNums                 = 3
-	defaultModelRetryInitialInterval      = 500 * time.Millisecond
-	defaultModelStreamIdleTimeout         = 60 * time.Second
-	defaultAgentFinalReserve              = 90 * time.Second
-	defaultAgentV3BusyMessage             = "当前任务太多，稍后再试。"
-	minToolAgentMaxSteps                  = 4
-	agentV3DefaultScope                   = "group"
-	agentV3DefaultMemoryWritePolicy       = "explicit_or_admin"
-	agentV3DefaultRuntimeMode             = "remote_http"
-	agentV3DefaultSkillsMode              = "system_prompt"
-	agentV3DefaultRuntimeEndpoint         = "http://agent-runtime:8080"
-	agentV3DefaultCommandTimeout          = "120s"
-	agentV3DefaultRuntimeMaxMediaBytes    = int64(64 * 1024 * 1024)
-	agentV3DefaultObservabilityJSONL      = "logs/agentv3-traces.jsonl"
-	agentV3DefaultTraceMaxSizeMB          = 50
-	agentV3DefaultTraceMaxBackups         = 5
-	agentV3DefaultTraceQueue              = 256
-	agentV3DefaultShutdownGrace           = 60 * time.Second
-	agentV3DefaultCaptureContent          = "preview"
-	agentV3DefaultContextCacheRedisTTL    = "30d"
-	agentV3DefaultSessionDirectory        = "data/agent-sessions"
-	agentV3DefaultSessionTTL              = "24h"
-	agentV3DefaultSessionOverflowStrategy = "rebuild"
-	agentV3DefaultSearXNGTimeout          = "10s"
-	agentV3DefaultSearXNGMaxBody          = int64(1024 * 1024)
-	agentV3DefaultSearXNGMaxResults       = 10
-	agentV3DefaultSearXNGMaxResultChars   = 2000
-	agentV3DefaultSearXNGLanguage         = "zh-CN"
-	agentV3DefaultSearXNGFormat           = "text"
-	agentV3DefaultSearXNGUserAgent        = "csust-got-agent-v3"
+	defaultSubAgentMaxSteps                  = 5
+	defaultRuntimeSubAgentMaxSteps           = 8
+	defaultSubAgentMaxResultChars            = 4000
+	agentV3MemoryWritePolicyExplicitQuota    = "explicit_quota"
+	agentV3DefaultMemoryMaxEntriesPerUser    = 20
+	defaultAgentMaxSteps                     = 12
+	defaultModelRetryNums                    = 3
+	defaultModelRetryInitialInterval         = 500 * time.Millisecond
+	defaultModelStreamIdleTimeout            = 60 * time.Second
+	defaultAgentFinalReserve                 = 90 * time.Second
+	defaultAgentV3BusyMessage                = "当前任务太多，稍后再试。"
+	minToolAgentMaxSteps                     = 4
+	agentV3DefaultScope                      = "group"
+	agentV3DefaultMemoryWritePolicy          = "explicit_or_admin"
+	agentV3DefaultRuntimeMode                = "remote_http"
+	agentV3DefaultSkillsMode                 = "system_prompt"
+	agentV3DefaultRuntimeEndpoint            = "http://agent-runtime:8080"
+	agentV3DefaultCommandTimeout             = "120s"
+	agentV3DefaultRuntimeMaxMediaBytes       = int64(64 * 1024 * 1024)
+	agentV3DefaultRuntimeMaxSendFileBytes    = int64(20 * 1024 * 1024)
+	agentV3HardMaxRuntimeSendFileBytes       = int64(50 * 1024 * 1024)
+	agentV3DefaultRuntimeMaxSendFilesPerTurn = 3
+	agentV3HardMaxRuntimeSendFilesPerTurn    = 10
+	agentV3DefaultObservabilityJSONL         = "logs/agentv3-traces.jsonl"
+	agentV3DefaultTraceMaxSizeMB             = 50
+	agentV3DefaultTraceMaxBackups            = 5
+	agentV3DefaultTraceQueue                 = 256
+	agentV3DefaultShutdownGrace              = 60 * time.Second
+	agentV3DefaultCaptureContent             = "preview"
+	agentV3DefaultContextCacheRedisTTL       = "30d"
+	agentV3DefaultSessionDirectory           = "data/agent-sessions"
+	agentV3DefaultSessionTTL                 = "24h"
+	agentV3DefaultSessionOverflowStrategy    = "rebuild"
+	agentV3DefaultSearXNGTimeout             = "10s"
+	agentV3DefaultSearXNGMaxBody             = int64(1024 * 1024)
+	agentV3DefaultSearXNGMaxResults          = 10
+	agentV3DefaultSearXNGMaxResultChars      = 2000
+	agentV3DefaultSearXNGLanguage            = "zh-CN"
+	agentV3DefaultSearXNGFormat              = "text"
+	agentV3DefaultSearXNGUserAgent           = "csust-got-agent-v3"
 )
 
 var agentV3FixedTools = []string{"read", "grep", "write", "edit", "bash"}
@@ -878,17 +882,19 @@ func (c AgentV3MemoryConfig) EffectiveMaxEntriesPerUser() int {
 
 // AgentV3RuntimeConfig points agent-v3 tools at the remote runtime service.
 type AgentV3RuntimeConfig struct {
-	Enable         bool              `mapstructure:"enable"`
-	Mode           string            `mapstructure:"mode"`
-	Endpoint       string            `mapstructure:"endpoint"`
-	AuthTokenEnv   string            `mapstructure:"auth_token_env"`
-	Env            map[string]string `mapstructure:"env"`
-	NamespaceScope string            `mapstructure:"namespace_scope"`
-	CommandTimeout string            `mapstructure:"command_timeout"`
-	MaxOutputChars int               `mapstructure:"max_output_chars"`
-	MaxMediaBytes  int64             `mapstructure:"max_media_bytes"`
-	RequestTimeout string            `mapstructure:"request_timeout"`
-	FetchEnabled   *bool             `mapstructure:"fetch_enabled"`
+	Enable              bool              `mapstructure:"enable"`
+	Mode                string            `mapstructure:"mode"`
+	Endpoint            string            `mapstructure:"endpoint"`
+	AuthTokenEnv        string            `mapstructure:"auth_token_env"`
+	Env                 map[string]string `mapstructure:"env"`
+	NamespaceScope      string            `mapstructure:"namespace_scope"`
+	CommandTimeout      string            `mapstructure:"command_timeout"`
+	MaxOutputChars      int               `mapstructure:"max_output_chars"`
+	MaxMediaBytes       int64             `mapstructure:"max_media_bytes"`
+	MaxSendFileBytes    int64             `mapstructure:"max_send_file_bytes"`
+	MaxSendFilesPerTurn int               `mapstructure:"max_send_files_per_turn"`
+	RequestTimeout      string            `mapstructure:"request_timeout"`
+	FetchEnabled        *bool             `mapstructure:"fetch_enabled"`
 }
 
 // ValidateAgentV3RuntimeEnv checks literal runtime environment entries against the runtime's limits.
@@ -1296,6 +1302,34 @@ func (c *AgentV3Config) checkConfig() {
 	if c.Runtime.MaxMediaBytes == 0 {
 		c.Runtime.MaxMediaBytes = agentV3DefaultRuntimeMaxMediaBytes
 	}
+	if c.Runtime.MaxSendFileBytes < 0 {
+		zap.L().Warn("invalid agent_v3 runtime max_send_file_bytes, reset to default", zap.Int64("max_send_file_bytes", c.Runtime.MaxSendFileBytes))
+		c.Runtime.MaxSendFileBytes = agentV3DefaultRuntimeMaxSendFileBytes
+	}
+	if c.Runtime.MaxSendFileBytes == 0 {
+		c.Runtime.MaxSendFileBytes = agentV3DefaultRuntimeMaxSendFileBytes
+	}
+	if c.Runtime.MaxSendFileBytes > agentV3HardMaxRuntimeSendFileBytes {
+		zap.L().Warn("agent_v3 runtime max_send_file_bytes exceeds hard limit, clamped",
+			zap.Int64("max_send_file_bytes", c.Runtime.MaxSendFileBytes),
+			zap.Int64("hard_limit", agentV3HardMaxRuntimeSendFileBytes),
+		)
+		c.Runtime.MaxSendFileBytes = agentV3HardMaxRuntimeSendFileBytes
+	}
+	if c.Runtime.MaxSendFilesPerTurn < 0 {
+		zap.L().Warn("invalid agent_v3 runtime max_send_files_per_turn, reset to default", zap.Int("max_send_files_per_turn", c.Runtime.MaxSendFilesPerTurn))
+		c.Runtime.MaxSendFilesPerTurn = agentV3DefaultRuntimeMaxSendFilesPerTurn
+	}
+	if c.Runtime.MaxSendFilesPerTurn == 0 {
+		c.Runtime.MaxSendFilesPerTurn = agentV3DefaultRuntimeMaxSendFilesPerTurn
+	}
+	if c.Runtime.MaxSendFilesPerTurn > agentV3HardMaxRuntimeSendFilesPerTurn {
+		zap.L().Warn("agent_v3 runtime max_send_files_per_turn exceeds hard limit, clamped",
+			zap.Int("max_send_files_per_turn", c.Runtime.MaxSendFilesPerTurn),
+			zap.Int("hard_limit", agentV3HardMaxRuntimeSendFilesPerTurn),
+		)
+		c.Runtime.MaxSendFilesPerTurn = agentV3HardMaxRuntimeSendFilesPerTurn
+	}
 	if !sameStringSet(c.Tools.ExposeOnly, agentV3FixedTools) {
 		if len(c.Tools.ExposeOnly) > 0 {
 			zap.L().Warn("agent_v3 tools.expose_only must stay fixed to runtime tools, reset to default",
@@ -1400,6 +1434,28 @@ func (c *AgentV3Config) RuntimeMaxMediaBytes() int64 {
 		return agentV3DefaultRuntimeMaxMediaBytes
 	}
 	return c.Runtime.MaxMediaBytes
+}
+
+// RuntimeMaxSendFileBytes returns the single-file byte limit for sending workspace files to Telegram.
+func (c *AgentV3Config) RuntimeMaxSendFileBytes() int64 {
+	if c == nil || c.Runtime.MaxSendFileBytes <= 0 {
+		return agentV3DefaultRuntimeMaxSendFileBytes
+	}
+	if c.Runtime.MaxSendFileBytes > agentV3HardMaxRuntimeSendFileBytes {
+		return agentV3HardMaxRuntimeSendFileBytes
+	}
+	return c.Runtime.MaxSendFileBytes
+}
+
+// RuntimeMaxSendFilesPerTurn returns the per-turn file send limit for send_telegram_file.
+func (c *AgentV3Config) RuntimeMaxSendFilesPerTurn() int {
+	if c == nil || c.Runtime.MaxSendFilesPerTurn <= 0 {
+		return agentV3DefaultRuntimeMaxSendFilesPerTurn
+	}
+	if c.Runtime.MaxSendFilesPerTurn > agentV3HardMaxRuntimeSendFilesPerTurn {
+		return agentV3HardMaxRuntimeSendFilesPerTurn
+	}
+	return c.Runtime.MaxSendFilesPerTurn
 }
 
 // ValidateSearXNG validates the enabled SearXNG skill configuration.

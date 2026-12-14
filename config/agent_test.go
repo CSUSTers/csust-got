@@ -559,3 +559,49 @@ func TestAgentV3RuntimeMaxMediaBytes(t *testing.T) {
 		assert.Equal(t, int64(52428800), cfg.RuntimeMaxMediaBytes())
 	})
 }
+
+func TestAgentV3RuntimeSendFileLimits(t *testing.T) {
+	t.Run("defaults when unset or nil", func(t *testing.T) {
+		var nilCfg *AgentV3Config
+		assert.Equal(t, agentV3DefaultRuntimeMaxSendFileBytes, nilCfg.RuntimeMaxSendFileBytes())
+		assert.Equal(t, agentV3DefaultRuntimeMaxSendFilesPerTurn, nilCfg.RuntimeMaxSendFilesPerTurn())
+
+		cfg := &AgentV3Config{}
+		cfg.checkConfig()
+		assert.Equal(t, agentV3DefaultRuntimeMaxSendFileBytes, cfg.Runtime.MaxSendFileBytes)
+		assert.Equal(t, agentV3DefaultRuntimeMaxSendFilesPerTurn, cfg.Runtime.MaxSendFilesPerTurn)
+	})
+
+	t.Run("clamps hard limits and resets negative values", func(t *testing.T) {
+		over := &AgentV3Config{Runtime: AgentV3RuntimeConfig{
+			MaxSendFileBytes:    100 * 1024 * 1024,
+			MaxSendFilesPerTurn: 99,
+		}}
+		over.checkConfig()
+		assert.Equal(t, agentV3HardMaxRuntimeSendFileBytes, over.RuntimeMaxSendFileBytes())
+		assert.Equal(t, agentV3HardMaxRuntimeSendFilesPerTurn, over.RuntimeMaxSendFilesPerTurn())
+
+		bad := &AgentV3Config{Runtime: AgentV3RuntimeConfig{
+			MaxSendFileBytes:    -5,
+			MaxSendFilesPerTurn: -2,
+		}}
+		bad.checkConfig()
+		assert.Equal(t, agentV3DefaultRuntimeMaxSendFileBytes, bad.RuntimeMaxSendFileBytes())
+		assert.Equal(t, agentV3DefaultRuntimeMaxSendFilesPerTurn, bad.RuntimeMaxSendFilesPerTurn())
+	})
+
+	t.Run("yaml keys are recognized without unknown key diagnostic", func(t *testing.T) {
+		t.Cleanup(viper.Reset)
+		viper.Reset()
+		viper.SetConfigType("yaml")
+		require.NoError(t, viper.ReadConfig(strings.NewReader("agent_v3:\n  runtime:\n    max_send_file_bytes: 31457280\n    max_send_files_per_turn: 5\n")))
+		assert.NotContains(t, UnknownConfigKeys(), "agent_v3.runtime.max_send_file_bytes")
+		assert.NotContains(t, UnknownConfigKeys(), "agent_v3.runtime.max_send_files_per_turn")
+
+		var cfg AgentV3Config
+		cfg.readConfig()
+		cfg.checkConfig()
+		assert.Equal(t, int64(31457280), cfg.RuntimeMaxSendFileBytes())
+		assert.Equal(t, 5, cfg.RuntimeMaxSendFilesPerTurn())
+	})
+}

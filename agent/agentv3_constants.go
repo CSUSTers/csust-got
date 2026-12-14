@@ -17,6 +17,7 @@ const (
 	agentV3ToolCronTasks          = "cron_tasks"
 	agentV3ToolUpdateProgress     = "update_progress"
 	agentV3ToolStageTelegramMedia = "stage_telegram_media"
+	agentV3ToolSendTelegramFile   = "send_telegram_file"
 
 	agentV3ActionList   = "list"
 	agentV3ActionUpdate = "update"
@@ -27,6 +28,7 @@ const (
 	agentV3ToolCWDField       = "cwd"
 	agentV3ToolCWDDescription = "Optional working directory, default /workspace"
 	agentV3ToolPathField      = "path"
+	agentV3ToolFilenameField  = "filename"
 	agentV3ToolPatternField   = "pattern"
 	agentV3ToolContentField   = "content"
 	agentV3ToolPatchField     = "patch"

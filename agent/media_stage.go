@@ -38,6 +38,8 @@ const (
 	stageMediaSIGXFSZExitCode     = 153
 	stageMediaDefaultBinaryExt    = ".bin"
 	stageMediaJPGExt              = ".jpg"
+	stageMediaPNGExt              = ".png"
+	stageMediaWebPExt             = ".webp"
 	stageMediaPhotoMIME           = "image/jpeg"
 	stageMediaPNGMIME             = "image/png"
 	stageMediaWebPMIME            = "image/webp"
@@ -105,7 +107,7 @@ func (t *stageTelegramMediaTool) Info(_ context.Context) (*schema.ToolInfo, erro
 				Type: "integer",
 				Desc: "Optional Telegram message ID in the current chat containing the media",
 			},
-			"filename": {
+			agentV3ToolFilenameField: {
 				Type: "string",
 				Desc: "Optional ASCII target basename (no '/', '\\', '..', or spaces). If omitted, a safe filename is derived automatically.",
 			},
@@ -436,9 +438,9 @@ func stageMediaExtensionFromMIME(mimeType string) string {
 	case stageMediaPhotoMIME:
 		return stageMediaJPGExt
 	case stageMediaPNGMIME:
-		return ".png"
+		return stageMediaPNGExt
 	case stageMediaWebPMIME:
-		return ".webp"
+		return stageMediaWebPExt
 	case "application/pdf":
 		return ".pdf"
 	default:

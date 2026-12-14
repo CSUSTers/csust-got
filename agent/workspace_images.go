@@ -49,6 +49,13 @@ var (
 	errWorkspaceImageIntegrity     = errors.New("workspace image changed during read")
 )
 
+type workspaceFile struct {
+	Path   string
+	Name   string
+	Data   []byte
+	SHA256 string
+}
+
 type workspaceImageFile struct {
 	Path   string
 	Name   string
@@ -61,38 +68,48 @@ func (f workspaceImageFile) DataURI() string {
 	return "data:" + f.MIME + ";base64," + base64.StdEncoding.EncodeToString(f.Data)
 }
 
-func normalizeWorkspaceImagePath(raw string) (string, string, error) {
+func normalizeWorkspacePath(raw string, allowHiddenSegments bool) (string, error) {
 	if raw == "" || len(raw) > workspaceImageMaxPathLen {
-		return "", "", errWorkspaceImageInvalidPath
+		return "", errWorkspaceImageInvalidPath
 	}
 	if !strings.HasPrefix(raw, workspaceImagePrefix) || strings.HasSuffix(raw, "/") {
-		return "", "", errWorkspaceImageInvalidPath
+		return "", errWorkspaceImageInvalidPath
 	}
 	if strings.Contains(raw, `\`) || strings.Contains(raw, "..") {
-		return "", "", errWorkspaceImageInvalidPath
+		return "", errWorkspaceImageInvalidPath
 	}
 	for _, r := range raw {
 		if unicode.IsControl(r) || unicode.IsSpace(r) || r > unicode.MaxASCII {
-			return "", "", errWorkspaceImageInvalidPath
+			return "", errWorkspaceImageInvalidPath
 		}
 	}
 
 	rel := strings.TrimPrefix(raw, workspaceImagePrefix)
 	segments := strings.Split(rel, "/")
 	if len(segments) == 0 {
-		return "", "", errWorkspaceImageInvalidPath
+		return "", errWorkspaceImageInvalidPath
 	}
 	for _, seg := range segments {
 		if seg == "" || seg == "." || seg == ".." || !workspaceImageSegmentPattern.MatchString(seg) {
-			return "", "", errWorkspaceImageInvalidPath
+			return "", errWorkspaceImageInvalidPath
+		}
+		if !allowHiddenSegments && strings.HasPrefix(seg, ".") {
+			return "", errWorkspaceImageInvalidPath
 		}
 	}
 
 	clean := path.Clean(raw)
 	if clean != raw || !strings.HasPrefix(clean, workspaceImagePrefix) || clean == "/workspace" {
-		return "", "", errWorkspaceImageInvalidPath
+		return "", errWorkspaceImageInvalidPath
 	}
+	return clean, nil
+}
 
+func normalizeWorkspaceImagePath(raw string) (string, string, error) {
+	clean, err := normalizeWorkspacePath(raw, true)
+	if err != nil {
+		return "", "", err
+	}
 	mimeType, ok := workspaceImageExtensionMIME(path.Ext(clean))
 	if !ok {
 		return "", "", errWorkspaceImageInvalidPath
@@ -115,9 +132,9 @@ func workspaceImageExtensionMIME(ext string) (string, bool) {
 	switch strings.ToLower(strings.TrimSpace(ext)) {
 	case stageMediaJPGExt, ".jpeg":
 		return stageMediaPhotoMIME, true
-	case ".png":
+	case stageMediaPNGExt:
 		return stageMediaPNGMIME, true
-	case ".webp":
+	case stageMediaWebPExt:
 		return stageMediaWebPMIME, true
 	default:
 		return "", false
@@ -199,6 +216,88 @@ func readWorkspaceImagesFromRuntime(
 	return out, nil
 }
 
+func readWorkspaceFileFromRuntime(
+	ctx context.Context,
+	tc *TurnContext,
+	cleanPath string,
+	maxBytes int64,
+) (workspaceFile, error) {
+	if tc == nil || tc.RuntimeClient == nil {
+		return workspaceFile{}, errRuntimeClientUnspecified
+	}
+
+	size, expectedSHA, err := probeWorkspaceFileInRuntime(ctx, tc, cleanPath)
+	if err != nil {
+		return workspaceFile{}, err
+	}
+	if size <= 0 {
+		return workspaceFile{}, errWorkspaceImageEmpty
+	}
+	if size > maxBytes {
+		return workspaceFile{}, fmt.Errorf("%w (file_size=%d, max=%d)", errWorkspaceImageTooLarge, size, maxBytes)
+	}
+
+	chunkSize := initialWorkspaceImageChunkBytes(tc.RuntimeClient)
+	buf := make([]byte, 0, size)
+	hasher := sha256.New()
+	var offset int64
+	for offset < size {
+		skip := offset / int64(chunkSize)
+		cmd := buildWorkspaceFileReadChunkCommand(cleanPath, chunkSize, skip)
+		resp, bashErr := tc.RuntimeClient.Bash(ctx, runtimeBashRequest{
+			runtimeCommonRequest: runtimeCommon(tc, agentV3WorkspaceRootDefault),
+			Command:              cmd,
+			Timeout:              workspaceImageBashTimeout,
+		})
+		if bashErr != nil {
+			return workspaceFile{}, safeRuntimeMediaError(bashErr, tc.RuntimeClient)
+		}
+		if resp.Error != "" {
+			return workspaceFile{}, safeRuntimeMediaMessageError(resp.Error, tc.RuntimeClient)
+		}
+		if resp.ExitCode != 0 {
+			return workspaceFile{}, workspaceFileExitError(resp, tc.RuntimeClient)
+		}
+		if resp.Truncated {
+			if chunkSize > workspaceImageMinChunkBytes {
+				chunkSize /= 2
+				continue
+			}
+			return workspaceFile{}, errWorkspaceImageTruncated
+		}
+
+		encoded := strings.TrimSpace(resp.Stdout)
+		decoded, decErr := base64.StdEncoding.DecodeString(encoded)
+		if decErr != nil {
+			return workspaceFile{}, fmt.Errorf("%w: invalid base64 payload", errWorkspaceImageReadFailed)
+		}
+		if len(decoded) == 0 {
+			return workspaceFile{}, errWorkspaceImageIntegrity
+		}
+		if offset+int64(len(decoded)) > size || offset+int64(len(decoded)) > maxBytes {
+			return workspaceFile{}, errWorkspaceImageIntegrity
+		}
+		buf = append(buf, decoded...)
+		_, _ = hasher.Write(decoded)
+		offset += int64(len(decoded))
+	}
+
+	if int64(len(buf)) != size {
+		return workspaceFile{}, errWorkspaceImageIntegrity
+	}
+	actualSHA := hex.EncodeToString(hasher.Sum(nil))
+	if actualSHA != expectedSHA {
+		return workspaceFile{}, errWorkspaceImageIntegrity
+	}
+
+	return workspaceFile{
+		Path:   cleanPath,
+		Name:   path.Base(cleanPath),
+		Data:   buf,
+		SHA256: actualSHA,
+	}, nil
+}
+
 func readWorkspaceImageFromRuntime(
 	ctx context.Context,
 	tc *TurnContext,
@@ -212,86 +311,26 @@ func readWorkspaceImageFromRuntime(
 	if err != nil {
 		return workspaceImageFile{}, err
 	}
-
-	size, expectedSHA, err := probeWorkspaceImageInRuntime(ctx, tc, cleanPath)
+	file, err := readWorkspaceFileFromRuntime(ctx, tc, cleanPath, maxBytes)
 	if err != nil {
 		return workspaceImageFile{}, err
 	}
-	if size <= 0 {
-		return workspaceImageFile{}, errWorkspaceImageEmpty
-	}
-	if size > maxBytes {
-		return workspaceImageFile{}, fmt.Errorf("%w (file_size=%d, max=%d)", errWorkspaceImageTooLarge, size, maxBytes)
-	}
-
-	chunkSize := initialWorkspaceImageChunkBytes(tc.RuntimeClient)
-	buf := make([]byte, 0, size)
-	hasher := sha256.New()
-	var offset int64
-	for offset < size {
-		skip := offset / int64(chunkSize)
-		cmd := buildWorkspaceImageReadChunkCommand(cleanPath, chunkSize, skip)
-		resp, bashErr := tc.RuntimeClient.Bash(ctx, runtimeBashRequest{
-			runtimeCommonRequest: runtimeCommon(tc, agentV3WorkspaceRootDefault),
-			Command:              cmd,
-			Timeout:              workspaceImageBashTimeout,
-		})
-		if bashErr != nil {
-			return workspaceImageFile{}, safeRuntimeMediaError(bashErr, tc.RuntimeClient)
-		}
-		if resp.Error != "" {
-			return workspaceImageFile{}, safeRuntimeMediaMessageError(resp.Error, tc.RuntimeClient)
-		}
-		if resp.ExitCode != 0 {
-			return workspaceImageFile{}, workspaceImageExitError(resp, tc.RuntimeClient)
-		}
-		if resp.Truncated {
-			if chunkSize > workspaceImageMinChunkBytes {
-				chunkSize /= 2
-				continue
-			}
-			return workspaceImageFile{}, errWorkspaceImageTruncated
-		}
-
-		encoded := strings.TrimSpace(resp.Stdout)
-		decoded, decErr := base64.StdEncoding.DecodeString(encoded)
-		if decErr != nil {
-			return workspaceImageFile{}, fmt.Errorf("%w: invalid base64 payload", errWorkspaceImageReadFailed)
-		}
-		if len(decoded) == 0 {
-			return workspaceImageFile{}, errWorkspaceImageIntegrity
-		}
-		if offset+int64(len(decoded)) > size || offset+int64(len(decoded)) > maxBytes {
-			return workspaceImageFile{}, errWorkspaceImageIntegrity
-		}
-		buf = append(buf, decoded...)
-		_, _ = hasher.Write(decoded)
-		offset += int64(len(decoded))
-	}
-
-	if int64(len(buf)) != size {
-		return workspaceImageFile{}, errWorkspaceImageIntegrity
-	}
-	actualSHA := hex.EncodeToString(hasher.Sum(nil))
-	if actualSHA != expectedSHA {
-		return workspaceImageFile{}, errWorkspaceImageIntegrity
-	}
-	mimeType, ok := detectWorkspaceImageMIME(buf)
+	mimeType, ok := detectWorkspaceImageMIME(file.Data)
 	if !ok {
 		return workspaceImageFile{}, errWorkspaceImageInvalidFormat
 	}
 
 	return workspaceImageFile{
-		Path:   cleanPath,
-		Name:   path.Base(cleanPath),
+		Path:   file.Path,
+		Name:   file.Name,
 		MIME:   mimeType,
-		Data:   buf,
-		SHA256: actualSHA,
+		Data:   file.Data,
+		SHA256: file.SHA256,
 	}, nil
 }
 
-func probeWorkspaceImageInRuntime(ctx context.Context, tc *TurnContext, cleanPath string) (int64, string, error) {
-	cmd := buildWorkspaceImageProbeCommand(cleanPath)
+func probeWorkspaceFileInRuntime(ctx context.Context, tc *TurnContext, cleanPath string) (int64, string, error) {
+	cmd := buildWorkspaceFileProbeCommand(cleanPath)
 	resp, err := tc.RuntimeClient.Bash(ctx, runtimeBashRequest{
 		runtimeCommonRequest: runtimeCommon(tc, agentV3WorkspaceRootDefault),
 		Command:              cmd,
@@ -304,7 +343,7 @@ func probeWorkspaceImageInRuntime(ctx context.Context, tc *TurnContext, cleanPat
 		return 0, "", safeRuntimeMediaMessageError(resp.Error, tc.RuntimeClient)
 	}
 	if resp.ExitCode != 0 {
-		return 0, "", workspaceImageExitError(resp, tc.RuntimeClient)
+		return 0, "", workspaceFileExitError(resp, tc.RuntimeClient)
 	}
 	fields := strings.Fields(strings.TrimSpace(resp.Stdout))
 	if len(fields) != 2 {
@@ -321,15 +360,15 @@ func probeWorkspaceImageInRuntime(ctx context.Context, tc *TurnContext, cleanPat
 	return size, sha, nil
 }
 
-func buildWorkspaceImageProbeCommand(cleanPath string) string {
+func buildWorkspaceFileProbeCommand(cleanPath string) string {
 	return "set -e; p='" + cleanPath + `'; [ ! -L "$p" ] && [ -f "$p" ]; real="$(realpath -e -- "$p")"; case "$real" in /workspace/*) ;; *) exit 42 ;; esac; set -- $(sha256sum -- "$p"); printf '%s %s\n' "$(wc -c < "$p")" "$1"`
 }
 
-func buildWorkspaceImageReadChunkCommand(cleanPath string, chunkBytes int, skip int64) string {
+func buildWorkspaceFileReadChunkCommand(cleanPath string, chunkBytes int, skip int64) string {
 	return "set -e; p='" + cleanPath + `'; [ ! -L "$p" ] && [ -f "$p" ]; real="$(realpath -e -- "$p")"; case "$real" in /workspace/*) ;; *) exit 42 ;; esac; dd if="$p" bs=` + strconv.Itoa(chunkBytes) + " skip=" + strconv.FormatInt(skip, 10) + ` count=1 2>/dev/null | base64 | tr -d '\r\n'`
 }
 
-func workspaceImageExitError(resp runtimeBashResponse, runtime *RemoteRuntimeClient) error {
+func workspaceFileExitError(resp runtimeBashResponse, runtime *RemoteRuntimeClient) error {
 	if resp.ExitCode == 42 {
 		return errWorkspaceImageInvalidPath
 	}

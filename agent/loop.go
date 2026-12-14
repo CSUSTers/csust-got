@@ -601,6 +601,8 @@ func agentV3ToolStageLabel(call schema.ToolCall) string {
 		return "正在加载 skill"
 	case agentV3ToolStageTelegramMedia:
 		return "正在暂存 Telegram 媒体文件"
+	case agentV3ToolSendTelegramFile:
+		return "正在发送文件到 Telegram"
 	case agentV3ToolUpdateProgress:
 		return ""
 	default:

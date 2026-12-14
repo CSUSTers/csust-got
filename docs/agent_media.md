@@ -32,14 +32,30 @@
   - 将多张关键帧组装为单条 `Role: user` 的多模态消息送入当前视觉模型（或 `tool_models.analyze_image` 覆盖模型），仅向主对话返回结构化文本分析，不把 base64 大图永久写入主会话 JSONL 归档。
 - **折叠富文本内嵌本地关键帧**：
   - 当开启 `agents[].agent.rich: true` 并加载内置 `rich-message` skill 时，模型可在 `<telegram_rich_message>` 的 `<details><summary>...</summary>...</details>` 折叠块内引用 `![00:15 封面](workspace://.tg_media/frames/f01_00m15s.jpg)`；
-  - 投递层优先走 Telegram Bot API 10.2 `sendRichMessage` multipart `attach://` 原生折叠嵌图，失败时自动降级为「纯文本 `sendRichMessage` + `has_spoiler: true` 遮罩图片/相册」（详见 `docs/agent_delivery.md` §1.4）。
+  - 投递层优先走 Telegram Bot API 10.2 `sendRichMessage` multipart `attach://` 原生折叠嵌图，失败时自动降级为「纯文本 `sendRichMessage` + `has_spoiler: true` 遮罩图片/相册」（详见 `docs/agent_delivery.md` §1.4）；
+  - 注意：`workspace://` 仅支持图片内嵌（`.jpg/.jpeg/.png/.webp`），不可用于发送 `.srt`/`.txt`/`.md`/`.pdf` 等普通可下载文件。
+
+## 5. 内置工具 `send_telegram_file`（发送工作区文件到 Telegram）
+
+- **用途**：将当前聊天隔离 Runtime `/workspace` 中的受控非隐藏文件通过原生 Telegram `sendDocument`（multipart 上传）直接发送到当前聊天，返回含真实 `message_id`、`filename`、`size_bytes`、`sha256`、`path` 的 JSON 回执，适用于向群聊/私聊交付 `.srt` 字幕、`.md`/`.txt` 报告、`.json`/`.csv` 数据、`.pdf` 文档或压缩包。
+- **参数**：
+  - `path`（必填）：`/workspace/...` 下的非隐藏 ASCII 文件路径；
+  - `filename`（可选）：Telegram 展示文件名，支持中文/Unicode（如 `密码学之危_世界周刊.srt`），严格拒绝 `/`、`\`、`..`、`"` 与控制字符；省略扩展名时自动补齐源文件扩展名，指定扩展名时同样须在白名单内；
+  - `caption`（可选）：文件附言，上限 1024 字符。
+- **安全边界**：
+  - **严格绑定当前聊天**：不支持工具参数指定目标 `chat_id`，只能发往当前会话 `tc.ChatID`，自动携带 `reply_parameters`（`allow_sending_without_reply: true`）与 `message_thread_id`。
+  - **路径与扩展名白名单**：锁死 `/workspace/`、拒绝任意以 `.` 开头的隐藏路径段（如 `.env`/`.git`/`.secrets`/`.tg_media`/`.asr-sidecar`）、防路径穿越与 `realpath -e` 符号链接逃逸；扩展名白名单限定为 `.srt`/`.vtt`/`.ass`/`.txt`/`.md`/`.csv`/`.tsv`/`.json`/`.jsonl`/`.yaml`/`.yml`/`.xml`/`.log`/`.pdf`/`.zip`/`.gz`/`.tgz`/`.png`/`.jpg`/`.jpeg`/`.webp`（拒绝脚本、可执行文件与密钥文件）。
+  - **防 OOM、防篡改与限流**：先探查文件大小（默认上限 `20 MiB`，硬上限 `50 MiB`）再分片读取（免重编 Rust Runtime）并校验 SHA256 防止读取期篡改；单轮默认最多发送 `3` 个文件（硬上限 `10` 个，失败不误占名额）；全链路脱敏 Bot Token 与 Runtime Token。
 
 ## 部署与配置
 
 | 键名 / 路径 | 类型 | 默认值 | 不配置时的行为 | 需要挂载 / 环境变量 / TZ |
 | --- | --- | --- | --- | --- |
 | `agent_v3.runtime.max_media_bytes` | 配置项 | `67108864`（64 MiB） | 使用 64 MiB 单文件大小上限；负值启动时告警并回退默认值 | 无；注意现有 `agent-runtime` 默认 `RLIMIT_FSIZE` 为 64 MiB，调高超过 64 MiB 需同步调整 Runtime |
+| `agent_v3.runtime.max_send_file_bytes` | 配置项 | `20971520`（20 MiB） | 使用 20 MiB 单文件发送上限；硬上限 50 MiB（超限自动裁剪并告警） | 无 |
+| `agent_v3.runtime.max_send_files_per_turn` | 配置项 | `3` | 单轮最多通过 `send_telegram_file` 发送 3 个文件；硬上限 10（超限自动裁剪并告警） | 无 |
 | `agents[].agent.tools` 中的 `stage_telegram_media` | 配置项 | 未启用 | 不向模型暴露 `stage_telegram_media` 工具；消息入库与媒体元信息暴露仍默认生效 | 无（复用现有 `agent-runtime` `/workspace`） |
+| `agents[].agent.tools` 中的 `send_telegram_file` | 配置项 | 未启用 | 不向模型暴露 `send_telegram_file` 工具（默认关闭） | 无（复用现有 `agent-runtime` `/workspace`） |
 
 Redis key：无新增，复用现有 `<prefix>message_full:c<chat>:u<message_id>` 与 `<prefix>message_stream:c<chat>`。
 
@@ -48,9 +64,9 @@ Redis key：无新增，复用现有 `<prefix>message_full:c<chat>:u<message_id>
 ### 对已有部署的迁移步骤
 
 1. 升级前：无需数据迁移，无需重建或升级 `agent-runtime` 镜像。
-2. 升级后：若需要模型在 Runtime 内处理 Telegram 音视频/文档（例如配合 `media-asr` skill 转写语音或视频），在目标 agent（或子 agent）的 `agent.tools`（或 `skills[].tools`）中加入 `stage_telegram_media`；如需自定义大小上限，配置 `agent_v3.runtime.max_media_bytes`。
+2. 升级后：若需要模型在 Runtime 内处理 Telegram 音视频/文档（例如配合 `media-asr` skill 转写语音或视频），在目标 agent（或子 agent）的 `agent.tools`（或 `skills[].tools`）中加入 `stage_telegram_media`；若需要模型把 `/workspace` 中生成的 `.srt`/`.md`/`.txt`/`.pdf` 等文件发回当前群聊，加入 `send_telegram_file`；如需自定义大小/频次上限，配置 `agent_v3.runtime.max_media_bytes`、`max_send_file_bytes`、`max_send_files_per_turn`。
 
 ### 回滚方式
 
-- 回滚到旧版本前，先从配置中移除 `agents[].agent.tools` 里的 `stage_telegram_media`（否则旧版本启动会因未知内置工具失败）；`agent_v3.runtime.max_media_bytes` 在旧版本会被忽略或记录一条 `unknown config key` warning。
+- 回滚到旧版本前，先从配置中移除 `agents[].agent.tools` 里的 `stage_telegram_media` 与 `send_telegram_file`（否则旧版本启动会因未知内置工具失败）；`agent_v3.runtime.max_media_bytes`、`max_send_file_bytes`、`max_send_files_per_turn` 在旧版本会被忽略或记录一条 `unknown config key` warning。
 - 已暂存在 `/workspace/.tg_media/` 的临时媒体文件不会影响旧版本运行，可忽略或通过 `/runtime_reset` 清理。

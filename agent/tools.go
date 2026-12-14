@@ -154,6 +154,7 @@ var builtinToolFactories = map[string]func() tool.InvokableTool{
 	"analyze_image":               func() tool.InvokableTool { return &analyzeImageTool{} },
 	agentV3ToolUpdateProgress:     func() tool.InvokableTool { return &updateProgressTool{} },
 	agentV3ToolStageTelegramMedia: func() tool.InvokableTool { return &stageTelegramMediaTool{} },
+	agentV3ToolSendTelegramFile:   func() tool.InvokableTool { return &sendTelegramFileTool{} },
 }
 
 // BuildBuiltinTools creates tool instances from a list of tool names.

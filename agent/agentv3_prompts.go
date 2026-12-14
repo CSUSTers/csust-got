@@ -55,6 +55,7 @@ func agentV3RichMessageSkillContract(enabled bool) string {
 		"The envelope body must be raw Telegram Rich Markdown, not JSON, not HTML, and not an InputRichMessage object.",
 		"Rich Markdown may use supported structural syntax such as headings, lists, task lists, quotes, code blocks, tables, and details (<details><summary>...</summary>...</details>).",
 		"To embed local workspace images (for example extracted video keyframes inside a collapsible <details> section), reference up to 10 verified .jpg/.jpeg/.png/.webp files via ![caption](workspace://<path-under-workspace>), e.g. ![00:15 封面](workspace://.tg_media/frames/f01_00m15s.jpg); the bot uploads them automatically via Telegram Rich Media without external image hosting.",
+		"workspace:// inside <telegram_rich_message> supports images ONLY (.jpg/.jpeg/.png/.webp). Never use workspace:// to send downloadable files such as .srt, .txt, .md, .json, or .pdf; always call the send_telegram_file tool and only confirm delivery to the user after receiving a successful message_id receipt.",
 		"The bot derives plain fallback text from your Rich Markdown, so keep the Markdown semantically complete without relying on hidden metadata.",
 		"Example: <telegram_rich_message># Title\n\n**Body**</telegram_rich_message>",
 	}, "\n")

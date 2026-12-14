@@ -43,6 +43,7 @@ type TurnContext struct {
 	finalized        atomic.Bool                // Set true after final response sent
 	lastEditAt       atomic.Int64               // Unix nanoseconds of the last Telegram edit; shared rate-limit floor.
 	placeholderVer   atomic.Uint64              // Bumped when a non-stream writer overwrites progressMsg.
+	sentFilesCount   atomic.Int32               // Number of workspace files sent via send_telegram_file in this turn.
 }
 
 type progressStep struct {
@@ -86,6 +87,36 @@ func (tc *TurnContext) placeholderContentVersion() uint64 {
 		return 0
 	}
 	return tc.placeholderVer.Load()
+}
+
+func (tc *TurnContext) tryAcquireSendFileSlot(limit int) bool {
+	if tc == nil || limit <= 0 {
+		return false
+	}
+	for {
+		current := tc.sentFilesCount.Load()
+		if int(current) >= limit {
+			return false
+		}
+		if tc.sentFilesCount.CompareAndSwap(current, current+1) {
+			return true
+		}
+	}
+}
+
+func (tc *TurnContext) releaseSendFileSlot() {
+	if tc == nil {
+		return
+	}
+	for {
+		current := tc.sentFilesCount.Load()
+		if current <= 0 {
+			return
+		}
+		if tc.sentFilesCount.CompareAndSwap(current, current-1) {
+			return
+		}
+	}
 }
 
 func (tc *TurnContext) richMessageSkillLoadedForFinal() bool {
