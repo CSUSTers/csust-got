@@ -43,10 +43,9 @@ func TestAgentV3SessionInitRecoversWithoutCollectingExpiredActiveDAG(t *testing.
 	require.NoError(t, f.repo.MarkCollection(t.Context(), agentV3SessionCollectionDay(time.Now(), time.Local)), "today's collection already ran; startup must not catch up")
 	config.BotConfig.AgentV3.Session.TTL = "1h"
 	config.BotConfig.Agents = &config.AgentV3Configs{cfg}
-	oldManager, oldCron := mcpManager, cronService.Load()
-	mcpManager = nil
+	oldCron := cronService.Load()
 	cronService.Store(nil)
-	t.Cleanup(func() { Close(); mcpManager = oldManager; cronService.Store(oldCron) })
+	t.Cleanup(func() { Close(); cronService.Store(oldCron) })
 	require.NoError(t, Init(t.Context()))
 	s := agentSessionService.Load()
 	require.NotNil(t, s)
@@ -292,10 +291,9 @@ func TestAgentV3SessionInitGatesAndRevokesOldService(t *testing.T) {
 		t.Run(mode, func(t *testing.T) {
 			f := newAgentSessionFixture(t)
 			old := agentSessionService.Load()
-			oldManager, oldCron := mcpManager, cronService.Load()
-			mcpManager = nil
+			oldCron := cronService.Load()
 			cronService.Store(nil)
-			t.Cleanup(func() { Close(); mcpManager = oldManager; cronService.Store(oldCron) })
+			t.Cleanup(func() { Close(); cronService.Store(oldCron) })
 			cfg := &config.AgentConfig{Name: "enabled", Model: &config.Model{Model: "fixture", ApiKey: "fixture-key", BaseUrl: "http://model.invalid"}, Agent: &config.AgentOptions{Enable: true}}
 			config.BotConfig.Agents = &config.AgentV3Configs{cfg}
 			unused := filepath.Join(t.TempDir(), "must-not-be-created")

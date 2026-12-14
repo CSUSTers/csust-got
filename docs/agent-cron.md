@@ -261,7 +261,7 @@ layout marker; drain or safely handle these reports before rolling back.
 `agent.Init` validates configuration and captures static policy before the existing
 Redis list caches are loaded. `agent.StartCron` runs only after bot identity exists.
 Interrupt/SIGTERM stops the bot; `agent.Close` cancels and waits for scheduler work
-before closing MCP resources. Persistence retry is bounded and never regenerates
+before flushing trace and closing session resources. Persistence retry is bounded and never regenerates
 the model response. Live Telegram/LLM/Runtime smoke testing requires separately
 authorized test credentials; automated tests use local HTTP fixtures.
 The local scheduler reserves capacity before each claim; a rejected cooldown/rate

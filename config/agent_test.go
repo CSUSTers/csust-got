@@ -173,7 +173,7 @@ func TestAgentV3CheckConfigNormalizesFixedRuntimeSurface(t *testing.T) {
 			NamespaceScope: "global",
 		},
 		Tools: AgentV3ToolsConfig{
-			ExposeOnly: []string{"read", "bash", "mcp_search"},
+			ExposeOnly: []string{"read", "bash", "custom_search"},
 		},
 		Skills: AgentV3SkillsConfig{
 			Mode: "runtime_filesystem",

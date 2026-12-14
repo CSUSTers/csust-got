@@ -54,7 +54,7 @@ func TestCompileAgentReplySessionTemplateValidationPrecedesModel(t *testing.T) {
 		Name:           "session",
 		ContextMode:    "reply_chain",
 		PromptTemplate: config.JoinableString("{{.Input}}"),
-	}, nil, nil)
+	}, nil)
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "session")
 	assert.Contains(t, err.Error(), "reply_chain")
@@ -76,7 +76,7 @@ func TestCompileAgentValidatesReplySystemTemplateEvenWithSoulPath(t *testing.T) 
 		Model:          &config.Model{BaseUrl: "http://model.invalid/v1", ApiKey: "test", Model: "fixture"},
 		Agent:          &config.AgentOptions{Enable: true},
 		PromptTemplate: config.JoinableString("date={{.CurrentDateCN}}"),
-	}, nil, nil)
+	}, nil)
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "reply_chain")
 }

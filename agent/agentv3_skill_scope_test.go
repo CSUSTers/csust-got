@@ -277,7 +277,7 @@ func TestSubAgentSkillScopeKeepsEnvironmentAndRichPermissionPrivate(t *testing.T
 	tc.Config.Agent.Tools = []string{"get_image"}
 	tc.Config.Agent.Skills = []*config.SkillConfig{{Tools: []string{"update_progress"}}}
 	tc.Config.Agent.SubAgents = []*config.SubAgentConfig{{Name: "isolated", Description: "scope test", Model: &config.Model{Name: "fixture", Model: "fixture", BaseUrl: model.URL, ApiKey: "fixture"}, Runtime: true, Skills: []string{"alpha", "rich-message"}, SkillBundles: []*config.SkillConfig{{Tools: []string{"get_message"}, SystemPromptAddon: "Keep child work private."}}, MaxSteps: 8}}
-	parentTools, err := buildConfiguredAgentTools(ctx, "parent", tc.Config.Agent, nil)
+	parentTools, err := buildConfiguredAgentTools(ctx, "parent", tc.Config.Agent)
 	require.NoError(t, err)
 	require.Len(t, parentTools, 3)
 	sub := parentTools[2]

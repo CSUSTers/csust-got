@@ -86,7 +86,7 @@ func buildTunedModel(ctx context.Context, modelCfg *config.Model, tuning modelTu
 	return newRetryingChatModel(chatModel, modelCfg), nil
 }
 
-func buildSubAgentTool(ctx context.Context, subCfg *config.SubAgentConfig, mcpMgr *McpManager) (tool.BaseTool, error) {
+func buildSubAgentTool(ctx context.Context, subCfg *config.SubAgentConfig) (tool.BaseTool, error) {
 	if subCfg == nil {
 		return nil, errSubAgentConfigNil
 	}
@@ -101,11 +101,10 @@ func buildSubAgentTool(ctx context.Context, subCfg *config.SubAgentConfig, mcpMg
 
 	subOptions := &config.AgentOptions{
 		Tools:      subCfg.Tools,
-		McpServers: subCfg.McpServers,
 		ToolModels: subCfg.ToolModels,
 		Skills:     subCfg.SkillBundles,
 	}
-	subTools, err := buildConfiguredAgentTools(ctx, subCfg.Name, subOptions, mcpMgr)
+	subTools, err := buildConfiguredAgentTools(ctx, subCfg.Name, subOptions)
 	if err != nil {
 		return nil, err
 	}
@@ -262,7 +261,7 @@ func capSubAgentResult(s string, limit int) string {
 	return fmt.Sprintf("%s\n[subagent result truncated: %d chars omitted]\n%s", string(runes[:head]), tailStart-head, string(runes[tailStart:]))
 }
 
-func buildMainAgent(ctx context.Context, chatCfg *config.AgentConfig, mcpMgr *McpManager, skillCatalog agentV3SkillCatalog, startup *agentV3StartupSkillSnapshots) (*CustomAgent, error) {
+func buildMainAgent(ctx context.Context, chatCfg *config.AgentConfig, skillCatalog agentV3SkillCatalog, startup *agentV3StartupSkillSnapshots) (*CustomAgent, error) {
 	agentCfg := chatCfg.Agent
 	if agentCfg == nil {
 		return nil, fmt.Errorf("%w for chat %q", errAgentConfigNil, chatCfg.Name)
@@ -279,7 +278,7 @@ func buildMainAgent(ctx context.Context, chatCfg *config.AgentConfig, mcpMgr *Mc
 		return nil, fmt.Errorf("failed to build model for chat %q: %w", chatCfg.Name, err)
 	}
 
-	allTools, err := buildConfiguredAgentTools(ctx, chatCfg.Name, agentCfg, mcpMgr)
+	allTools, err := buildConfiguredAgentTools(ctx, chatCfg.Name, agentCfg)
 	if err != nil {
 		return nil, err
 	}
@@ -291,7 +290,6 @@ func buildMainAgent(ctx context.Context, chatCfg *config.AgentConfig, mcpMgr *Mc
 	if startup != nil {
 		searxng = startup.SearXNG
 	}
-	warnAgentV3SearXNGToolCollisions(ctx, chatCfg.Name, searxng, allTools)
 	if cfg != nil && cfg.CronConfig().RunnerAgent != "" {
 		filtered := allTools[:0]
 		for _, item := range allTools {
@@ -345,9 +343,8 @@ func buildMainAgent(ctx context.Context, chatCfg *config.AgentConfig, mcpMgr *Mc
 	return agent, nil
 }
 
-func buildConfiguredAgentTools(ctx context.Context, chatName string, agentCfg *config.AgentOptions, mcpMgr *McpManager) ([]tool.BaseTool, error) {
-	// Merge skill configurations into effective tools/mcpServers/toolModels
-	effectiveTools, effectiveMcpServers, effectiveToolModels := mergeSkillConfigs(agentCfg)
+func buildConfiguredAgentTools(ctx context.Context, chatName string, agentCfg *config.AgentOptions) ([]tool.BaseTool, error) {
+	effectiveTools, effectiveToolModels := mergeSkillConfigs(agentCfg)
 
 	var allTools []tool.BaseTool
 
@@ -360,22 +357,9 @@ func buildConfiguredAgentTools(ctx context.Context, chatName string, agentCfg *c
 		allTools = append(allTools, builtins...)
 	}
 
-	// 2. MCP tools (agent's own + from skills)
-	if len(effectiveMcpServers) > 0 && mcpMgr != nil {
-		mcpTools, err := mcpMgr.GetToolsFromConfig(ctx, effectiveMcpServers)
-		if err != nil {
-			zap.L().Warn("agentv3/agent: failed to get MCP tools, continuing without them",
-				zap.String("chat", chatName),
-				zap.Error(err),
-			)
-		} else {
-			allTools = append(allTools, mcpTools...)
-		}
-	}
-
-	// 3. Subagent tools
+	// 2. Subagent tools
 	for _, subCfg := range agentCfg.SubAgents {
-		subTool, err := buildSubAgentTool(ctx, subCfg, mcpMgr)
+		subTool, err := buildSubAgentTool(ctx, subCfg)
 		if err != nil {
 			name := ""
 			if subCfg != nil {
@@ -436,11 +420,11 @@ func subAgentHasTools(cfg *config.SubAgentConfig) bool {
 	if cfg == nil {
 		return false
 	}
-	if len(cfg.Tools) > 0 || len(cfg.McpServers) > 0 || cfg.Runtime || len(cfg.Skills) > 0 {
+	if len(cfg.Tools) > 0 || cfg.Runtime || len(cfg.Skills) > 0 {
 		return true
 	}
 	for _, bundle := range cfg.SkillBundles {
-		if bundle != nil && (len(bundle.Tools) > 0 || len(bundle.McpServers) > 0) {
+		if bundle != nil && len(bundle.Tools) > 0 {
 			return true
 		}
 	}
@@ -449,11 +433,9 @@ func subAgentHasTools(cfg *config.SubAgentConfig) bool {
 
 func mergeSkillConfigs(agentCfg *config.AgentOptions) (
 	tools []string,
-	mcpServers []*config.ToolServerConfig,
 	toolModels map[string]*config.Model,
 ) {
 	tools = append(tools, agentCfg.Tools...)
-	mcpServers = append(mcpServers, agentCfg.McpServers...)
 
 	toolModels = make(map[string]*config.Model)
 	maps.Copy(toolModels, agentCfg.ToolModels)
@@ -473,16 +455,13 @@ func mergeSkillConfigs(agentCfg *config.AgentOptions) (
 				toolSeen[t] = struct{}{}
 			}
 		}
-		mcpServers = append(mcpServers, skill.McpServers...)
 		for k, v := range skill.ToolModels {
 			if _, exists := toolModels[k]; !exists {
 				toolModels[k] = v
 			}
 		}
 	}
-	return tools,
-		mcpServers,
-		toolModels
+	return tools, toolModels
 }
 
 // GetSkillPromptAddons returns the concatenated system prompt addons for all skills in the agent config.
@@ -504,7 +483,7 @@ func GetSkillPromptAddons(agentCfg *config.AgentOptions) string {
 
 // CompileAgent pre-compiles templates and builds the main agent for an agent configuration.
 // Called at Init() time; the returned CompiledAgent is reused for every request.
-func CompileAgent(ctx context.Context, chatCfg *config.AgentConfig, mcpMgr *McpManager, startup *agentV3StartupSkillSnapshots) (*CompiledAgent, error) {
+func CompileAgent(ctx context.Context, chatCfg *config.AgentConfig, startup *agentV3StartupSkillSnapshots) (*CompiledAgent, error) {
 	if chatCfg == nil {
 		return nil, errAgentConfigNil
 	}
@@ -567,7 +546,7 @@ func CompileAgent(ctx context.Context, chatCfg *config.AgentConfig, mcpMgr *McpM
 	}
 
 	// Build the main agent
-	agent, err := buildMainAgent(ctx, chatCfg, mcpMgr, catalog, startup)
+	agent, err := buildMainAgent(ctx, chatCfg, catalog, startup)
 	if err != nil {
 		return nil, fmt.Errorf("failed to build main agent for %q: %w", chatCfg.Name, err)
 	}
@@ -586,35 +565,6 @@ func CompileAgent(ctx context.Context, chatCfg *config.AgentConfig, mcpMgr *McpM
 		AgentV3SkillCatalog:    catalog,
 		agentV3SkillSourcesSig: agentV3SkillSourcesSignature(sources),
 	}, nil
-}
-
-func warnAgentV3SearXNGToolCollisions(ctx context.Context, chat string, searxng *searXNGClient, configured []tool.BaseTool) {
-	if searxng == nil {
-		return
-	}
-	native := map[string]struct{}{
-		agentV3ToolSearXNGWebSearch:    {},
-		agentV3ToolSearXNGSuggestions:  {},
-		agentV3ToolSearXNGInstanceInfo: {},
-	}
-	warned := make(map[string]struct{})
-	for _, candidate := range configured {
-		info, err := candidate.Info(ctx)
-		if err != nil {
-			continue
-		}
-		if _, ok := native[info.Name]; !ok {
-			continue
-		}
-		if _, ok := warned[info.Name]; ok {
-			continue
-		}
-		warned[info.Name] = struct{}{}
-		zap.L().Warn("agentv3/agent: native SearXNG tool selected by native-first registration",
-			zap.String("chat", chat),
-			zap.String("tool", info.Name),
-		)
-	}
 }
 
 func compileAgentV3SkillCatalog(chatCfg *config.AgentConfig, cfg *config.AgentV3Config, startup *agentV3StartupSkillSnapshots) ([]agentV3SkillSnapshot, agentV3SkillCatalog, []agentV3SkillShadow, error) {

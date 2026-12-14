@@ -22,25 +22,20 @@ func TestSubAgentSkillBundleMergePreservesOrderPrecedenceAndConfig(t *testing.T)
 	directModel := &config.Model{Model: "direct"}
 	firstModel := &config.Model{Model: "first"}
 	lastModel := &config.Model{Model: "last"}
-	directMCP := &config.ToolServerConfig{Url: "direct"}
-	firstMCP := &config.ToolServerConfig{Url: "first"}
-	lastMCP := &config.ToolServerConfig{Url: "last"}
 	cfg := &config.SubAgentConfig{
 		Tools:      []string{"get_message", "get_message"},
-		McpServers: []*config.ToolServerConfig{directMCP},
 		ToolModels: map[string]*config.Model{"analyze_image": directModel},
 		SkillBundles: []*config.SkillConfig{
 			nil,
-			{Tools: []string{"get_message", "analyze_image", "analyze_image"}, McpServers: []*config.ToolServerConfig{firstMCP}, ToolModels: map[string]*config.Model{"analyze_image": firstModel, "other": firstModel}},
-			{Tools: []string{"analyze_image", "get_context"}, McpServers: []*config.ToolServerConfig{lastMCP}, ToolModels: map[string]*config.Model{"other": lastModel}, SystemPromptAddon: "addon"},
+			{Tools: []string{"get_message", "analyze_image", "analyze_image"}, ToolModels: map[string]*config.Model{"analyze_image": firstModel, "other": firstModel}},
+			{Tools: []string{"analyze_image", "get_context"}, ToolModels: map[string]*config.Model{"other": lastModel}, SystemPromptAddon: "addon"},
 		},
 	}
 	before, err := json.Marshal(cfg)
 	require.NoError(t, err)
-	options := &config.AgentOptions{Tools: cfg.Tools, McpServers: cfg.McpServers, ToolModels: cfg.ToolModels, Skills: cfg.SkillBundles}
-	tools, servers, models := mergeSkillConfigs(options)
+	options := &config.AgentOptions{Tools: cfg.Tools, ToolModels: cfg.ToolModels, Skills: cfg.SkillBundles}
+	tools, models := mergeSkillConfigs(options)
 	require.Equal(t, []string{"get_message", "get_message", "analyze_image", "get_context"}, tools)
-	require.Equal(t, []*config.ToolServerConfig{directMCP, firstMCP, lastMCP}, servers)
 	require.Same(t, directModel, models["analyze_image"])
 	require.Same(t, firstModel, models["other"])
 	require.Equal(t, "addon", GetSkillPromptAddons(options))
@@ -49,9 +44,7 @@ func TestSubAgentSkillBundleMergePreservesOrderPrecedenceAndConfig(t *testing.T)
 	require.JSONEq(t, string(before), string(after))
 	models["other"] = lastModel
 	tools[0] = "changed"
-	servers[0] = lastMCP
 	require.Equal(t, "get_message", cfg.Tools[0])
-	require.Same(t, directMCP, cfg.McpServers[0])
 	require.NotContains(t, cfg.ToolModels, "other")
 }
 
@@ -124,7 +117,7 @@ func TestSubAgentSkillBundlesInvokeVisionWithEffectiveModelAndPrompt(t *testing.
 			parentCfg := &config.AgentConfig{Model: &config.Model{Model: "parent-only"}, Agent: &config.AgentOptions{Tools: []string{"get_context"}, Rich: true}}
 			ctx, cancel := context.WithTimeout(WithTurnContext(t.Context(), &TurnContext{Bot: bot, Config: parentCfg}), 10*time.Second)
 			defer cancel()
-			sub, err := buildSubAgentTool(ctx, cfg, nil)
+			sub, err := buildSubAgentTool(ctx, cfg)
 			require.NoError(t, err)
 			out, err := sub.(tool.InvokableTool).InvokableRun(ctx, `{"request":"inspect"}`)
 			require.NoError(t, err)
@@ -180,7 +173,7 @@ func TestSubAgentSkillBundleReservesFinalStepForAnswer(t *testing.T) {
 	require.True(t, subAgentHasTools(cfg))
 	ctx, cancel := context.WithTimeout(WithTurnContext(t.Context(), &TurnContext{}), 10*time.Second)
 	defer cancel()
-	sub, err := buildSubAgentTool(ctx, cfg, nil)
+	sub, err := buildSubAgentTool(ctx, cfg)
 	require.NoError(t, err)
 	out, err := sub.(tool.InvokableTool).InvokableRun(ctx, `{"request":"inspect"}`)
 	require.NoError(t, err)
@@ -191,84 +184,16 @@ func TestSubAgentSkillBundleReservesFinalStepForAnswer(t *testing.T) {
 	for _, bundle := range []*config.SkillConfig{nil, {SystemPromptAddon: "addon"}, {ToolModels: map[string]*config.Model{"analyze_image": {Model: "vision"}}}} {
 		require.False(t, subAgentHasTools(&config.SubAgentConfig{SkillBundles: []*config.SkillConfig{bundle}}))
 	}
-	require.True(t, subAgentHasTools(&config.SubAgentConfig{SkillBundles: []*config.SkillConfig{{McpServers: []*config.ToolServerConfig{{Enable: true}}}}}))
 }
 
 func TestSubAgentSkillBundleBuildErrorPolicies(t *testing.T) {
-	model := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		var body fakeOpenAIRequest
-		require.NoError(t, json.NewDecoder(r.Body).Decode(&body))
-		require.Empty(t, body.Tools)
-		writeFakeOpenAIResponse(w, body.Stream, map[string]any{"role": "assistant", "content": "without MCP"}, "stop")
-	}))
-	t.Cleanup(model.Close)
-	cfg := &config.SubAgentConfig{Name: "bad", Description: "test tools", Model: &config.Model{Model: "fixture", BaseUrl: model.URL}, SkillBundles: []*config.SkillConfig{{Tools: []string{"unknown-builtin"}}}}
-	_, err := buildSubAgentTool(t.Context(), cfg, nil)
+	cfg := &config.SubAgentConfig{Name: "bad", Description: "test tools", Model: &config.Model{Model: "fixture", BaseUrl: "http://fixture.invalid"}, SkillBundles: []*config.SkillConfig{{Tools: []string{"unknown-builtin"}}}}
+	_, err := buildSubAgentTool(t.Context(), cfg)
 	require.ErrorIs(t, err, errUnknownTool)
-	parentTools, err := buildConfiguredAgentTools(t.Context(), "parent", &config.AgentOptions{Tools: []string{"get_message"}, SubAgents: []*config.SubAgentConfig{cfg}}, nil)
+	parentTools, err := buildConfiguredAgentTools(t.Context(), "parent", &config.AgentOptions{Tools: []string{"get_message"}, SubAgents: []*config.SubAgentConfig{cfg}})
 	require.NoError(t, err)
 	require.Len(t, parentTools, 1)
 	info, err := parentTools[0].Info(t.Context())
 	require.NoError(t, err)
 	require.Equal(t, "get_message", info.Name)
-	brokenMCP := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { _, _ = w.Write([]byte("not-openapi")) }))
-	t.Cleanup(brokenMCP.Close)
-	cfg.SkillBundles = []*config.SkillConfig{{McpServers: []*config.ToolServerConfig{{Enable: true, Type: config.ToolServerTypeMCPO, Url: brokenMCP.URL, Tools: config.ToolEntries{{Name: "broken"}}}}}}
-	sub, err := buildSubAgentTool(t.Context(), cfg, NewMcpManager())
-	require.NoError(t, err)
-	out, err := sub.(tool.InvokableTool).InvokableRun(t.Context(), `{"request":"continue"}`)
-	require.NoError(t, err)
-	require.Equal(t, "without MCP", out)
-}
-
-func TestSubAgentSkillBundleMCPToolsReachModelAndExecute(t *testing.T) {
-	var mu sync.Mutex
-	var executions int
-	mcp := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		switch r.URL.Path {
-		case "/clock/openapi.json":
-			_, _ = w.Write([]byte(`{"openapi":"3.1.0","info":{"title":"clock","version":"1"},"paths":{"/bundle_clock":{"post":{"description":"Read clock","requestBody":{"content":{"application/json":{"schema":{"type":"object","properties":{}}}}},"responses":{"200":{"description":"OK"}}}}}}`))
-		case "/clock/bundle_clock":
-			require.Equal(t, http.MethodPost, r.Method)
-			mu.Lock()
-			executions++
-			mu.Unlock()
-			_, _ = w.Write([]byte("BUNDLE_CLOCK_RESULT"))
-		default:
-			t.Errorf("unexpected MCP path: %s", r.URL.Path)
-			w.WriteHeader(http.StatusNotFound)
-		}
-	}))
-	t.Cleanup(mcp.Close)
-	model := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		var body fakeOpenAIRequest
-		require.NoError(t, json.NewDecoder(r.Body).Decode(&body))
-		require.Len(t, body.Tools, 1)
-		require.Equal(t, "bundle_clock", body.Tools[0].Function.Name)
-		for _, message := range body.Messages {
-			if message.Role == "tool" {
-				require.Equal(t, "BUNDLE_CLOCK_RESULT", message.Content)
-				writeFakeOpenAIResponse(w, body.Stream, map[string]any{"role": "assistant", "content": "clock complete"}, "stop")
-				return
-			}
-		}
-		writeFakeOpenAIResponse(w, body.Stream, map[string]any{"role": "assistant", "tool_calls": []any{
-			map[string]any{"index": 0, "id": "clock-call", "type": "function", "function": map[string]any{"name": "bundle_clock", "arguments": `{}`}},
-		}}, "tool_calls")
-	}))
-	t.Cleanup(model.Close)
-	cfg := &config.SubAgentConfig{
-		Name: "mcp_child", Description: "read clock", Model: &config.Model{Model: "fixture", BaseUrl: model.URL}, MaxSteps: 1,
-		SkillBundles: []*config.SkillConfig{{McpServers: []*config.ToolServerConfig{{Enable: true, Type: config.ToolServerTypeMCPO, Url: mcp.URL, Tools: config.ToolEntries{{Name: "clock"}}}}}},
-	}
-	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
-	defer cancel()
-	sub, err := buildSubAgentTool(ctx, cfg, NewMcpManager())
-	require.NoError(t, err)
-	out, err := sub.(tool.InvokableTool).InvokableRun(ctx, `{"request":"read clock"}`)
-	require.NoError(t, err)
-	require.Equal(t, "clock complete", out)
-	mu.Lock()
-	defer mu.Unlock()
-	require.Equal(t, 1, executions)
 }

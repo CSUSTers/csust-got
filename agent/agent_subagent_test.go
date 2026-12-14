@@ -149,7 +149,7 @@ func TestSubAgentRuntimeToolsAndFilteredSkills(t *testing.T) {
 		Runtime:        true,
 		Skills:         []string{"searxng"},
 		MaxResultChars: 300,
-	}, nil)
+	})
 	require.NoError(t, err)
 
 	out, err := sub.(tool.InvokableTool).InvokableRun(ctx, `{"request":"research this"}`)
@@ -182,7 +182,7 @@ func TestBuildSubAgentToolRejectsNonCanonicalSkill(t *testing.T) {
 		Name: "bad", Description: "invalid skill",
 		Model:  &config.Model{Name: "fixture", Model: "fixture", BaseUrl: model.URL, ApiKey: "fixture"},
 		Skills: []string{"../disk"},
-	}, nil)
+	})
 	require.ErrorIs(t, err, errAgentV3InvalidSkillName)
 }
 
@@ -246,7 +246,7 @@ func TestSubAgentFailureIsolation(t *testing.T) {
 		Agent:  &config.AgentOptions{Enable: true, SubAgents: []*config.SubAgentConfig{nil, {Name: "missing_desc", Model: child.Model}, child}},
 		Format: config.AgentOutputConfig{ProgressSummary: &config.ProgressSummaryConfig{Enable: true}},
 	}
-	parent, err := buildMainAgent(t.Context(), cfg, nil, agentV3SkillCatalog{}, nil)
+	parent, err := buildMainAgent(t.Context(), cfg, agentV3SkillCatalog{}, nil)
 	require.NoError(t, err)
 	trace := NewAgentV3Trace("isolation", -100, 1)
 	tc := &TurnContext{

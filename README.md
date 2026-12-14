@@ -24,7 +24,6 @@ A modern Telegram bot for CSUST, developed in Go.
 - 🔧 Flexible Configuration System
 - 🎯 Regular Expression Triggers
 - 🛡️ Comprehensive Permission Management
-- 🔗 MCP (Model Context Protocol) Support
 
 ## System Requirements
 
@@ -141,9 +140,9 @@ bash scripts/validate-agent-runtime-host.sh
 docker compose --profile agent-fetch -f docker-compose.yml -f docker-compose.fetch.yml up -d
 ```
 
-Model and MCP tools are direct model tool calls using registered schemas. Runtime Fetch instead runs `/usr/local/bin/fetch` inside the Bash environment through the `bash` tool, conceptually `bash(command="fetch GET ...")`. An MCP/MCPO tool named `fetch` is a separate capability and does not pass through the Runtime Egress Broker. If the Runtime Broker must be the only web-egress policy boundary, remove or disable fetch-like MCP tools for that Agent.
+Model tools are direct model tool calls using registered schemas. Runtime Fetch instead runs `/usr/local/bin/fetch` inside the Bash environment through the `bash` tool, conceptually `bash(command="fetch GET ...")`.
 
-Shell direct IPv4 and IPv6 access is denied; the Bash CLI reaches the Runtime proxy through an inherited Unix FD, and the Broker alone has public egress, enforcing SSRF, DNS, redirect, budget, and audit controls. MCP fetch does not use this path.
+Shell direct IPv4 and IPv6 access is denied; the Bash CLI reaches the Runtime proxy through an inherited Unix FD, and the Broker alone has public egress, enforcing SSRF, DNS, redirect, budget, and audit controls.
 
 PRoot creates and executes a temporary loader, so the Runtime `/tmp` must be executable. The base Compose deployment supplies `/tmp:rw,exec,nosuid,nodev,size=64m,mode=1777` for this deployment-only compatibility requirement; it does not add a Runtime readiness gate.
 
@@ -257,9 +256,7 @@ skill and exactly these native tools for one fixed configured instance:
 
 The model must successfully call `load_skill("searxng")` in every turn before
 using any of those tools. Before activation they perform zero HTTP I/O,
-including DNS, connections, and credential reads. If an MCPO tool has the same
-name, the native tool wins and logs a warning. MCPO remains enabled for its
-other tools.
+including DNS, connections, and credential reads.
 
 The configuration is under `agent_v3.skills.searxng`: `enable`, `base_url`,
 `username_env`, `password_env`, `timeout`, `max_response_bytes`,
@@ -279,7 +276,6 @@ is `text` or `json`.
 
 SearXNG does not support multiple instances, failover, fanout, caching, HTML
 fallback, a proxy, or a browser solver. It does not add a generic URL reader.
-This work does not remove MCPO.
 
 #### Fetch Broker User-Agent
 
