@@ -15,6 +15,7 @@ const (
 	agentV3ToolLoadSkill          = "load_skill"
 	agentV3ToolDelegate           = "delegate"
 	agentV3ToolCronTasks          = "cron_tasks"
+	agentV3ToolUpdateProgress     = "update_progress"
 	agentV3ToolStageTelegramMedia = "stage_telegram_media"
 
 	agentV3ActionList   = "list"

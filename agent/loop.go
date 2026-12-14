@@ -540,7 +540,7 @@ func (a *CustomAgent) streamOneTurn(
 }
 
 func buildStageMarker(ctx context.Context, calls []schema.ToolCall) string {
-	if len(calls) == 0 {
+	if len(calls) == 0 || hasUpdateProgressToolCall(calls) {
 		return ""
 	}
 	if tc := GetTurnContext(ctx); tc != nil && tc.V3 != nil {
@@ -599,14 +599,27 @@ func agentV3ToolStageLabel(call schema.ToolCall) string {
 			return "正在加载 skill: " + truncateStageText(maskDisplayURLs(name), 80)
 		}
 		return "正在加载 skill"
+	case agentV3ToolStageTelegramMedia:
+		return "正在暂存 Telegram 媒体文件"
+	case agentV3ToolUpdateProgress:
+		return ""
 	default:
 		return toolCallStageLabel(call)
 	}
 }
 
+func hasUpdateProgressToolCall(calls []schema.ToolCall) bool {
+	for _, call := range calls {
+		if strings.TrimSpace(call.Function.Name) == agentV3ToolUpdateProgress {
+			return true
+		}
+	}
+	return false
+}
+
 func toolCallStageLabel(call schema.ToolCall) string {
 	name := strings.TrimSpace(call.Function.Name)
-	if name == "" {
+	if name == "" || name == agentV3ToolUpdateProgress {
 		return ""
 	}
 	if name == agentV3ToolBash || strings.EqualFold(name, "bash") {

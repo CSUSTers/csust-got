@@ -149,7 +149,7 @@ var builtinToolFactories = map[string]func() tool.InvokableTool{
 	"get_image":                   func() tool.InvokableTool { return &getImageTool{} },
 	"get_message":                 func() tool.InvokableTool { return &getMessageTool{} },
 	"analyze_image":               func() tool.InvokableTool { return &analyzeImageTool{} },
-	"update_progress":             func() tool.InvokableTool { return &updateProgressTool{} },
+	agentV3ToolUpdateProgress:     func() tool.InvokableTool { return &updateProgressTool{} },
 	agentV3ToolStageTelegramMedia: func() tool.InvokableTool { return &stageTelegramMediaTool{} },
 }
 
@@ -757,7 +757,7 @@ func escapeMarkdownCode(s string) string {
 
 func (t *updateProgressTool) Info(_ context.Context) (*schema.ToolInfo, error) {
 	return &schema.ToolInfo{
-		Name: "update_progress",
+		Name: agentV3ToolUpdateProgress,
 		Desc: "Send or update an INTERMEDIATE progress/status note to the user during multi-step tasks " +
 			"using a step -> details structure. Keep the big step stable and update only detail lines while working; " +
 			"start a new step by changing the step title when moving to the next phase. " +
