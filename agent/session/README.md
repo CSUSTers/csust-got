@@ -37,12 +37,15 @@ scope := session.Scope{Bot: botUsername, Platform: "telegram", ChatID: chatID}
 selection := session.Selection{Scope: scope, Agent: agentName, Mode: session.SelectReply, ReplyMessageID: replyID}
 loaded, err := svc.Load(ctx, selection)
 var parent *session.LoadedParent
+var sessionID string
 if err == nil {
     parent = loaded.Parent
+    sessionID = loaded.SessionID
     defer parent.Close() // 必须覆盖慢模型、交付、提交；save=false 也必须 Close
     // loaded.Messages 是会话回放；另用当前 system、群记忆目录和工具权限。
 } else {
     // ErrMiss / ErrCorrupt / 存储错误：调用原 fallback；parent 必须保持 nil。
+    sessionID = session.NewModelSessionID()
 }
 
 runID, err := session.NewID() // 一个交付轮次只生成一次；重试保持相同 RunID
@@ -53,7 +56,7 @@ capture := session.TurnCapture{
 }
 if parent == nil { capture.Bootstrap = session.History(fallbackHistory...) }
 node, err := svc.Commit(commitCtx, session.CommitRequest{
-    Scope: scope, Agent: agentName, RunID: runID, Parent: parent,
+    Scope: scope, Agent: agentName, RunID: runID, SessionID: sessionID, Parent: parent,
     Capture: capture,
     Receipt: session.DeliveryReceipt{MessageIDs: finalDeliveredBotMessageIDs},
 })

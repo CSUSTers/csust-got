@@ -38,6 +38,8 @@ agents:
 
 默认设置适合“每次命令独立提问，回复回答时续聊”。若希望普通命令或 regex 也自动接着该 agent 的上一轮对话，设置 `load_context: true`。per-agent 的这两个开关不能禁止实际 reply 或回复 bot 消息的续聊；全局 `session.enable: false` 可以关闭完整会话，但也不是停止所有聊天数据保存的隐私总开关。
 
+模型请求通过 `User-Agent: csust-got-agent/v3` 标明协议版本，通过 `X-Session-Id` 传递以 `ses_` 开头的会话 ID。续聊、同一会话的分支、工具调用、子 agent、重试和后台压缩沿用同一个 ID。未加载完整会话时，每次独立提问或定时任务执行都会生成新 ID。
+
 全局 `agent_v3.session.directory` 缺省为 `data/agent-sessions`，相对路径以进程启动工作目录为基准；`agent_v3.session.ttl` 缺省为 `24h`。目录和 TTL 的空字符串按缺省处理。非空 TTL 必须是严格为正的 Go duration 字符串，例如 `"24h"`、`"1h30m"`；不支持 `"1d"`，非法、溢出、零和负值都拒绝，不静默替换成默认值。部署前确认目录可写，并具备下文所述的锁和原子文件操作能力。
 
 未启用 Agent v3、没有实际启用的 v3 agent，或显式关闭 session 时，不创建 session store 或启动它的维护任务。有效配置下，目录、锁探测等 session 存储初始化失败只记录 Warn 并局部降级到原 `context_mode`，不因这一可选能力阻断其他 bot 功能；不保证 Redis 整体故障时原路径仍可用。非法配置仍拒绝，不属于这一降级。
@@ -130,7 +132,7 @@ context-length 错误的识别规则：OpenAI 风格 API 错误（eino-ext 或 g
 | `agent_v3.session.compact.model` | 配置项（`Model` 对象） | 无 | 回退该 agent 的 `format.progress_summary.model`；都没有则跳过压缩 | 无；模型 API key 与现有 model 配置相同方式提供 |
 | `agent_v3.session.context_overflow.patterns` | 配置项（正则列表） | 内置列表（覆盖 vLLM `maximum context length`、DeepSeek、Qwen 等） | 使用内置列表；空列表同样沿用内置值，非法正则启动时拒绝 | 无；迁移无需操作，回滚删除该键即可 |
 
-Redis key：复用 session 的分区布局（新 DAG 的 meta/nodes/intents/leases，scope 的 `messages`/`latest`/`runs`/`sequence`），节点 JSON 使用可选字段 `redirected_from`；`compact` 不另设 key 前缀或 TTL。文件：新 root 的 JSONL 写入同一 `session.directory`，受同样的锁与原子发布要求。
+压缩复用 session 的 Redis 分区和 TTL。新 DAG 的 `meta.session_id` 沿用原会话 ID，节点的 `redirected_from` 指向压缩来源。新 root 的 JSONL 写入同一 `session.directory`，受同样的锁与原子发布要求。
 
 每日 GC 新增 Redis key `<prefix>:agentv3:session:{<namespace>}:last_collection`（session 布局的全局区，无 TTL），保存最近一次成功每日回收的当地日期。升级后该 key 不存在，所以升级后**第一次在当地 02:00 之后启动**时会补跑一次完整 session GC：扫描所有 scope 的全部 DAG，每个 scope 受 `CollectTimeout`（默认 2m）限制；失败不写标记，每小时重试一次。此后恢复每日 02:00 节奏。回滚：旧版本忽略该 key，删除它也无副作用（下次新版本启动只会再补跑一次回收）。
 
@@ -138,7 +140,7 @@ Redis key：复用 session 的分区布局（新 DAG 的 meta/nodes/intents/leas
 
 ### 对已有部署的迁移步骤
 
-1. 升级前：无需迁移。旧版本写入的 DAG/JSONL 不变，未配置 `compact` 时代码路径与升级前一致。
+1. 无需手动迁移。已有会话在首次成功加载时自动补全 Redis 元数据中的 `session_id`，归档文件保持原样。旧版本会忽略该字段。
 2. 升级后：如要启用，先配置便宜模型（`compact.model` 或 agent 的 `progress_summary.model`），再把 `enable` 设为 `true`；观察 Info/Warn 日志确认摘要模型可用。阈值应低于 `context_overflow.max_tokens` 并为后续工具增长留余量。
 
 ### 回滚方式

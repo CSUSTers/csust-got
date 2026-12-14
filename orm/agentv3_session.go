@@ -245,16 +245,17 @@ func (r *AgentV3SessionRepository) Chain(ctx context.Context, scope session.Scop
 	return out, nil
 }
 
-func (r *AgentV3SessionRepository) updateLease(ctx context.Context, scope session.Scope, lease session.Lease, duration time.Duration, confirm bool) error {
+func (r *AgentV3SessionRepository) updateLease(ctx context.Context, scope session.Scope, lease session.Lease, duration time.Duration, confirm bool) (string, error) {
 	if duration < time.Millisecond || !session.ValidID(lease.DAGID) {
-		return session.ErrCorrupt
+		return "", session.ErrCorrupt
 	}
 	s, err := r.scopeKeys(scope)
 	if err != nil {
-		return err
+		return "", err
 	}
 	d := s.dag(lease.DAGID)
-	return r.atomic(ctx, func(t *sessionTxn) error {
+	var sessionID string
+	err = r.atomic(ctx, func(t *sessionTxn) error {
 		if err := t.check(map[string]string{d.meta: "string", d.leases: sessionRedisHash}); err != nil {
 			return err
 		}
@@ -278,22 +279,28 @@ func (r *AgentV3SessionRepository) updateLease(ctx context.Context, scope sessio
 			stored.Deadline = deadline
 			t.write("hset", d.leases, lease.Token, sessionEncode(stored))
 		}
-		if confirm && meta.LastActive != now.UnixMilli() {
+		if confirm && (meta.LastActive != now.UnixMilli() || meta.SessionID == "") {
+			if meta.SessionID == "" {
+				meta.SessionID = session.NewModelSessionID()
+			}
 			meta.LastActive = now.UnixMilli()
 			t.write(sessionRedisSet, d.meta, sessionEncode(meta))
 		}
+		sessionID = meta.SessionID
 		return nil
 	})
+	return sessionID, err
 }
 
 // ConfirmLoaded refreshes activity only after a complete accepted archive load.
-func (r *AgentV3SessionRepository) ConfirmLoaded(ctx context.Context, scope session.Scope, lease session.Lease, duration time.Duration) error {
+func (r *AgentV3SessionRepository) ConfirmLoaded(ctx context.Context, scope session.Scope, lease session.Lease, duration time.Duration) (string, error) {
 	return r.updateLease(ctx, scope, lease, duration, true)
 }
 
 // Renew extends a valid lease without refreshing user activity.
 func (r *AgentV3SessionRepository) Renew(ctx context.Context, scope session.Scope, lease session.Lease, duration time.Duration) error {
-	return r.updateLease(ctx, scope, lease, duration, false)
+	_, err := r.updateLease(ctx, scope, lease, duration, false)
+	return err
 }
 
 // Release idempotently removes a matching generation's token.

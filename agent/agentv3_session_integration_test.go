@@ -188,6 +188,54 @@ func sessionToolMessage(id string) *schema.Message {
 	return &schema.Message{Role: schema.Assistant, ReasoningContent: "tool reasoning " + id, ToolCalls: []schema.ToolCall{{ID: id, Type: "function", Function: schema.FunctionCall{Name: "lookup", Arguments: `{"query":"` + id + `"}`}}}}
 }
 
+func TestModelSessionAcrossRetriesAndCompaction(t *testing.T) {
+	f := newAgentSessionFixture(t)
+	var mu sync.Mutex
+	var ids []string
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var body fakeOpenAIRequest
+		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+			t.Error(err)
+			return
+		}
+		if r.UserAgent() != "csust-got-agent/v3" {
+			t.Errorf("unexpected model client %q", r.UserAgent())
+		}
+		mu.Lock()
+		ids = append(ids, r.Header.Get("X-Session-Id"))
+		first := len(ids) == 1
+		mu.Unlock()
+		if first {
+			w.WriteHeader(http.StatusServiceUnavailable)
+			_, _ = w.Write([]byte(`{"error":{"message":"busy"}}`))
+			return
+		}
+		writeFakeOpenAIResponse(w, body.Stream, map[string]any{"role": "assistant", "content": "answer"}, "stop")
+	}))
+	t.Cleanup(server.Close)
+	mdl, err := buildModel(t.Context(), &config.Model{BaseUrl: server.URL, Model: "fixture", RetryInitialInterval: "1ms"})
+	require.NoError(t, err)
+	cfg := &config.AgentConfig{Name: "chat", ContextMode: "reply_chain"}
+	f.compile(t, cfg, mdl)
+	c := attachCompactor(t, f, config.AgentV3SessionCompactConfig{Enable: true, ThresholdTokens: 1, KeepRecentTurns: 2}, mdl)
+	_, _, third := compactChatChain(t, f, cfg, c)
+	require.NotNil(t, f.node(t, third).RedirectedFrom)
+	reply := sessionMessage(40, 7, 180, "continue")
+	reply.ReplyTo = &tb.Message{ID: third}
+	f.chat(t, cfg, reply, &config.AgentTrigger{Reply: true})
+	waitCompactorIdle(t, c)
+	f.chat(t, cfg, sessionMessage(50, 7, 240, "new question"), &config.AgentTrigger{Command: "ask"})
+	waitCompactorIdle(t, c)
+
+	mu.Lock()
+	defer mu.Unlock()
+	require.Regexp(t, `^ses_[0-9a-f]{12}[0-9A-Za-z]{14}$`, ids[0])
+	for _, id := range ids[1 : len(ids)-1] {
+		require.Equal(t, ids[0], id)
+	}
+	require.NotEqual(t, ids[0], ids[len(ids)-1])
+}
+
 func TestAgentV3SessionChatToolReplayAndBranches(t *testing.T) {
 	for _, streaming := range []bool{false, true} {
 		t.Run(fmt.Sprintf("stream=%t", streaming), func(t *testing.T) {

@@ -605,7 +605,7 @@ func commitAgentV3Session(tc *TurnContext, sent []*tb.Message) bool {
 		ctx, cancel := context.WithTimeout(context.Background(), agentV3SessionCommitTimeout)
 		defer cancel()
 		var node session.Node
-		node, err = state.service.Commit(ctx, session.CommitRequest{Scope: state.scope, Agent: tc.Config.Name, RunID: state.runID, Parent: state.parent, Capture: capture, Receipt: session.DeliveryReceipt{MessageIDs: ids}})
+		node, err = state.service.Commit(ctx, session.CommitRequest{Scope: state.scope, Agent: tc.Config.Name, RunID: state.runID, SessionID: tc.SessionID, Parent: state.parent, Capture: capture, Receipt: session.DeliveryReceipt{MessageIDs: ids}})
 		if err == nil {
 			state.committed = true
 			// The next replay of this node is its full model input plus this turn's new messages.

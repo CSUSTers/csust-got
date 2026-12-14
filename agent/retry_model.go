@@ -119,6 +119,14 @@ func (a *streamAttempt) classify(err error) error {
 	return err
 }
 
+func modelRequestHeaders(ctx context.Context) model.Option {
+	headers := map[string]string{"User-Agent": "csust-got-agent/v3"}
+	if tc := GetTurnContext(ctx); tc != nil && tc.SessionID != "" {
+		headers["X-Session-Id"] = tc.SessionID
+	}
+	return einoopenai.WithExtraHeader(headers)
+}
+
 // Generate and Stream hold one process-wide model-call slot for the whole call, so every model built by
 // buildModel (main agents, subagents, vision and progress models) is bounded by max_model_calls.
 func (m *retryingChatModel) Generate(ctx context.Context, input []*schema.Message, opts ...model.Option) (*schema.Message, error) {
@@ -127,6 +135,7 @@ func (m *retryingChatModel) Generate(ctx context.Context, input []*schema.Messag
 		return nil, err
 	}
 	defer limiter.release()
+	opts = append(opts, modelRequestHeaders(ctx))
 	return retryModelCall(ctx, m, "generate", func() (*schema.Message, error) {
 		return m.inner.Generate(ctx, input, opts...)
 	})
@@ -140,6 +149,7 @@ func (m *retryingChatModel) Stream(ctx context.Context, input []*schema.Message,
 		return nil, err
 	}
 	retriesUsed := 0
+	opts = append(opts, modelRequestHeaders(ctx))
 	attempt, err := m.openStreamWithRetry(ctx, input, opts, &retriesUsed)
 	if err != nil {
 		limiter.release()

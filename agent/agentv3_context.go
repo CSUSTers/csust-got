@@ -231,6 +231,7 @@ func prepareAgentV3Turn(ctx context.Context, cc *CompiledAgent, tc *TurnContext,
 		})
 		if loadErr == nil {
 			state.parent, state.replay = loaded.Parent, loaded.Messages
+			tc.SessionID = loaded.SessionID
 			tc.V3.ImageRefs = prepared.imageRefs
 			accepted = prepared
 		} else {
@@ -239,6 +240,9 @@ func prepareAgentV3Turn(ctx context.Context, cc *CompiledAgent, tc *TurnContext,
 			tc.V3.ImageRefs = nil
 			logAgentV3SessionLoadError(tc, loadErr)
 		}
+	}
+	if tc.SessionID == "" {
+		tc.SessionID = session.NewModelSessionID()
 	}
 	if err := ctx.Err(); err != nil {
 		finishContextSpan(err, nil)
