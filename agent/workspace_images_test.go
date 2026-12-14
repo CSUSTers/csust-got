@@ -224,9 +224,7 @@ func TestNormalizeWorkspaceImagePathAndURI(t *testing.T) {
 }
 
 func TestReadWorkspaceImageChunkedAndAdaptiveTruncation(t *testing.T) {
-	// Create a JPEG larger than 10KB so multi-chunk + adaptive halving is exercised.
-	bigJPEG := makeTestJPEG(t, 240, 240, color.RGBA{R: 40, G: 120, B: 210, A: 255})
-	// Add random-like noise by drawing distinct stripes to ensure size > 4KB.
+	// Create a noisy JPEG larger than 10KB so multi-chunk + adaptive halving is exercised.
 	img := image.NewRGBA(image.Rect(0, 0, 320, 240))
 	for y := range 240 {
 		for x := range 320 {
@@ -240,7 +238,7 @@ func TestReadWorkspaceImageChunkedAndAdaptiveTruncation(t *testing.T) {
 	}
 	var buf bytes.Buffer
 	require.NoError(t, jpeg.Encode(&buf, img, &jpeg.Options{Quality: 95}))
-	bigJPEG = buf.Bytes()
+	bigJPEG := buf.Bytes()
 	require.Greater(t, len(bigJPEG), 10000)
 
 	// Force server max_output_chars = 3000 so default 8192-byte chunk truncates and halves down to 2048.

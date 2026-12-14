@@ -113,7 +113,7 @@ func parseWorkspaceImageURI(rawURI string) (string, string, error) {
 
 func workspaceImageExtensionMIME(ext string) (string, bool) {
 	switch strings.ToLower(strings.TrimSpace(ext)) {
-	case ".jpg", ".jpeg":
+	case stageMediaJPGExt, ".jpeg":
 		return stageMediaPhotoMIME, true
 	case ".png":
 		return stageMediaPNGMIME, true

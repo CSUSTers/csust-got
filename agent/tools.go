@@ -20,6 +20,8 @@ import (
 	"strings"
 )
 
+const toolParamTypeArray = "array"
+
 var (
 	errUnknownTool             = errors.New("unknown built-in tool")
 	errNoTurnContext           = errors.New("no turn context available")
@@ -364,14 +366,14 @@ func (t *analyzeImageTool) Info(_ context.Context) (*schema.ToolInfo, error) {
 				Desc: "Alternative: direct public http/https URL of a single image to analyze",
 			},
 			"workspace_paths": {
-				Type: "array",
+				Type: toolParamTypeArray,
 				ElemInfo: &schema.ParameterInfo{
 					Type: "string",
 				},
 				Desc: "Alternative: 1 to 8 image file paths under /workspace/ (only .jpg/.jpeg/.png/.webp, <= 2 MiB each, <= 10 MiB total)",
 			},
 			"labels": {
-				Type: "array",
+				Type: toolParamTypeArray,
 				ElemInfo: &schema.ParameterInfo{
 					Type: "string",
 				},
@@ -850,7 +852,7 @@ func (t *updateProgressTool) Info(_ context.Context) (*schema.ToolInfo, error) {
 				Desc: "Current detail under the step, e.g. '调用 xxx 工具查看 xxx 网站'. Replaces the current step detail by default.",
 			},
 			"details": {
-				Type:     "array",
+				Type:     toolParamTypeArray,
 				ElemInfo: &schema.ParameterInfo{Type: "string"},
 				Desc:     "Multiple detail lines under the current step. Replaces current details by default.",
 			},

@@ -37,6 +37,7 @@ const (
 	stageMediaCleanupTimeout      = 5 * time.Second
 	stageMediaSIGXFSZExitCode     = 153
 	stageMediaDefaultBinaryExt    = ".bin"
+	stageMediaJPGExt              = ".jpg"
 	stageMediaPhotoMIME           = "image/jpeg"
 	stageMediaPNGMIME             = "image/png"
 	stageMediaWebPMIME            = "image/webp"
@@ -397,7 +398,7 @@ func deriveStageMediaExtension(fileName, telegramFilePath, mimeType, mediaType s
 	case contextMessageTypeVideo, contextMessageTypeVideoNote:
 		return ".mp4"
 	case contextMessageTypePhoto:
-		return ".jpg"
+		return stageMediaJPGExt
 	default:
 		return stageMediaDefaultBinaryExt
 	}
@@ -433,7 +434,7 @@ func stageMediaExtensionFromMIME(mimeType string) string {
 	case "video/x-msvideo":
 		return ".avi"
 	case stageMediaPhotoMIME:
-		return ".jpg"
+		return stageMediaJPGExt
 	case stageMediaPNGMIME:
 		return ".png"
 	case stageMediaWebPMIME:
