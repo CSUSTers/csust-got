@@ -18,9 +18,8 @@ import (
 )
 
 var (
-	errCronEmptyFinalResponse = errors.New("empty final response")
-	errCronMissingResult      = errors.New("missing result")
-	errCronInvalidRichResult  = errors.New("invalid stored cron rich result")
+	errCronMissingResult     = errors.New("missing result")
+	errCronInvalidRichResult = errors.New("invalid stored cron rich result")
 )
 
 const cronRichFormatV1 = "telegram_rich_message_v1"
@@ -63,7 +62,7 @@ func (s *agentCronService) generate(ctx context.Context, lease cronjob.Lease) (r
 		return result
 	}
 	if response == nil || strings.TrimSpace(response.Content) == "" {
-		result.Err = errCronEmptyFinalResponse
+		result.Err = errEmptyFinalResponse
 		return result
 	}
 	result.Text = boundedCronText(response.Content)

@@ -21,7 +21,6 @@ var streamAgentV3 = (*CustomAgent).Stream
 // compiledAgents stores pre-compiled agent configurations, keyed by agent name.
 var (
 	compiledAgents   sync.Map // map[string]*CompiledAgent
-	mcpManager       *McpManager
 	agentResourcesMu sync.Mutex
 )
 
@@ -61,8 +60,6 @@ func Init(ctx context.Context) error {
 		}
 	}
 
-	mcpManager = NewMcpManager()
-
 	if config.BotConfig == nil || config.BotConfig.Agents == nil || len(*config.BotConfig.Agents) == 0 {
 		return initAgentV3SessionService(ctx)
 	}
@@ -72,7 +69,7 @@ func Init(ctx context.Context) error {
 			continue
 		}
 
-		compiled, err := CompileAgent(ctx, agentConfig, mcpManager, startup)
+		compiled, err := CompileAgent(ctx, agentConfig, startup)
 		if err != nil {
 			return fmt.Errorf("agentv3: compile agent %q: %w", agentConfig.Name, err)
 		}
@@ -155,9 +152,6 @@ func Close() {
 	}
 	closeAgentV3TraceWriter(context.Background())
 	closeAgentV3SessionService()
-	if mcpManager != nil {
-		mcpManager.Close()
-	}
 	closeTelegramPhotoDownloaders()
 }
 

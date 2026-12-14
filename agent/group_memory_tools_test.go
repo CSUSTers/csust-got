@@ -198,3 +198,50 @@ func TestGroupMemoryModelTools(t *testing.T) {
 	_, err = recall.InvokableRun(otherMember, fmt.Sprintf(`{"id":%q}`, firstResp.ID))
 	require.Error(t, err)
 }
+
+func TestGroupMemoryDenialReachesModelThroughLoop(t *testing.T) {
+	oldCfg := config.BotConfig
+	oldAdmin := agentV3IsChatAdmin
+	cfg := config.NewBotConfig()
+	cfg.AgentV3.Memory = config.AgentV3MemoryConfig{Enable: true, WritePolicy: "explicit_or_admin"}
+	config.BotConfig = cfg
+	agentV3IsChatAdmin = func(*tb.Chat, *tb.User) bool { return false }
+	t.Cleanup(func() {
+		config.BotConfig = oldCfg
+		agentV3IsChatAdmin = oldAdmin
+	})
+
+	const add = `{"action":"add","category":"活动","directory":"例会","description":"时间地点","content":"周五开会"}`
+	mdl := &scriptedToolModel{turns: [][]*schema.Message{
+		{{Role: schema.Assistant, ToolCalls: []schema.ToolCall{{ID: "mem-1", Function: schema.FunctionCall{Name: agentV3ToolGroupMemoryManage, Arguments: add}}}}},
+		{schema.AssistantMessage("仅管理员可写入群记忆。", nil)},
+	}}
+	agent, err := NewCustomAgent(t.Context(), &CustomAgentConfig{
+		Name:     "assistant",
+		Model:    mdl,
+		Tools:    []tool.BaseTool{&groupMemoryManageTool{}},
+		MaxSteps: 4,
+	})
+	require.NoError(t, err)
+
+	msg := sessionMessage(9, 7, 0, "帮我记一下周五开会")
+	tc := &TurnContext{
+		Message: msg,
+		ChatID:  msg.Chat.ID,
+		Config:  &config.AgentConfig{Name: "assistant"},
+		V3:      &AgentV3TurnState{Scope: orm.AgentV3Scope{Bot: "test-bot", Platform: agentV3Platform, ChatID: msg.Chat.ID}},
+	}
+	result, err := agent.Generate(WithTurnContext(t.Context(), tc), []*schema.Message{schema.UserMessage("帮我记一下")})
+	require.NoError(t, err)
+	require.Equal(t, "仅管理员可写入群记忆。", result.Content)
+
+	inputs := mdl.capturedInputs()
+	require.Len(t, inputs, 2)
+	var toolResult string
+	for _, m := range inputs[1] {
+		if m.Role == schema.Tool && m.ToolCallID == "mem-1" {
+			toolResult = m.Content
+		}
+	}
+	require.Equal(t, "[Tool Error] 只有管理员可以写入群记忆。", toolResult)
+}

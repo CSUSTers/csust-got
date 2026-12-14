@@ -433,7 +433,7 @@ func TestCronBackgroundGuardThroughActualSubAgent(t *testing.T) {
 	t.Cleanup(server.Close)
 	ctx, cancel := context.WithTimeout(WithTurnContext(t.Context(), &TurnContext{Background: true}), 10*time.Second)
 	defer cancel()
-	sub, err := buildSubAgentTool(ctx, &config.SubAgentConfig{Name: "nested", Model: &config.Model{Name: "fixture", Model: "fixture", BaseUrl: server.URL, ApiKey: "fixture"}, Tools: []string{"delegate"}, MaxSteps: 4}, nil)
+	sub, err := buildSubAgentTool(ctx, &config.SubAgentConfig{Name: "nested", Description: "nested task", Model: &config.Model{Name: "fixture", Model: "fixture", BaseUrl: server.URL, ApiKey: "fixture"}, Tools: []string{"delegate"}, MaxSteps: 4})
 	require.NoError(t, err)
 	_, err = sub.(tool.InvokableTool).InvokableRun(ctx, `{"request":"Create a recurring task."}`)
 	require.NoError(t, err)

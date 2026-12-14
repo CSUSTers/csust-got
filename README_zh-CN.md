@@ -24,7 +24,6 @@
 - 🔧 灵活的配置系统
 - 🎯 正则表达式触发器
 - 🛡️ 完善的权限管理
-- 🔗 MCP (Model Context Protocol) 支持
 
 ## 系统要求
 
@@ -141,9 +140,9 @@ bash scripts/validate-agent-runtime-host.sh
 docker compose --profile agent-fetch -f docker-compose.yml -f docker-compose.fetch.yml up -d
 ```
 
-模型和 MCP 工具是通过已注册 schema 直接发起的模型工具调用。Runtime Fetch 则在 Bash 环境中运行 `/usr/local/bin/fetch`，并通过 `bash` 工具调用，概念上为 `bash(command="fetch GET ...")`。名为 `fetch` 的 MCP/MCPO 工具是独立能力，不经过 Runtime Egress Broker。若要求 Runtime Broker 成为唯一的 Web 出站策略边界，请为该 Agent 移除或禁用 fetch 类 MCP 工具。
+模型工具是通过已注册 schema 直接发起的模型工具调用。Runtime Fetch 则在 Bash 环境中运行 `/usr/local/bin/fetch`，并通过 `bash` 工具调用，概念上为 `bash(command="fetch GET ...")`。
 
-Shell 的直接 IPv4 和 IPv6 访问会被拒绝，Bash CLI 通过继承的 Unix FD 访问 Runtime 代理；只有 Broker 可以公共出站，并执行 SSRF、DNS、重定向、预算和审计控制。MCP fetch 不走这一路径。
+Shell 的直接 IPv4 和 IPv6 访问会被拒绝，Bash CLI 通过继承的 Unix FD 访问 Runtime 代理；只有 Broker 可以公共出站，并执行 SSRF、DNS、重定向、预算和审计控制。
 
 PRoot 会创建并执行临时 loader，因此 Runtime 的 `/tmp` 必须可执行。基础 Compose 部署通过 `/tmp:rw,exec,nosuid,nodev,size=64m,mode=1777` 满足这一仅限部署的兼容性要求；它不会新增 Runtime readiness gate。
 
@@ -238,8 +237,7 @@ builtin skill，并为一个固定配置实例注册以下且仅以下原生 too
 - `searxng_instance_info`
 
 模型每一轮都必须先成功调用 `load_skill("searxng")`，才可使用其中任何 tool。
-激活前不会进行任何 HTTP I/O，包括 DNS、连接和读取凭据。若 MCPO tool 同名，
-原生 tool 获胜并记录 warning。MCPO 保留，其他 tools 仍可用。
+激活前不会进行任何 HTTP I/O，包括 DNS、连接和读取凭据。
 
 配置位于 `agent_v3.skills.searxng`：`enable`、`base_url`、`username_env`、
 `password_env`、`timeout`、`max_response_bytes`、`max_results`、
@@ -256,7 +254,7 @@ safesearch 0、1 或 2，以及非空、无控制字符且最多 512 bytes 的 u
 response format 只能是 `text` 或 `json`。
 
 SearXNG 不支持多实例、failover、fanout、cache、HTML fallback、proxy 或 browser
-solver。它不会新增 generic URL reader。本工作不会移除 MCPO。
+solver。它不会新增 generic URL reader。
 
 #### Fetch Broker User-Agent
 

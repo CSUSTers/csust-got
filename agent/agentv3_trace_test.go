@@ -305,8 +305,7 @@ func TestBackgroundTraceNeverPersistsPayloadContent(t *testing.T) {
 				{{Role: schema.Assistant, ToolCalls: []schema.ToolCall{{ID: "sensitive", Function: schema.FunctionCall{Name: "fixture_sensitive", Arguments: `{"prompt":"BACKGROUND_ARGS_SECRET"}`}}}}},
 				{{Role: schema.Assistant, Content: "BACKGROUND_MODEL_SECRET"}},
 			}}
-			wrappedTools := wrapToolsWithErrorHandler([]tool.BaseTool{traceErrorTestTool{}})
-			agent, err := NewCustomAgent(t.Context(), &CustomAgentConfig{Name: "background", Model: model, Tools: wrappedTools, MaxSteps: 4})
+			agent, err := NewCustomAgent(t.Context(), &CustomAgentConfig{Name: "background", Model: model, Tools: []tool.BaseTool{traceErrorTestTool{}}, MaxSteps: 4})
 			require.NoError(t, err)
 			ctx := WithTurnContext(t.Context(), &TurnContext{Background: true, V3: &AgentV3TurnState{Trace: trace}})
 			response, err := agent.Generate(ctx, []*schema.Message{schema.UserMessage("BACKGROUND_INPUT_SECRET")})

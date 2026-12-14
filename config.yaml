@@ -236,7 +236,6 @@ agents:
           # skill_bundles:
           #   - name: vision
           #     tools: [analyze_image]
-          #     mcp_servers: [] # 可按需填入与 agent.mcp_servers 相同结构的 MCP / MCPO 配置
           #     tool_models:
           #       analyze_image: *main_model # 选择支持图片的模型
           #     system_prompt_addon: "需要识图时使用 analyze_image，返回结论与依据。"
@@ -245,11 +244,6 @@ agents:
           system_prompt: |-
             你是网页研究助手。先 load_skill("searxng") 再搜索，用 bash 中的 fetch 读取页面；
             只返回事实要点和来源链接，不要输出推理过程。
-      # mcp_servers:
-      #   - enable: true
-      #     type: mcpo
-      #     url: http://mcpo_host:8080
-      #     tools: [time, fetch]
     # filters: 白名单过滤器示例（内联定义）
     # filters:
     #   filters:

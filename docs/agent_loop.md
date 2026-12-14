@@ -20,10 +20,11 @@
 
 ## 2. 截止时间预留（`agent.final_reserve`）
 
-从第二次模型调用起（即至少完成一轮工具调用后），每轮开始前检查 turn ctx 的 deadline；第一次调用始终带工具。若剩余时间 `<= reserve`，本轮视作最终轮：不再开始新的工具轮次，用未绑定工具的模型执行一次，并追加 `deadlineTurnGuidance`（时间预算将尽，请基于已有信息回答）。
+进入收尾时间时，执行中的工具和子 agent 会收到取消信号。同批尚未启动的工具会逐一返回与调用 ID 对应的跳过结果。模型随后在停用工具的情况下，根据已有信息生成最终回答。
 
 - 配置键：`agents[].agent.final_reserve`，时长字符串，默认 `90s`；`"0s"` 关闭。
 - 为避免短 `timeout`（默认 30s）被 90s 预留直接吞掉，运行时会把预留压到 `min(final_reserve, 剩余总时长/3)`。
+- 子 agent 在自己的可用时间内按同一规则预留最后一轮。设置 `final_reserve: "0s"` 时，主、子 agent 共用整轮截止时间。
 - 测试可通过 `CustomAgentConfig.FinalReserve` 直接覆盖。
 - 仓库 `config.yaml` 示例在 `assistant` 的 `agent.final_reserve` 处列出了默认值。
 
@@ -37,7 +38,7 @@
 
 ## 4. 空响应
 
-模型返回空内容（nil、空白文本、无 tool call、无媒体）时，用**完全相同**的输入重试一次；仍为空则向用户输出 `emptyModelResponseNotice`，避免占位消息停留在 `...`。该提示只是输出，不进入模型历史。
+模型返回空内容时，使用相同输入重试一次。重试或强制总结后仍无最终回答，交互主 agent 向用户显示提示，子 agent 和定时任务则返回失败。聊天提示不进入模型历史。
 
 ## 5. 进程级并发上限（`agent_v3.concurrency`）
 
@@ -50,7 +51,7 @@ agent_v3:
 ```
 
 - `max_runs`：`Chat()` 在过滤器和输入解析之后、构建上下文之前非阻塞获取名额；拿不到就直接回复 `busy_message` 并返回，不排队。没有按 chat 的队列（按 chat 的并发是产品决策，保持现状）。
-- `max_model_calls`：名额在 `buildModel` 统一包裹的 `retryingChatModel.Generate/Stream` 内获取，因此主 agent、ADK 子 agent、`analyze_image` 的视觉模型、进度摘要模型和 cron runner 都受同一限制；拿不到则等待，受调用 ctx 期限约束。流式调用整条流都持有名额，直到上游 EOF、不可重试错误或调用方关闭 reader（关闭后在下一个上游 chunk 或空闲看门狗触发时释放），重试期间不释放。
+- `max_model_calls` 限制主 agent、子 agent、`analyze_image` 的视觉模型、进度摘要模型和 cron runner 的并发模型请求。请求在 `retryingChatModel.Generate/Stream` 内等待名额，受调用 ctx 期限约束。流式调用持有名额直到上游 EOF、不可重试错误或调用方关闭 reader（关闭后在下一个上游 chunk 或空闲看门狗触发时释放），重试期间不释放。
 - 两个限制默认 0（保持原有行为）。容量变化时限流器会重建；`AgentConcurrencySnapshot()` 返回当前占用数，并在 `streamOneTurn` 发起模型调用前作为 `runs_in_flight` / `model_in_flight` 写入 `model_stream` trace span（不含本次调用）。
 - `Chat()` 同时调用 `BeginInflightTurn/EndInflightTurn`，供优雅退出（`shutdown_grace`）等待进行中的轮次。
 

@@ -88,10 +88,11 @@ func NewAgentV3Trace(runID string, chatID int64, messageID int) *AgentV3Trace {
 }
 
 // StartSpan starts a trace span and returns its finish function.
-func (t *AgentV3Trace) StartSpan(name string, attrs map[string]any) func(error, map[string]any) {
+func (t *AgentV3Trace) StartSpan(ctx context.Context, name string, attrs map[string]any) func(error, map[string]any) {
 	if t == nil {
 		return func(error, map[string]any) {}
 	}
+	localFailure := isSubAgent(ctx) || name == "tool_call"
 	start := time.Now()
 	return func(err error, endAttrs map[string]any) {
 		finish := time.Now()
@@ -111,11 +112,15 @@ func (t *AgentV3Trace) StartSpan(name string, attrs map[string]any) func(error, 
 		}
 		t.mu.Lock()
 		if err != nil {
-			span.Error = err.Error()
-			if t.RedactContent {
-				span.Error = "operation failed"
+			switch {
+			case t.RedactContent:
+				span.Error = agentV3OperationFailed
+			case localFailure:
+				span.Error = safeAgentError(err)
+			default:
+				span.Error = err.Error()
 			}
-			if t.Error == "" {
+			if !localFailure && t.Error == "" {
 				t.Error = span.Error
 			}
 		}
@@ -166,7 +171,7 @@ func (t *AgentV3Trace) SetError(err error) {
 	t.mu.Lock()
 	if t.Error == "" {
 		if t.RedactContent {
-			t.Error = "operation failed"
+			t.Error = agentV3OperationFailed
 		} else {
 			t.Error = err.Error()
 		}

@@ -389,7 +389,7 @@ func TestAgentV3ToolSurfacePreservesConfiguredTools(t *testing.T) {
 				Tools: []string{"get_context"},
 			},
 		},
-	}, nil)
+	})
 	require.NoError(t, err)
 
 	agent, err := NewCustomAgent(t.Context(), &CustomAgentConfig{
@@ -580,7 +580,7 @@ func TestPrepareAgentV3TurnUsesFrozenBotLocalSnapshotWithoutRootReread(t *testin
 		Model: &config.Model{BaseUrl: "http://model.invalid/v1", ApiKey: "test", Model: "test-model"},
 		Agent: &config.AgentOptions{Enable: true},
 	}
-	cc, err := CompileAgent(t.Context(), chatCfg, nil, startup)
+	cc, err := CompileAgent(t.Context(), chatCfg, startup)
 	require.NoError(t, err)
 
 	tc := &TurnContext{Message: &tb.Message{ID: 42, Text: "current input"}, ChatID: -100, Config: chatCfg, BotUser: &tb.User{Username: "bot"}}

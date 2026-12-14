@@ -299,7 +299,8 @@ func (m *retryingChatModel) sleepBeforeRetry(ctx context.Context, op string, ret
 		zap.Int("attempt", retriesUsed+1),
 		zap.Int("max_retries", m.retries),
 		zap.Duration("delay", delay),
-		zap.Error(err),
+		zap.String("error", safeAgentError(err)),
+		zap.String("error_type", fmt.Sprintf("%T", err)),
 	)
 	return m.sleep(ctx, delay)
 }

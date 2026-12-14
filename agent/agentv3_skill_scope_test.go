@@ -205,7 +205,7 @@ func TestAgentV3SessionRichRequiresCurrentParentExplicitLoad(t *testing.T) {
 	require.Less(t, len(reused), len(full), "explicit rich activation still reuses a visible full body")
 }
 
-func TestADKSubAgentSkillScopeKeepsEnvironmentAndRichPermissionPrivate(t *testing.T) {
+func TestSubAgentSkillScopeKeepsEnvironmentAndRichPermissionPrivate(t *testing.T) {
 	old := config.BotConfig
 	config.BotConfig = &config.Config{AgentV3: &config.AgentV3Config{Enable: true}}
 	t.Cleanup(func() { config.BotConfig = old })
@@ -277,7 +277,7 @@ func TestADKSubAgentSkillScopeKeepsEnvironmentAndRichPermissionPrivate(t *testin
 	tc.Config.Agent.Tools = []string{"get_image"}
 	tc.Config.Agent.Skills = []*config.SkillConfig{{Tools: []string{"update_progress"}}}
 	tc.Config.Agent.SubAgents = []*config.SubAgentConfig{{Name: "isolated", Description: "scope test", Model: &config.Model{Name: "fixture", Model: "fixture", BaseUrl: model.URL, ApiKey: "fixture"}, Runtime: true, Skills: []string{"alpha", "rich-message"}, SkillBundles: []*config.SkillConfig{{Tools: []string{"get_message"}, SystemPromptAddon: "Keep child work private."}}, MaxSteps: 8}}
-	parentTools, err := buildConfiguredAgentTools(ctx, "parent", tc.Config.Agent, nil)
+	parentTools, err := buildConfiguredAgentTools(ctx, "parent", tc.Config.Agent)
 	require.NoError(t, err)
 	require.Len(t, parentTools, 3)
 	sub := parentTools[2]
@@ -296,7 +296,7 @@ func TestADKSubAgentSkillScopeKeepsEnvironmentAndRichPermissionPrivate(t *testin
 		require.Equal(t, tc.RunID, request.RunID)
 		require.Equal(t, map[string]string{"BASE": "shared"}, request.Env)
 		if i%2 == 0 {
-			require.Empty(t, request.SkillEnv, "each real ADK invocation starts without parent or sibling skill environment")
+			require.Empty(t, request.SkillEnv, "each invocation starts without parent or sibling skill environment")
 		} else {
 			require.Equal(t, []runtimeSkillEnvLayer{{Source: agentV3SkillSourceBotLocal, Name: "alpha", Env: map[string]string{"KEY": "child"}}}, request.SkillEnv)
 		}

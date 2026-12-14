@@ -2,7 +2,6 @@ package agentv3
 
 import (
 	"context"
-	"errors"
 	"slices"
 	"strings"
 	"time"
@@ -19,14 +18,14 @@ const (
 	groupMemoryActionForget  = "forget"
 )
 
-var (
-	errGroupMemoryDisabled         = errors.New("群记忆已关闭。")
-	errGroupMemoryUnknownSender    = errors.New("无法确认当前聊天或发送者。")
-	errGroupMemoryInvalidDirectory = errors.New("请指定合法的分类和目录（不含 > / [ ] 或换行），目录说明须为单行。")
-	errGroupMemoryEmptyContent     = errors.New("条目内容不能为空。")
-	errGroupMemoryInvalidAdd       = errors.New("新增群记忆时不需要指定 ID，ID 将自动生成。")
-	errGroupMemoryMissingID        = errors.New("请指定条目完整 ID。")
-	errGroupMemoryUnknownAction    = errors.New("未知的群记忆操作。")
+const (
+	errGroupMemoryDisabled         groupMemoryDenialError = "群记忆已关闭。"
+	errGroupMemoryUnknownSender    groupMemoryDenialError = "无法确认当前聊天或发送者。"
+	errGroupMemoryInvalidDirectory groupMemoryDenialError = "请指定合法的分类和目录（不含 > / [ ] 或换行），目录说明须为单行。"
+	errGroupMemoryEmptyContent     groupMemoryDenialError = "条目内容不能为空。"
+	errGroupMemoryInvalidAdd       groupMemoryDenialError = "新增群记忆时不需要指定 ID，ID 将自动生成。"
+	errGroupMemoryMissingID        groupMemoryDenialError = "请指定条目完整 ID。"
+	errGroupMemoryUnknownAction    groupMemoryDenialError = "未知的群记忆操作。"
 )
 
 type groupMemoryDenialError string

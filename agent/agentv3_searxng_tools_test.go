@@ -1,7 +1,6 @@
 package agentv3
 
 import (
-	"context"
 	"encoding/json"
 	"io"
 	"net/http"
@@ -12,7 +11,6 @@ import (
 	"csust-got/config"
 
 	"github.com/cloudwego/eino/components/tool"
-	"github.com/cloudwego/eino/schema"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -169,22 +167,6 @@ func TestSearXNGToolsWorkAfterLoadAndDoNotAuthorizeRichOutput(t *testing.T) {
 	assert.True(t, tc.richMessageSkillLoadedForFinal())
 }
 
-func TestSearXNGNativeToolsPrecedeAndShadowSameNameMCPO(t *testing.T) {
-	client := newSearXNGNativeToolTestClient(t, testRoundTripper(func(*http.Request) (*http.Response, error) {
-		return nil, assert.AnError
-	}))
-	configured := &searXNGNamedTestTool{name: agentV3ToolSearXNGWebSearch}
-	native := buildAgentV3Tools(nonRichAgentV3ChatConfig(), &config.AgentV3Config{}, agentV3SkillCatalog{}, client)
-	agent, err := NewCustomAgent(t.Context(), &CustomAgentConfig{
-		Name:     "search-chat",
-		Model:    &scriptedToolModel{turns: [][]*schema.Message{{schema.AssistantMessage("ok", nil)}}},
-		Tools:    append(native, configured),
-		MaxSteps: 4,
-	})
-	require.NoError(t, err)
-	assert.IsType(t, &searXNGWebSearchTool{}, agent.invokables[agentV3ToolSearXNGWebSearch])
-}
-
 func TestSearXNGSkillAndToolStateAreIsolatedAcrossTurns(t *testing.T) {
 	oldConfig := config.BotConfig
 	config.BotConfig = &config.Config{AgentV3: &config.AgentV3Config{Enable: true}}
@@ -288,14 +270,4 @@ func requireSearXNGNativeToolFailure(t *testing.T, err error, name, category str
 	for _, forbidden := range []string{"invalid character", "unexpected end", "searXNGWebSearchArgs", "searXNGSuggestionsArgs", "searXNGInstanceInfoArgs", "https://", "secret-token", "/workspace/private", "client is unavailable"} {
 		assert.NotContains(t, err.Error(), forbidden)
 	}
-}
-
-type searXNGNamedTestTool struct{ name string }
-
-func (t *searXNGNamedTestTool) Info(context.Context) (*schema.ToolInfo, error) {
-	return &schema.ToolInfo{Name: t.name, Desc: "configured duplicate"}, nil
-}
-
-func (t *searXNGNamedTestTool) InvokableRun(context.Context, string, ...tool.Option) (string, error) {
-	return "configured", nil
 }

@@ -30,7 +30,6 @@ var (
 	errNegativeBeforeMessageID = errors.New("before_message_id must be non-negative")
 	errInvalidLimitFrom        = errors.New("limit_from must be \"latest\" or \"earliest\"")
 	errTelegramBotUnavailable  = telegramBotUnavailableError{}
-	errBackgroundTool          = errors.New(backgroundToolErrorText)
 
 	progressResult = "ok. If your task is done, output a concise final answer now — do not make additional tool calls."
 )
@@ -55,7 +54,7 @@ func parseProgressStyle(s string) wholeTextType {
 
 func updateProgressMessage(ctx context.Context, args updateProgressArgs, content string, style wholeTextType) string {
 	tc := GetTurnContext(ctx)
-	if tc == nil || tc.Background || (content == "" && !args.hasStructuredProgress()) {
+	if tc == nil || tc.Config == nil || tc.Background || isSubAgent(ctx) || (content == "" && !args.hasStructuredProgress()) {
 		return progressStatusSkipped
 	}
 	if tc.finalized.Load() {
@@ -802,6 +801,9 @@ func (t *updateProgressTool) InvokableRun(ctx context.Context, argsJSON string, 
 	}
 	if tc.Background {
 		return "skipped (background results are delivered by the cron outbox)", nil
+	}
+	if isSubAgent(ctx) {
+		return progressStatusSkipped, nil
 	}
 
 	if tc.finalized.Load() {

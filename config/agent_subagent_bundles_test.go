@@ -22,11 +22,6 @@ agents:
           skill_bundles:
             - name: vision
               tools: [analyze_image]
-              mcp_servers:
-                - enable: true
-                  type: mcpo
-                  url: http://fixture.invalid
-                  tools: [time]
               system_prompt_addon: ["First.", "Second."]
               tool_models:
                 analyze_image:
@@ -50,8 +45,6 @@ agents:
 	bundle := subs[0].SkillBundles[0]
 	require.Equal(t, "vision", bundle.Name)
 	require.Equal(t, []string{"analyze_image"}, bundle.Tools)
-	require.Len(t, bundle.McpServers, 1)
-	require.Equal(t, "http://fixture.invalid", bundle.McpServers[0].Url)
 	require.Equal(t, "First.Second.", bundle.SystemPromptAddon.String())
 	require.Equal(t, "vision", bundle.ToolModels["analyze_image"].Model)
 	require.Equal(t, []string{"rich-message"}, subs[1].Skills)
@@ -76,7 +69,6 @@ func TestSubAgentSkillBundlesMaxSteps(t *testing.T) {
 		want   int
 	}{
 		{name: "builtin", bundle: &SkillConfig{Tools: []string{"get_context"}}, want: 4},
-		{name: "mcp", bundle: &SkillConfig{McpServers: []*ToolServerConfig{{Enable: true}}}, want: 4},
 		{name: "addon", bundle: &SkillConfig{SystemPromptAddon: "instructions"}, want: 1},
 		{name: "model", bundle: &SkillConfig{ToolModels: map[string]*Model{"analyze_image": {Model: "vision"}}}, want: 1},
 		{name: "nil", want: 1},

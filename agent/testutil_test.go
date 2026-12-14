@@ -49,15 +49,13 @@ func isolateAgentV3ClosePhotoResources(t *testing.T) {
 	oldEntries, oldRetired := registry.entries, registry.retired
 	registry.entries, registry.retired = nil, nil
 	registry.mu.Unlock()
-	oldManager, oldCron := mcpManager, cronService.Load()
-	mcpManager = nil
+	oldCron := cronService.Load()
 	cronService.Store(nil)
 	t.Cleanup(func() {
 		closeTelegramPhotoDownloaders()
 		registry.mu.Lock()
 		registry.entries, registry.retired = oldEntries, oldRetired
 		registry.mu.Unlock()
-		mcpManager = oldManager
 		cronService.Store(oldCron)
 	})
 }
