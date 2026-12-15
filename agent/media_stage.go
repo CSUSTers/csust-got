@@ -40,6 +40,11 @@ const (
 	stageMediaJPGExt              = ".jpg"
 	stageMediaPNGExt              = ".png"
 	stageMediaWebPExt             = ".webp"
+	stageMediaOGGExt              = ".ogg"
+	stageMediaMP3Ext              = ".mp3"
+	stageMediaM4AExt              = ".m4a"
+	stageMediaMP4Ext              = ".mp4"
+	stageMediaWebMExt             = ".webm"
 	stageMediaPhotoMIME           = "image/jpeg"
 	stageMediaPNGMIME             = "image/png"
 	stageMediaWebPMIME            = "image/webp"
@@ -394,11 +399,11 @@ func deriveStageMediaExtension(fileName, telegramFilePath, mimeType, mediaType s
 	}
 	switch mediaType {
 	case contextMessageTypeVoice:
-		return ".ogg"
+		return stageMediaOGGExt
 	case contextMessageTypeAudio:
-		return ".mp3"
+		return stageMediaMP3Ext
 	case contextMessageTypeVideo, contextMessageTypeVideoNote:
-		return ".mp4"
+		return stageMediaMP4Ext
 	case contextMessageTypePhoto:
 		return stageMediaJPGExt
 	default:
@@ -410,11 +415,11 @@ func stageMediaExtensionFromMIME(mimeType string) string {
 	base, _, _ := strings.Cut(strings.ToLower(strings.TrimSpace(mimeType)), ";")
 	switch strings.TrimSpace(base) {
 	case "audio/ogg", "application/ogg":
-		return ".ogg"
+		return stageMediaOGGExt
 	case "audio/mpeg", "audio/mp3":
-		return ".mp3"
+		return stageMediaMP3Ext
 	case "audio/mp4", "audio/x-m4a", "audio/m4a":
-		return ".m4a"
+		return stageMediaM4AExt
 	case "audio/wav", "audio/x-wav", "audio/wave":
 		return ".wav"
 	case "audio/flac", "audio/x-flac":
@@ -424,11 +429,11 @@ func stageMediaExtensionFromMIME(mimeType string) string {
 	case "audio/opus":
 		return ".opus"
 	case "audio/webm":
-		return ".webm"
+		return stageMediaWebMExt
 	case "video/mp4":
-		return ".mp4"
+		return stageMediaMP4Ext
 	case "video/webm":
-		return ".webm"
+		return stageMediaWebMExt
 	case "video/quicktime":
 		return ".mov"
 	case "video/x-matroska":

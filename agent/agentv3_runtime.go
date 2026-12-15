@@ -22,16 +22,20 @@ import (
 )
 
 var (
-	errRuntimeEndpointEmpty     = errors.New("agent v3 runtime endpoint is empty")
-	errRuntimeHTTPStatus        = errors.New("agent v3 runtime returned non-success status")
-	errRuntimeClientUnspecified = errors.New("runtime client is not configured")
-	errRuntimeSkillsInvalid     = errors.New("agent v3 runtime skills response is invalid")
-	errRuntimeSkillsTooLarge    = errors.New("agent v3 runtime skills response exceeds size limit")
-	errRuntimeEnvCapability     = errors.New("agent v3 runtime does not support Bash environment version 1")
-	errRuntimeEnvResponse       = errors.New("agent v3 runtime environment request failed")
+	errRuntimeEndpointEmpty          = errors.New("agent v3 runtime endpoint is empty")
+	errRuntimeHTTPStatus             = errors.New("agent v3 runtime returned non-success status")
+	errRuntimeClientUnspecified      = errors.New("runtime client is not configured")
+	errRuntimeSkillsInvalid          = errors.New("agent v3 runtime skills response is invalid")
+	errRuntimeSkillsTooLarge         = errors.New("agent v3 runtime skills response exceeds size limit")
+	errRuntimeEnvCapability          = errors.New("agent v3 runtime does not support Bash environment version 1")
+	errRuntimeEnvResponse            = errors.New("agent v3 runtime environment request failed")
+	errRuntimeReadBytesNotSupported  = errors.New("agent v3 runtime does not support /v1/read_bytes")
+	errRuntimeReadBytesTooLarge      = errors.New("agent v3 runtime rejected file exceeding max_bytes")
+	errRuntimeReadBytesInvalidStatus = errors.New("agent v3 runtime /v1/read_bytes returned non-success status")
 )
 
 const agentV3RuntimeSkillsResponseMaxBytes = int64(8 * 1024 * 1024)
+const agentV3RuntimeReadBytesErrMaxBytes = int64(4 * 1024)
 const agentV3BashEnvVersion = 1
 
 // RemoteRuntimeClient calls the agent-v3 remote runtime service.
@@ -53,6 +57,17 @@ type runtimeCommonRequest struct {
 type runtimeReadRequest struct {
 	runtimeCommonRequest
 	Path string `json:"path"`
+}
+
+type runtimeReadBytesRequest struct {
+	runtimeCommonRequest
+	Path     string `json:"path"`
+	MaxBytes int64  `json:"max_bytes,omitempty"`
+}
+
+type runtimeFileStream struct {
+	Body          io.ReadCloser
+	ContentLength int64
 }
 
 type runtimeGrepRequest struct {
@@ -184,6 +199,66 @@ func (c *RemoteRuntimeClient) Read(ctx context.Context, req runtimeReadRequest) 
 	err := c.post(ctx, "/v1/read", req, &out)
 	out.Content, out.Truncated = truncateForModel(out.Content, c.MaxOutputChars, out.Truncated)
 	return out, err
+}
+
+// ReadFileStream streams raw bytes of a workspace file via POST /v1/read_bytes.
+func (c *RemoteRuntimeClient) ReadFileStream(ctx context.Context, req runtimeReadBytesRequest) (runtimeFileStream, error) {
+	if c == nil || c.Endpoint == "" {
+		return runtimeFileStream{}, errRuntimeEndpointEmpty
+	}
+	u, err := url.JoinPath(c.Endpoint, "v1/read_bytes")
+	if err != nil {
+		return runtimeFileStream{}, err
+	}
+	payload, err := json.Marshal(req)
+	if err != nil {
+		return runtimeFileStream{}, err
+	}
+	httpReq, err := http.NewRequestWithContext(ctx, http.MethodPost, u, bytes.NewReader(payload))
+	if err != nil {
+		return runtimeFileStream{}, err
+	}
+	httpReq.Header.Set("Content-Type", "application/json")
+	if c.AuthToken != "" {
+		httpReq.Header.Set("Authorization", "Bearer "+c.AuthToken)
+	}
+
+	baseClient := c.HTTPClient
+	if baseClient == nil {
+		baseClient = http.DefaultClient
+	}
+	streamClient := *baseClient
+	streamClient.Timeout = telegramMultipartStreamTimeout
+	streamClient.CheckRedirect = func(*http.Request, []*http.Request) error {
+		return http.ErrUseLastResponse
+	}
+
+	resp, err := streamClient.Do(httpReq)
+	if err != nil {
+		return runtimeFileStream{}, safeRuntimeMediaError(err, c)
+	}
+	if resp.StatusCode == http.StatusOK {
+		return runtimeFileStream{
+			Body:          resp.Body,
+			ContentLength: resp.ContentLength,
+		}, nil
+	}
+
+	errBody, _ := io.ReadAll(io.LimitReader(resp.Body, agentV3RuntimeReadBytesErrMaxBytes))
+	_ = resp.Body.Close()
+	switch resp.StatusCode {
+	case http.StatusNotFound:
+		return runtimeFileStream{}, errRuntimeReadBytesNotSupported
+	case http.StatusRequestEntityTooLarge:
+		return runtimeFileStream{}, errRuntimeReadBytesTooLarge
+	}
+	var parsed struct {
+		Error string `json:"error"`
+	}
+	if json.Unmarshal(errBody, &parsed) == nil && strings.TrimSpace(parsed.Error) != "" {
+		return runtimeFileStream{}, safeRuntimeMediaMessageError(parsed.Error, c)
+	}
+	return runtimeFileStream{}, fmt.Errorf("%w: HTTP %d", errRuntimeReadBytesInvalidStatus, resp.StatusCode)
 }
 
 // Grep searches the remote runtime workspace.

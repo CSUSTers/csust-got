@@ -226,7 +226,7 @@ agents:
     error_message: "😔很抱歉，我无法处理您的请求"
     agent:
       enable: true
-      # tools: [get_context, get_message, analyze_image, stage_telegram_media, send_telegram_file] # 可选内置工具；analyze_image 支持 file_id/url/workspace_paths 多图视觉分析，stage_telegram_media 暂存 Telegram 媒体到 /workspace/.tg_media，send_telegram_file 将 /workspace 非隐藏文件经 sendDocument 发回当前聊天
+      # tools: [get_context, get_message, analyze_image, stage_telegram_media, send_telegram_file] # 可选内置工具；analyze_image 支持 file_id/url/workspace_paths 多图视觉分析，stage_telegram_media 暂存 Telegram 媒体到 /workspace/.tg_media，send_telegram_file 流式将 /workspace 非隐藏文档/音视频经 sendDocument/sendAudio/sendVideo 发回当前聊天
       final_reserve: "90s" # 截止前为最后一次无工具模型调用预留的时间，默认 90s，"0s" 关闭 (见 docs/agent_loop.md)
       # subagents: 主 agent 可调用的子 agent；独立配置及隔离规则见 docs/agent_subagents.md
       subagents:

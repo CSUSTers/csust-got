@@ -2,7 +2,7 @@ use axum::{
     Json, Router,
     body::Body,
     extract::{OriginalUri, State},
-    http::{HeaderMap, Request, StatusCode},
+    http::{HeaderMap, Request, StatusCode, header},
     response::{IntoResponse, Response},
     routing::{get, post},
 };
@@ -18,10 +18,12 @@ use sha2::{Digest, Sha256};
 use std::{
     io::{self, Read as _, Write as _},
     path::{Component, Path, PathBuf},
+    pin::Pin,
     sync::Arc,
+    task::{Context, Poll},
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
-use tokio::fs;
+use tokio::{fs, io::AsyncReadExt as _};
 #[cfg(test)]
 use tokio::time::timeout;
 use tracing::{info, warn};
@@ -98,6 +100,15 @@ pub struct ReadRequest {
     #[serde(flatten)]
     pub common: CommonRequest,
     pub path: String,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct ReadBytesRequest {
+    #[serde(flatten)]
+    pub common: CommonRequest,
+    pub path: String,
+    #[serde(default)]
+    pub max_bytes: Option<u64>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -252,6 +263,13 @@ impl RuntimeError {
             message: message.into(),
         }
     }
+
+    fn payload_too_large(message: impl Into<String>) -> Self {
+        Self {
+            status: StatusCode::PAYLOAD_TOO_LARGE,
+            message: message.into(),
+        }
+    }
 }
 
 impl IntoResponse for RuntimeError {
@@ -283,6 +301,7 @@ pub fn app(state: AppState) -> Router {
     let state = Arc::new(state);
     Router::new()
         .route("/v1/read", post(read_handler))
+        .route("/v1/read_bytes", post(read_bytes_handler))
         .route("/v1/grep", post(grep_handler))
         .route("/v1/write", post(write_handler))
         .route("/v1/edit", post(edit_handler))
@@ -291,6 +310,126 @@ pub fn app(state: AppState) -> Router {
         .route("/v1/status", get(status_handler))
         .route("/v1/skills", get(skills_handler))
         .with_state(state)
+}
+
+const READ_BYTES_DEFAULT_MAX_BYTES: u64 = 50 * 1024 * 1024;
+const READ_BYTES_HARD_MAX_BYTES: u64 = 50 * 1024 * 1024;
+const READ_BYTES_STREAM_CHUNK_SIZE: usize = 64 * 1024;
+
+struct LeasedByteStream {
+    inner: tokio_util::io::ReaderStream<tokio::io::Take<tokio::fs::File>>,
+    _use_lease: tokio::sync::OwnedRwLockReadGuard<()>,
+}
+
+impl futures_util::Stream for LeasedByteStream {
+    type Item = io::Result<bytes::Bytes>;
+
+    fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+        Pin::new(&mut self.inner).poll_next(cx)
+    }
+}
+
+async fn read_bytes_handler(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Json(req): Json<ReadBytesRequest>,
+) -> Result<Response, RuntimeError> {
+    authorize(&state, &headers)?;
+    let identity = RuntimeIdentity::from_common(&req.common)?;
+    let use_lease = state
+        .namespace_gate
+        .acquire_use(identity.namespace_key())
+        .await
+        .map_err(namespace_gate_runtime_error)?;
+    let start = Instant::now();
+    let result = open_workspace_file_stream(&state, &req, &identity, use_lease).await;
+    write_trace(
+        &state,
+        &req.common,
+        "read_bytes",
+        start,
+        result.as_ref().err(),
+        None,
+        false,
+    )
+    .await;
+    result
+}
+
+async fn open_workspace_file_stream(
+    state: &AppState,
+    req: &ReadBytesRequest,
+    identity: &RuntimeIdentity,
+    use_lease: tokio::sync::OwnedRwLockReadGuard<()>,
+) -> Result<Response, RuntimeError> {
+    let max_bytes = match req.max_bytes {
+        Some(0) => return Err(RuntimeError::bad_request("max_bytes must be positive")),
+        Some(limit) => limit.min(READ_BYTES_HARD_MAX_BYTES),
+        None => READ_BYTES_DEFAULT_MAX_BYTES,
+    };
+    let Some(components) =
+        workspace_access_components(state, identity, &req.common, &req.path)?
+    else {
+        return Err(RuntimeError::forbidden(
+            "read_bytes is only allowed under /workspace",
+        ));
+    };
+    if components.is_empty() {
+        return Err(RuntimeError::bad_request(
+            "read_bytes failed: path is a directory",
+        ));
+    }
+
+    let workspace_root = state.workspace_root.clone();
+    let namespace_key = identity.namespace_key().to_string();
+    let (std_file, file_len) = tokio::task::spawn_blocking(
+        move || -> Result<(std::fs::File, u64), RuntimeError> {
+        let (parent, file_name) = open_workspace_file_parent_nofollow(
+            &workspace_root,
+            &namespace_key,
+            &components,
+            false,
+        )?;
+        let mut options = OpenOptions::new();
+        options.read(true).follow(FollowSymlinks::No);
+        let cap_file = parent
+            .open_with(Path::new(&file_name), &options)
+            .map_err(|error| RuntimeError::bad_request(format!("read_bytes failed: {error}")))?;
+        let std_file = cap_file.into_std();
+        let metadata = std_file
+            .metadata()
+            .map_err(|error| RuntimeError::bad_request(format!("read_bytes failed: {error}")))?;
+        if !metadata.is_file() {
+            return Err(RuntimeError::bad_request(
+                "read_bytes failed: path is not a regular file",
+            ));
+        }
+        let file_len = metadata.len();
+        if file_len == 0 {
+            return Err(RuntimeError::bad_request("read_bytes failed: file is empty"));
+        }
+        if file_len > max_bytes {
+            return Err(RuntimeError::payload_too_large(format!(
+                "read_bytes failed: file size {file_len} exceeds max_bytes {max_bytes}"
+            )));
+        }
+        Ok((std_file, file_len))
+    })
+    .await
+    .map_err(|error| RuntimeError::internal(format!("workspace read_bytes task failed: {error}")))??;
+
+    let tokio_file = tokio::fs::File::from_std(std_file);
+    let limited = tokio_file.take(file_len);
+    let stream = LeasedByteStream {
+        inner: tokio_util::io::ReaderStream::with_capacity(limited, READ_BYTES_STREAM_CHUNK_SIZE),
+        _use_lease: use_lease,
+    };
+    Response::builder()
+        .status(StatusCode::OK)
+        .header(header::CONTENT_TYPE, "application/octet-stream")
+        .header(header::CONTENT_LENGTH, file_len.to_string())
+        .body(Body::from_stream(stream))
+        .map_err(|error| RuntimeError::internal(format!("build read_bytes response failed: {error}")))
 }
 
 async fn read_handler(
@@ -4252,5 +4391,153 @@ mod tests {
             .unwrap();
         assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
         assert!(std::fs::read_dir(jail_parent).unwrap().next().is_none());
+    }
+
+    #[tokio::test]
+    async fn read_bytes_streams_binary_file_with_content_length() {
+        let state = test_state();
+        let ws = test_workspace(&state, "bot:tg:-1");
+        let dir = ws.join("media_downloads");
+        fs::create_dir_all(&dir).await.unwrap();
+        // > 128 KiB non-UTF8 payload to exercise multi-chunk 64 KiB streaming.
+        let payload: Vec<u8> = (0..(150 * 1024)).map(|i| (i % 251) as u8).collect();
+        fs::write(dir.join("clip.mp4"), &payload).await.unwrap();
+
+        let app = app(state);
+        let resp = app
+            .oneshot(request_with_json(
+                "/v1/read_bytes",
+                json!({
+                    "namespace": "bot:tg:-1",
+                    "run_id": "run_read_bytes",
+                    "path": "/workspace/media_downloads/clip.mp4",
+                    "cwd": "/workspace",
+                }),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(
+            resp.headers()
+                .get(header::CONTENT_TYPE)
+                .and_then(|v| v.to_str().ok()),
+            Some("application/octet-stream")
+        );
+        let expected_len = payload.len().to_string();
+        assert_eq!(
+            resp.headers()
+                .get(header::CONTENT_LENGTH)
+                .and_then(|v| v.to_str().ok()),
+            Some(expected_len.as_str())
+        );
+        let body = to_bytes(resp.into_body(), usize::MAX).await.unwrap();
+        assert_eq!(body.as_ref(), payload.as_slice());
+    }
+
+    #[tokio::test]
+    async fn read_bytes_rejects_oversized_empty_directory_skills_and_traversal() {
+        let state = test_state();
+        let ws = test_workspace(&state, "bot:tg:-1");
+        fs::create_dir_all(ws.join("sub")).await.unwrap();
+        fs::write(ws.join("big.bin"), vec![0xABu8; 64]).await.unwrap();
+        fs::write(ws.join("empty.bin"), b"").await.unwrap();
+
+        let app = app(state);
+
+        let oversized = app
+            .clone()
+            .oneshot(request_with_json(
+                "/v1/read_bytes",
+                json!({
+                    "namespace": "bot:tg:-1",
+                    "run_id": "run_oversized",
+                    "path": "/workspace/big.bin",
+                    "max_bytes": 32,
+                }),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(oversized.status(), StatusCode::PAYLOAD_TOO_LARGE);
+
+        let empty = app
+            .clone()
+            .oneshot(request_with_json(
+                "/v1/read_bytes",
+                json!({
+                    "namespace": "bot:tg:-1",
+                    "run_id": "run_empty",
+                    "path": "/workspace/empty.bin",
+                }),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(empty.status(), StatusCode::BAD_REQUEST);
+
+        let dir = app
+            .clone()
+            .oneshot(request_with_json(
+                "/v1/read_bytes",
+                json!({
+                    "namespace": "bot:tg:-1",
+                    "run_id": "run_dir",
+                    "path": "/workspace/sub",
+                }),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(dir.status(), StatusCode::BAD_REQUEST);
+
+        let skills = app
+            .clone()
+            .oneshot(request_with_json(
+                "/v1/read_bytes",
+                json!({
+                    "namespace": "bot:tg:-1",
+                    "run_id": "run_skills",
+                    "path": "/skills/media-asr/SKILL.md",
+                }),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(skills.status(), StatusCode::FORBIDDEN);
+
+        let traversal = app
+            .oneshot(request_with_json(
+                "/v1/read_bytes",
+                json!({
+                    "namespace": "bot:tg:-1",
+                    "run_id": "run_traversal",
+                    "path": "/workspace/../etc/passwd",
+                }),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(traversal.status(), StatusCode::FORBIDDEN);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn read_bytes_rejects_symlink_escape() {
+        let state = test_state();
+        let ws = test_workspace(&state, "bot:tg:-1");
+        fs::create_dir_all(&ws).await.unwrap();
+        let outside = tempdir().unwrap();
+        let secret = outside.path().join("secret.bin");
+        fs::write(&secret, b"top-secret").await.unwrap();
+        std::os::unix::fs::symlink(&secret, ws.join("escape.bin")).unwrap();
+
+        let app = app(state);
+        let resp = app
+            .oneshot(request_with_json(
+                "/v1/read_bytes",
+                json!({
+                    "namespace": "bot:tg:-1",
+                    "run_id": "run_symlink",
+                    "path": "/workspace/escape.bin",
+                }),
+            ))
+            .await
+            .unwrap();
+        assert_ne!(resp.status(), StatusCode::OK);
     }
 }

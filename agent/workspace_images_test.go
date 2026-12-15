@@ -51,14 +51,16 @@ func makeTestPNG(t *testing.T, w, h int, c color.RGBA) []byte {
 }
 
 type fakeWorkspaceRuntimeServer struct {
-	mu             sync.Mutex
-	files          map[string][]byte
-	symlinks       map[string]bool
-	maxOutputChars int
-	mutateAfter    map[string][]byte
-	probeCount     map[string]int
-	bashCalls      int
-	server         *httptest.Server
+	mu              sync.Mutex
+	files           map[string][]byte
+	symlinks        map[string]bool
+	maxOutputChars  int
+	mutateAfter     map[string][]byte
+	probeCount      map[string]int
+	bashCalls       int
+	readBytesCalls  int
+	enableReadBytes bool
+	server          *httptest.Server
 }
 
 var (
@@ -82,6 +84,55 @@ func newFakeWorkspaceRuntimeServer(t *testing.T, files map[string][]byte, maxOut
 		probeCount:     make(map[string]int),
 	}
 	f.server = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/v1/read_bytes" {
+			f.mu.Lock()
+			enabled := f.enableReadBytes
+			if !enabled {
+				f.mu.Unlock()
+				http.Error(w, "not found", http.StatusNotFound)
+				return
+			}
+			f.readBytesCalls++
+			f.mu.Unlock()
+
+			var req runtimeReadBytesRequest
+			if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+				http.Error(w, `{"error":"bad json"}`, http.StatusBadRequest)
+				return
+			}
+			f.mu.Lock()
+			if f.symlinks[req.Path] {
+				f.mu.Unlock()
+				w.WriteHeader(http.StatusForbidden)
+				_, _ = w.Write([]byte(`{"error":"resolved path escapes namespace"}`))
+				return
+			}
+			data, ok := f.files[req.Path]
+			f.mu.Unlock()
+			if !ok {
+				w.WriteHeader(http.StatusBadRequest)
+				_, _ = w.Write([]byte(`{"error":"read_bytes failed: no such file"}`))
+				return
+			}
+			if len(data) == 0 {
+				w.WriteHeader(http.StatusBadRequest)
+				_, _ = w.Write([]byte(`{"error":"read_bytes failed: file is empty"}`))
+				return
+			}
+			maxBytes := req.MaxBytes
+			if maxBytes == 0 || maxBytes > sendFileHardMaxBytes {
+				maxBytes = sendFileHardMaxBytes
+			}
+			if int64(len(data)) > maxBytes {
+				w.WriteHeader(http.StatusRequestEntityTooLarge)
+				_, _ = w.Write([]byte(`{"error":"read_bytes failed: file exceeds max_bytes"}`))
+				return
+			}
+			w.Header().Set("Content-Type", "application/octet-stream")
+			w.Header().Set("Content-Length", strconv.Itoa(len(data)))
+			_, _ = w.Write(data)
+			return
+		}
 		if r.URL.Path != "/v1/bash" {
 			http.Error(w, "unexpected endpoint", http.StatusNotFound)
 			return

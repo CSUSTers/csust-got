@@ -35,17 +35,21 @@
   - 投递层优先走 Telegram Bot API 10.2 `sendRichMessage` multipart `attach://` 原生折叠嵌图，失败时自动降级为「纯文本 `sendRichMessage` + `has_spoiler: true` 遮罩图片/相册」（详见 `docs/agent_delivery.md` §1.4）；
   - 注意：`workspace://` 仅支持图片内嵌（`.jpg/.jpeg/.png/.webp`），不可用于发送 `.srt`/`.txt`/`.md`/`.pdf` 等普通可下载文件。
 
-## 5. 内置工具 `send_telegram_file`（发送工作区文件到 Telegram）
+## 5. 内置工具 `send_telegram_file`（流式发送工作区文件/音视频到 Telegram）
 
-- **用途**：将当前聊天隔离 Runtime `/workspace` 中的受控非隐藏文件通过原生 Telegram `sendDocument`（multipart 上传）直接发送到当前聊天，返回含真实 `message_id`、`filename`、`size_bytes`、`sha256`、`path` 的 JSON 回执，适用于向群聊/私聊交付 `.srt` 字幕、`.md`/`.txt` 报告、`.json`/`.csv` 数据、`.pdf` 文档或压缩包。
+- **用途**：将当前聊天隔离 Runtime `/workspace` 中的受控非隐藏文件通过流式二进制管道（`agent-runtime` `POST /v1/read_bytes` → Go `io.Pipe()` 流式 multipart 上传，300s 超时，端到端内存峰值 `< 2 MiB`）发送到当前聊天，返回含真实 `message_id`、`method`、`filename`、`size_bytes`、`sha256`、`path` 的 JSON 回执，适用于向群聊/私聊交付 `.srt` 字幕、`.md`/`.txt` 报告、`.pdf` 文档、压缩包以及受控下载的音频/视频文件（最高 `50 MiB`）。
 - **参数**：
-  - `path`（必填）：`/workspace/...` 下的非隐藏 ASCII 文件路径；
+  - `path`（必填）：`/workspace/...` 下的非隐藏 ASCII 文件路径（如 `/workspace/subtitles.srt` 或 `/workspace/media_downloads/clip.mp4`）；
   - `filename`（可选）：Telegram 展示文件名，支持中文/Unicode（如 `密码学之危_世界周刊.srt`），严格拒绝 `/`、`\`、`..`、`"` 与控制字符；省略扩展名时自动补齐源文件扩展名，指定扩展名时同样须在白名单内；
-  - `caption`（可选）：文件附言，上限 1024 字符。
-- **安全边界**：
+  - `caption`（可选）：文件附言，上限 1024 字符；
+  - `send_as`（可选）：投递模式，可选 `auto`（默认）、`document`、`audio`、`video`：
+    - `auto`：`.mp4` 走 `sendVideo`（带 `supports_streaming=true`，群内可直接流畅播放）、`.mp3`/`.m4a` 走 `sendAudio`，其余全部走 `sendDocument`；
+    - 若 `sendVideo` / `sendAudio` 被 Telegram 拒绝，自动关闭旧流并重开新流降级重试 `sendDocument`；需要原文件零压缩时可显式传 `send_as: "document"`；
+    - 对非视频/非音频文件强传不匹配的 `send_as` 会直接报错。
+- **安全边界与向后兼容**：
   - **严格绑定当前聊天**：不支持工具参数指定目标 `chat_id`，只能发往当前会话 `tc.ChatID`，自动携带 `reply_parameters`（`allow_sending_without_reply: true`）与 `message_thread_id`。
-  - **路径与扩展名白名单**：锁死 `/workspace/`、拒绝任意以 `.` 开头的隐藏路径段（如 `.env`/`.git`/`.secrets`/`.tg_media`/`.asr-sidecar`）、防路径穿越与 `realpath -e` 符号链接逃逸；扩展名白名单限定为 `.srt`/`.vtt`/`.ass`/`.txt`/`.md`/`.csv`/`.tsv`/`.json`/`.jsonl`/`.yaml`/`.yml`/`.xml`/`.log`/`.pdf`/`.zip`/`.gz`/`.tgz`/`.png`/`.jpg`/`.jpeg`/`.webp`（拒绝脚本、可执行文件与密钥文件）。
-  - **防 OOM、防篡改与限流**：先探查文件大小（默认上限 `20 MiB`，硬上限 `50 MiB`）再分片读取（免重编 Rust Runtime）并校验 SHA256 防止读取期篡改；单轮默认最多发送 `3` 个文件（硬上限 `10` 个，失败不误占名额）；全链路脱敏 Bot Token 与 Runtime Token。
+  - **路径与扩展名白名单**：锁死 `/workspace/`、拒绝任意以 `.` 开头的隐藏路径段（如 `.env`/`.git`/`.secrets`/`.tg_media`/`.asr-sidecar`）、防路径穿越与 `FollowSymlinks::No` / `realpath -e` 符号链接逃逸；扩展名白名单限定为 `.srt`/`.vtt`/`.ass`/`.txt`/`.md`/`.csv`/`.tsv`/`.json`/`.jsonl`/`.yaml`/`.yml`/`.xml`/`.log`/`.pdf`/`.zip`/`.gz`/`.tgz`/`.png`/`.jpg`/`.jpeg`/`.webp`/`.mp3`/`.m4a`/`.ogg`/`.opus`/`.wav`/`.flac`/`.aac`/`.mp4`/`.mov`/`.webm`/`.mkv`（拒绝脚本、可执行文件与密钥文件）。
+  - **大文件流式与旧版 Runtime 兼容**：优先走 `agent-runtime` 新增的 `POST /v1/read_bytes`（64 KiB 流式分块、带 `Content-Length`、硬上限 `50 MiB`）；若连接旧版 `agent-runtime` 返回 `404`，对 `≤ 2 MiB` 小文件自动回退旧 `/v1/bash` 分片读，对 `> 2 MiB` 文件返回清晰提示要求升级 `agent-runtime`。单轮默认最多发送 `3` 个文件（硬上限 `10` 个，失败不误占名额）；全链路脱敏 Bot Token 与 Runtime Token。
 
 ## 部署与配置
 
@@ -63,7 +67,7 @@ Redis key：无新增，复用现有 `<prefix>message_full:c<chat>:u<message_id>
 
 ### 对已有部署的迁移步骤
 
-1. 升级前：无需数据迁移，无需重建或升级 `agent-runtime` 镜像。
+1. 升级前：若通过 `send_telegram_file` 发送 `> 2 MiB`（最高 `50 MiB`）的音视频或大文件，需同步升级 `agent-runtime` 镜像至包含 `POST /v1/read_bytes` 的版本（对旧版 `agent-runtime` 仅支持 `≤ 2 MiB` 小文件回退读取，且现有 `bot-prod` 共享新版 `agent-runtime` 100% 向后兼容）。
 2. 升级后：若需要模型在 Runtime 内处理 Telegram 音视频/文档（例如配合 `media-asr` skill 转写语音或视频），在目标 agent（或子 agent）的 `agent.tools`（或 `skills[].tools`）中加入 `stage_telegram_media`；若需要模型把 `/workspace` 中生成的 `.srt`/`.md`/`.txt`/`.pdf` 等文件发回当前群聊，加入 `send_telegram_file`；如需自定义大小/频次上限，配置 `agent_v3.runtime.max_media_bytes`、`max_send_file_bytes`、`max_send_files_per_turn`。
 
 ### 回滚方式
