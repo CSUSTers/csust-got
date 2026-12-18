@@ -206,19 +206,19 @@ func assertReplySessionEntityBounds(t *testing.T, message *tb.Message) {
 
 func TestReplySessionMessagesKeepImagesInTheirBlocks(t *testing.T) {
 	oldEncoder := encodeTelegramPhotoDataURL
-	oldLoader := loadStoredTelegramMessageContext
+	oldReader := newAlbumMessageReader
 	encoded := make([]string, 0)
 	encodeTelegramPhotoDataURL = func(_ *TurnContext, photo *tb.Photo) (string, error) {
 		encoded = append(encoded, photo.FileID)
 		return "data:image/jpeg;base64,aA==", nil
 	}
-	loadStoredTelegramMessageContext = func(context.Context, int64, int) (*tb.Message, error) {
+	newAlbumMessageReader = func(context.Context) albumMessageReader {
 		t.Fatal("reply-session rendering must not load album siblings")
-		return nil, nil
+		return nil
 	}
 	t.Cleanup(func() {
 		encodeTelegramPhotoDataURL = oldEncoder
-		loadStoredTelegramMessageContext = oldLoader
+		newAlbumMessageReader = oldReader
 	})
 
 	cfg := &config.AgentConfig{

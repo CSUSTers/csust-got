@@ -63,6 +63,9 @@ func loadReplySession(ctx context.Context, current *tb.Message, maxContext int) 
 	if err != nil {
 		return replySession{}, err
 	}
+	if err := resolver.primeStored(current.Chat.ID, visibleReplyAncestorIDs(&clone, nearby)); err != nil {
+		return replySession{}, fmt.Errorf("load reply ancestors: %w", err)
+	}
 	canonical := func(message *tb.Message) (*tb.Message, bool, error) {
 		return resolver.resolve(current.Chat.ID, message)
 	}
@@ -71,6 +74,40 @@ func loadReplySession(ctx context.Context, current *tb.Message, maxContext int) 
 		session.Incomplete = true
 	}
 	return session, err
+}
+
+func visibleReplyAncestorIDs(current *tb.Message, nearby []*tb.Message) []int {
+	if current == nil || current.Chat == nil || current.ReplyTo == nil {
+		return nil
+	}
+	nearbyByID := make(map[int]*tb.Message, len(nearby))
+	for _, msg := range nearby {
+		if isReplySessionNearbyMessage(msg, current) && msg.ID != current.ID {
+			if _, exists := nearbyByID[msg.ID]; !exists {
+				nearbyByID[msg.ID] = msg
+			}
+		}
+	}
+	ids := make([]int, 0, 8)
+	visited := map[int]bool{current.ID: true}
+	previousID := current.ID
+	for parent := current.ReplyTo; parent != nil && len(ids) < replySessionAncestorLimit; {
+		normalized, valid := replySessionEmbeddedParent(parent, current.Chat)
+		if !valid || normalized.ID >= previousID || visited[normalized.ID] {
+			break
+		}
+		visited[normalized.ID] = true
+		ids = append(ids, normalized.ID)
+		previousID = normalized.ID
+		if normalized.ReplyTo != nil {
+			parent = normalized.ReplyTo
+		} else if near := nearbyByID[normalized.ID]; near != nil && near.ReplyTo != nil {
+			parent = near.ReplyTo
+		} else {
+			break
+		}
+	}
+	return ids
 }
 
 type replySessionMessageResolver func(*tb.Message) (*tb.Message, bool, error)

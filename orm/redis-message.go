@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"slices"
 	"sort"
 	"strconv"
@@ -205,42 +206,204 @@ func GetMessageContext(ctx context.Context, chatID int64, messageID int) (*Messa
 	}
 	reader := NewMessageReader(ctx)
 	defer reader.Close()
-	return getMessageContext(ctx, reader.client, chatID, messageID)
+	client, err := reader.beginOp()
+	if err != nil {
+		return nil, err
+	}
+	msg, err := getMessageContext(ctx, client, chatID, messageID)
+	reader.endOp(err)
+	return msg, err
 }
 
-// MessageReader is an operation-scoped, cancellable batch reader.
+type messageReaderPool struct {
+	base    *redis.Client
+	options redis.Options
+	idle    chan *redis.Client
+	mu      sync.Mutex
+	closed  bool
+}
+
+var (
+	readerPoolMu sync.Mutex
+	readerPool   *messageReaderPool
+)
+
+func getMessageReaderPool() *messageReaderPool {
+	base := rc
+	readerPoolMu.Lock()
+	defer readerPoolMu.Unlock()
+	if readerPool != nil && readerPool.base == base && !readerPool.closed {
+		return readerPool
+	}
+	if readerPool != nil {
+		old := readerPool
+		readerPool = nil
+		_ = old.closeAll()
+	}
+	if base == nil {
+		return nil
+	}
+	opts := *base.Options()
+	opts.ContextTimeoutEnabled = true
+	opts.PushNotificationProcessor = nil
+	opts.PoolSize = 1
+	opts.MinIdleConns = 0
+	capSize := max(base.Options().PoolSize, 8)
+	readerPool = &messageReaderPool{
+		base:    base,
+		options: opts,
+		idle:    make(chan *redis.Client, capSize),
+	}
+	return readerPool
+}
+
+func (p *messageReaderPool) get() *redis.Client {
+	select {
+	case client := <-p.idle:
+		return client
+	default:
+		opts := p.options
+		return redis.NewClient(&opts)
+	}
+}
+
+func (p *messageReaderPool) put(client *redis.Client) {
+	if client == nil {
+		return
+	}
+	p.mu.Lock()
+	if p.closed {
+		p.mu.Unlock()
+		_ = client.Close()
+		return
+	}
+	select {
+	case p.idle <- client:
+		p.mu.Unlock()
+	default:
+		p.mu.Unlock()
+		_ = client.Close()
+	}
+}
+
+func (p *messageReaderPool) closeAll() error {
+	p.mu.Lock()
+	if p.closed {
+		p.mu.Unlock()
+		return nil
+	}
+	p.closed = true
+	p.mu.Unlock()
+
+	var errs []error
+	for {
+		select {
+		case client := <-p.idle:
+			if err := client.Close(); err != nil {
+				errs = append(errs, err)
+			}
+		default:
+			return errors.Join(errs...)
+		}
+	}
+}
+
+func closeSharedMessageReaderClient() error {
+	readerPoolMu.Lock()
+	pool := readerPool
+	readerPool = nil
+	readerPoolMu.Unlock()
+	if pool == nil {
+		return nil
+	}
+	return pool.closeAll()
+}
+
+// MessageReader is an operation-scoped, cancellable batch reader backed by a pooled Redis client.
 type MessageReader struct {
 	ctx       context.Context
+	pool      *messageReaderPool
 	client    *redis.Client
 	stop      func() bool
 	closed    chan struct{}
 	closeOnce sync.Once
+
+	mu       sync.Mutex
+	inFlight int
+	isClosed bool
+	dirty    bool
 }
 
-// NewMessageReader owns one cancellable client for an entire message query operation.
+// NewMessageReader checks out a pooled cancellable client for a message query operation.
 func NewMessageReader(ctx context.Context) *MessageReader {
-	options := *rc.Options()
-	options.ContextTimeoutEnabled = true
-	options.PushNotificationProcessor = nil
-	options.PoolSize = 1
-	options.MinIdleConns = 0
-	reader := &MessageReader{ctx: ctx, client: redis.NewClient(&options), closed: make(chan struct{})}
-	reader.stop = context.AfterFunc(ctx, func() {
-		_ = reader.client.Close()
-		close(reader.closed)
-	})
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	pool := getMessageReaderPool()
+	var client *redis.Client
+	if pool != nil && ctx.Err() == nil {
+		client = pool.get()
+	}
+	reader := &MessageReader{
+		ctx:    ctx,
+		pool:   pool,
+		client: client,
+		closed: make(chan struct{}),
+	}
+	if client != nil && ctx.Done() != nil {
+		reader.stop = context.AfterFunc(ctx, func() {
+			_ = client.Close()
+			close(reader.closed)
+		})
+	}
 	return reader
 }
 
-// Close releases the private client and joins any in-flight cancellation cleanup.
+func (r *MessageReader) beginOp() (*redis.Client, error) {
+	if err := r.ctx.Err(); err != nil {
+		return nil, err
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.isClosed || r.client == nil {
+		return nil, net.ErrClosed
+	}
+	r.inFlight++
+	return r.client, nil
+}
+
+func (r *MessageReader) endOp(err error) {
+	r.mu.Lock()
+	r.inFlight--
+	if err != nil && !errors.Is(err, redis.Nil) {
+		r.dirty = true
+	}
+	r.mu.Unlock()
+}
+
+// Close returns a healthy client to the pool or closes an active/canceled client and joins cleanup.
 func (r *MessageReader) Close() {
 	r.closeOnce.Do(func() {
-		if !r.stop() {
-			<-r.closed
-		} else {
-			_ = r.client.Close()
+		r.mu.Lock()
+		r.isClosed = true
+		busy := r.inFlight > 0
+		dirty := r.dirty
+		r.mu.Unlock()
+
+		if r.client == nil {
 			close(r.closed)
+			return
 		}
+		if r.stop != nil && !r.stop() {
+			<-r.closed
+			return
+		}
+		if busy || dirty || r.ctx.Err() != nil || r.pool == nil {
+			_ = r.client.Close()
+		} else {
+			r.pool.put(r.client)
+		}
+		close(r.closed)
 	})
 }
 
@@ -253,11 +416,16 @@ func (r *MessageReader) GetMessages(chatID int64, messageIDs []int) (map[int]*Me
 	if len(messageIDs) == 0 {
 		return messages, nil
 	}
+	client, err := r.beginOp()
+	if err != nil {
+		return nil, err
+	}
 	keys := make([]string, len(messageIDs))
 	for i, id := range messageIDs {
 		keys[i] = wrapKeyWithChatMsg("message_full", chatID, id)
 	}
-	values, err := r.client.MGet(r.ctx, keys...).Result()
+	values, err := client.MGet(r.ctx, keys...).Result()
+	r.endOp(err)
 	if r.ctx.Err() != nil {
 		return nil, r.ctx.Err()
 	}
@@ -322,12 +490,23 @@ func GetMessagesFromStreamBestEffort(chatID int64, query MessageStreamQuery) ([]
 
 // GetMessagesFromStreamBestEffort skips malformed snapshots and returns the number scanned.
 func (r *MessageReader) GetMessagesFromStreamBestEffort(chatID int64, query MessageStreamQuery) ([]*Message, int, error) {
-	return getMessagesFromStream(r.ctx, r.client, chatID, query, true)
+	client, err := r.beginOp()
+	if err != nil {
+		return nil, 0, err
+	}
+	msgs, scanned, err := getMessagesFromStream(r.ctx, client, chatID, query, true)
+	r.endOp(err)
+	return msgs, scanned, err
 }
 
 // GetMessagesFromStream reads distinct cached messages using the operation's context.
 func (r *MessageReader) GetMessagesFromStream(chatID int64, query MessageStreamQuery) ([]*Message, error) {
-	messages, _, err := getMessagesFromStream(r.ctx, r.client, chatID, query, false)
+	client, err := r.beginOp()
+	if err != nil {
+		return nil, err
+	}
+	messages, _, err := getMessagesFromStream(r.ctx, client, chatID, query, false)
+	r.endOp(err)
 	return messages, err
 }
 
@@ -447,10 +626,24 @@ func decodeStreamRecord(chatID int64, record redis.XMessage) (*Message, error) {
 	return message, nil
 }
 
+var cachedPollKeyMarker = []byte(`"poll"`)
+
 func decodeCachedMessage(data []byte) (*Message, error) {
+	trimmed := bytes.TrimSpace(data)
+	if len(trimmed) == 0 || trimmed[0] != '{' {
+		return nil, fmt.Errorf("%w: invalid_message_shape", ErrInvalidCachedMessage)
+	}
+	if !bytes.Contains(trimmed, cachedPollKeyMarker) {
+		var message Message
+		if err := json.Unmarshal(trimmed, &message); err != nil {
+			return nil, fmt.Errorf("%w: invalid_json", ErrInvalidCachedMessage)
+		}
+		return &message, nil
+	}
+
 	// Telebot marshals PollType as an object but only decodes its string form.
 	// Keep integer precision while normalizing nested cached polls.
-	decoder := json.NewDecoder(bytes.NewReader(data))
+	decoder := json.NewDecoder(bytes.NewReader(trimmed))
 	decoder.UseNumber()
 	var value any
 	if err := decoder.Decode(&value); err != nil {

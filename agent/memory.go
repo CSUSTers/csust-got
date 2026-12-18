@@ -12,20 +12,23 @@ import (
 const defaultHistoryContext = 10
 
 // LoadHistory retrieves both the rendered text context and the underlying
-// Telegram messages so agent v3 can recover images for multimodal input.
-func LoadHistory(bot *tb.Bot, msg *tb.Message, maxContext int) (*RichHistory, error) {
+// Telegram messages in a single pass so agent v3 can recover images without N+1 Redis lookups.
+func LoadHistory(ctx context.Context, bot *tb.Bot, msg *tb.Message, maxContext int) (*RichHistory, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	if maxContext <= 0 {
 		maxContext = defaultHistoryContext
 	}
 
-	contextMsgs, err := GetMessageContext(bot, msg, maxContext)
+	contextMsgs, fullMsgs, err := getMessageContextWithFull(ctx, bot, msg, maxContext)
 	if err != nil {
 		return nil, err
 	}
 
 	return &RichHistory{
 		ContextMessages: contextMsgs,
-		FullMessages:    loadFullContextMessages(msg, contextMsgs),
+		FullMessages:    fullMsgs,
 	}, nil
 }
 

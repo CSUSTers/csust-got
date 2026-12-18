@@ -70,7 +70,13 @@ func (s *agentCronStore) Create(ctx context.Context, request cronjob.CreateReque
 			return err
 		}
 		if count >= int64(request.MaxTasksPerChat) {
-			return cronjob.NewError(cronjob.CodeQuotaExceeded, "chat cron task quota exceeded")
+			activeCount, err := s.countQuotaTasks(ctx, tx, scope)
+			if err != nil {
+				return err
+			}
+			if activeCount >= int64(request.MaxTasksPerChat) {
+				return cronjob.NewError(cronjob.CodeQuotaExceeded, "chat cron task quota exceeded")
+			}
 		}
 		id, err := agentCronRandomID("cron_")
 		if err != nil {
@@ -138,23 +144,88 @@ func (s *agentCronStore) List(ctx context.Context, request cronjob.ListRequest) 
 			}
 		}
 	}
-	for i, id := range ids[start:] {
-		stored, loadErr := loadAgentCronTask(ctx, s.client, s.taskKey(request.Scope, id))
+	remaining := ids[start:]
+	for offset := 0; offset < len(remaining) && len(page.Tasks) < limit; {
+		batchSize := min(max(limit-len(page.Tasks), 16), len(remaining)-offset)
+		batchIDs := remaining[offset : offset+batchSize]
+		keys := make([]string, len(batchIDs))
+		for i, id := range batchIDs {
+			keys[i] = s.taskKey(request.Scope, id)
+		}
+		values, loadErr := s.client.MGet(ctx, keys...).Result()
 		if loadErr != nil {
 			return page, agentCronPublicError(loadErr)
 		}
-		if stored == nil || stored.Task.Scope != request.Scope {
-			continue
-		}
-		page.Tasks = append(page.Tasks, stored.Task)
-		if len(page.Tasks) == limit {
-			if start+i+1 < len(ids) {
-				page.NextCursor = id
+		for i, val := range values {
+			stored, decodeErr := decodeAgentCronTaskValue(val)
+			if decodeErr != nil {
+				return page, agentCronPublicError(decodeErr)
 			}
-			break
+			if stored == nil || stored.Task.Scope != request.Scope {
+				continue
+			}
+			page.Tasks = append(page.Tasks, stored.Task)
+			if len(page.Tasks) == limit {
+				if start+offset+i+1 < len(ids) {
+					page.NextCursor = batchIDs[i]
+				}
+				break
+			}
 		}
+		offset += batchSize
 	}
 	return page, nil
+}
+
+func (s *agentCronStore) countQuotaTasks(ctx context.Context, cmd redis.Cmdable, scope cronjob.Scope) (int64, error) {
+	ids, err := cmd.ZRange(ctx, s.tasksKey(scope), 0, -1).Result()
+	if err != nil {
+		return 0, err
+	}
+	if len(ids) == 0 {
+		return 0, nil
+	}
+	keys := make([]string, len(ids))
+	for i, id := range ids {
+		keys[i] = s.taskKey(scope, id)
+	}
+	values, err := cmd.MGet(ctx, keys...).Result()
+	if err != nil {
+		return 0, err
+	}
+	var active int64
+	for _, val := range values {
+		stored, decodeErr := decodeAgentCronTaskValue(val)
+		if decodeErr != nil {
+			return 0, decodeErr
+		}
+		if stored == nil || agentCronQuotaExempt(stored.Task) {
+			continue
+		}
+		active++
+	}
+	return active, nil
+}
+
+func agentCronQuotaExempt(task cronjob.Task) bool {
+	return agentCronCompletedOnce(task) &&
+		!agentCronReportBlocks(task) &&
+		(task.LatestResult == nil || task.LatestResult.RetryStatus != cronjob.RetryQueued)
+}
+
+func decodeAgentCronTaskValue(val any) (*storedAgentCronTask, error) {
+	if val == nil {
+		return nil, nil
+	}
+	raw, ok := val.(string)
+	if !ok {
+		return nil, ErrWrongType
+	}
+	var stored storedAgentCronTask
+	if err := json.Unmarshal([]byte(raw), &stored); err != nil {
+		return nil, err
+	}
+	return &stored, nil
 }
 
 func (s *agentCronStore) Get(ctx context.Context, request cronjob.GetRequest) (cronjob.Task, error) {

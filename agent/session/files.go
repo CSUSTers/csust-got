@@ -1,6 +1,7 @@
 package session
 
 import (
+	"bufio"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
@@ -13,12 +14,20 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 )
 
+type scopeLockEntry struct {
+	ch   chan struct{}
+	refs int
+}
+
 // FileStore confines archives and kernel locks to one stable directory root.
 type FileStore struct {
-	root *os.Root
+	root    *os.Root
+	locksMu sync.Mutex
+	locks   map[string]*scopeLockEntry
 }
 
 // NewFileStore opens the archive root and probes locking, sync, and hard-link support.
@@ -34,7 +43,10 @@ func NewFileStore(directory string) (*FileStore, error) {
 	if err != nil {
 		return nil, err
 	}
-	s := &FileStore{root: r}
+	s := &FileStore{
+		root:  r,
+		locks: make(map[string]*scopeLockEntry),
+	}
 	if err = s.probe(); err != nil {
 		return nil, errors.Join(err, r.Close())
 	}
@@ -130,12 +142,52 @@ func regular(root *os.Root, name string) error {
 	return nil
 }
 
+func (s *FileStore) acquireScopeMutex(ctx context.Context, key string) (func(), error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	s.locksMu.Lock()
+	entry := s.locks[key]
+	if entry == nil {
+		entry = &scopeLockEntry{ch: make(chan struct{}, 1)}
+		s.locks[key] = entry
+	}
+	entry.refs++
+	s.locksMu.Unlock()
+
+	releaseRef := func() {
+		s.locksMu.Lock()
+		entry.refs--
+		if entry.refs == 0 {
+			delete(s.locks, key)
+		}
+		s.locksMu.Unlock()
+	}
+
+	select {
+	case entry.ch <- struct{}{}:
+		return func() {
+			<-entry.ch
+			releaseRef()
+		}, nil
+	case <-ctx.Done():
+		releaseRef()
+		return nil, ctx.Err()
+	}
+}
+
 // WithScopeLock serializes scope storage operations; its stable lock file is never removed.
 func (s *FileStore) WithScopeLock(ctx context.Context, scope Scope, fn func(*ScopeFiles) error) (err error) {
 	path, err := scopePath(scope)
 	if err != nil {
 		return err
 	}
+	releaseLocal, err := s.acquireScopeMutex(ctx, path)
+	if err != nil {
+		return err
+	}
+	defer releaseLocal()
+
 	r, err := safeDirectory(s.root, path, true)
 	if err != nil {
 		return err
@@ -182,6 +234,103 @@ type ScopeFiles struct {
 	scope Scope
 }
 
+type dagFiles struct {
+	root  *os.Root
+	scope Scope
+}
+
+func (f *ScopeFiles) openDAG(dagID string) (*dagFiles, error) {
+	if !ValidID(dagID) {
+		return nil, ErrCorrupt
+	}
+	r, err := safeDirectory(f.root, dagID, false)
+	if err != nil {
+		return nil, err
+	}
+	return &dagFiles{root: r, scope: f.scope}, nil
+}
+
+func (d *dagFiles) close() error {
+	return d.root.Close()
+}
+
+func (d *dagFiles) sync() error {
+	return syncDirectory(d.root)
+}
+
+func (d *dagFiles) read(n Node) (capture TurnCapture, err error) {
+	if err := validateNode(n, d.scope); err != nil {
+		return TurnCapture{}, err
+	}
+	if n.Digest == "" {
+		return TurnCapture{}, ErrCorrupt
+	}
+	if err = regular(d.root, n.FileName); err != nil {
+		return TurnCapture{}, err
+	}
+	file, err := d.root.Open(n.FileName)
+	if err != nil {
+		return TurnCapture{}, err
+	}
+	defer func() { err = errors.Join(err, file.Close()) }()
+	info, err := file.Stat()
+	if err != nil {
+		return TurnCapture{}, err
+	}
+	if info.Size() != n.Size {
+		return TurnCapture{}, ErrCorrupt
+	}
+	return decodeArchive(file, n)
+}
+
+func (d *dagFiles) removeNoSync(n Node) (removed bool, err error) {
+	if err := validateNode(n, d.scope); err != nil {
+		return false, err
+	}
+	// A final archive is not merely an arbitrary regular file at a plausible name.
+	// Pending intents have no digest yet: validate their envelope and complete JSONL
+	// against the durable intent in a single pass before removing. Unknown/corrupt final files survive.
+	if err = regular(d.root, n.FileName); err == nil {
+		file, openErr := d.root.Open(n.FileName)
+		if openErr != nil {
+			return false, openErr
+		}
+		info, statErr := file.Stat()
+		if statErr != nil {
+			return false, errors.Join(statErr, file.Close())
+		}
+		expected := n
+		if expected.Digest == "" {
+			if info.Size() <= 0 || info.Size() > maxArchiveBytes {
+				return false, errors.Join(ErrCorrupt, file.Close())
+			}
+			expected.Size = info.Size()
+		} else if info.Size() != expected.Size {
+			return false, errors.Join(ErrCorrupt, file.Close())
+		}
+		_, decodeErr := decodeArchive(file, expected)
+		closeErr := file.Close()
+		if err = errors.Join(decodeErr, closeErr); err != nil {
+			return false, err
+		}
+	} else if !errors.Is(err, fs.ErrNotExist) {
+		return false, err
+	}
+	for _, name := range []string{n.Ref.NodeID + ".tmp", n.FileName} {
+		if err = regular(d.root, name); errors.Is(err, fs.ErrNotExist) {
+			continue
+		}
+		if err != nil {
+			return removed, err
+		}
+		if err = d.root.Remove(name); err != nil && !errors.Is(err, fs.ErrNotExist) {
+			return removed, err
+		}
+		removed = true
+	}
+	return removed, nil
+}
+
 func validateNode(n Node, scope Scope) error {
 	if n.Scope != scope || n.Version != Version || n.Ref.Validate() != nil || n.FileName != n.Ref.NodeID+".jsonl" || n.Agent == "" || !ValidID(n.RunID) {
 		return ErrCorrupt
@@ -211,6 +360,7 @@ func (f *ScopeFiles) WriteAtomic(n Node, capture TurnCapture) (digest string, si
 	if err := validateNode(n, f.scope); err != nil {
 		return "", 0, err
 	}
+	// safeDirectory syncs f.root when Mkdir creates a new DAG directory.
 	r, err := safeDirectory(f.root, n.Ref.DAGID, true)
 	if err != nil {
 		return "", 0, err
@@ -221,9 +371,13 @@ func (f *ScopeFiles) WriteAtomic(n Node, capture TurnCapture) (digest string, si
 	if err != nil {
 		return "", 0, err
 	}
+	bw := bufio.NewWriterSize(w, 32*1024)
 	h := sha256.New()
-	out := &limitedWriter{writer: io.MultiWriter(w, h)}
+	out := &limitedWriter{writer: io.MultiWriter(bw, h)}
 	err = encodeArchive(out, n, capture)
+	if err == nil {
+		err = bw.Flush()
+	}
 	if err == nil {
 		err = w.Sync()
 	}
@@ -240,12 +394,6 @@ func (f *ScopeFiles) WriteAtomic(n Node, capture TurnCapture) (digest string, si
 	if err = r.Remove(tmp); err != nil {
 		return "", 0, err
 	}
-	if err = syncDirectory(r); err != nil {
-		return "", 0, err
-	}
-	if err = syncDirectory(f.root); err != nil {
-		return "", 0, err
-	}
 	return hex.EncodeToString(h.Sum(nil)), out.size, nil
 }
 
@@ -254,27 +402,12 @@ func (f *ScopeFiles) Read(n Node) (capture TurnCapture, err error) {
 	if err := validateNode(n, f.scope); err != nil {
 		return TurnCapture{}, err
 	}
-	r, err := safeDirectory(f.root, n.Ref.DAGID, false)
+	dag, err := f.openDAG(n.Ref.DAGID)
 	if err != nil {
 		return TurnCapture{}, err
 	}
-	defer func() { err = errors.Join(err, r.Close()) }()
-	if err = regular(r, n.FileName); err != nil {
-		return TurnCapture{}, err
-	}
-	file, err := r.Open(n.FileName)
-	if err != nil {
-		return TurnCapture{}, err
-	}
-	defer func() { err = errors.Join(err, file.Close()) }()
-	info, err := file.Stat()
-	if err != nil {
-		return TurnCapture{}, err
-	}
-	if info.Size() != n.Size {
-		return TurnCapture{}, ErrCorrupt
-	}
-	return decodeArchive(file, n)
+	defer func() { err = errors.Join(err, dag.close()) }()
+	return dag.read(n)
 }
 
 // Remove deletes only this node's known files, retaining unknown or corrupt final archives.
@@ -282,61 +415,22 @@ func (f *ScopeFiles) Remove(n Node) (err error) {
 	if err := validateNode(n, f.scope); err != nil {
 		return err
 	}
-	r, err := safeDirectory(f.root, n.Ref.DAGID, false)
+	dag, err := f.openDAG(n.Ref.DAGID)
 	if errors.Is(err, fs.ErrNotExist) {
 		return nil
 	}
 	if err != nil {
 		return err
 	}
-	defer func() { err = errors.Join(err, r.Close()) }()
-	// A final archive is not merely an arbitrary regular file at a plausible name.
-	// Pending intents have no digest yet: validate their envelope and complete JSONL
-	// against the durable intent before removing. Unknown/corrupt final files survive.
-	if err = regular(r, n.FileName); err == nil {
-		file, openErr := r.Open(n.FileName)
-		if openErr != nil {
-			return openErr
-		}
-		info, statErr := file.Stat()
-		if statErr != nil {
-			return errors.Join(statErr, file.Close())
-		}
-		expected := n
-		if expected.Digest == "" {
-			h := sha256.New()
-			size, copyErr := io.Copy(h, io.LimitReader(file, maxArchiveBytes+1))
-			if copyErr != nil || size > maxArchiveBytes {
-				return errors.Join(ErrCorrupt, copyErr, file.Close())
-			}
-			expected.Digest, expected.Size = hex.EncodeToString(h.Sum(nil)), size
-			if _, err = file.Seek(0, io.SeekStart); err != nil {
-				return errors.Join(err, file.Close())
-			}
-		}
-		if info.Size() != expected.Size {
-			return errors.Join(ErrCorrupt, file.Close())
-		}
-		_, decodeErr := decodeArchive(file, expected)
-		closeErr := file.Close()
-		if err = errors.Join(decodeErr, closeErr); err != nil {
-			return err
-		}
-	} else if !errors.Is(err, fs.ErrNotExist) {
+	defer func() { err = errors.Join(err, dag.close()) }()
+	removed, err := dag.removeNoSync(n)
+	if err != nil {
 		return err
 	}
-	for _, name := range []string{n.Ref.NodeID + ".tmp", n.FileName} {
-		if err = regular(r, name); errors.Is(err, fs.ErrNotExist) {
-			continue
-		}
-		if err != nil {
-			return err
-		}
-		if err = r.Remove(name); err != nil && !errors.Is(err, fs.ErrNotExist) {
-			return err
-		}
+	if removed {
+		return dag.sync()
 	}
-	return syncDirectory(r)
+	return nil
 }
 
 // RemoveEmptyDAG removes only an empty DAG directory, retaining and reporting unknown entries.

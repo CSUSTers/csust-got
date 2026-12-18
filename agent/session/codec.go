@@ -203,8 +203,16 @@ func decodeArchive(r io.Reader, n Node) (TurnCapture, error) {
 	if n.Version != Version || n.Size <= 0 || n.Size > maxArchiveBytes {
 		return TurnCapture{}, ErrCorrupt
 	}
-	hash := sha256.New()
-	reader := bufio.NewReader(io.TeeReader(io.LimitReader(r, n.Size+1), hash))
+	src := io.LimitReader(r, n.Size+1)
+	var hash io.Writer
+	var sum func() []byte
+	if n.Digest != "" {
+		h := sha256.New()
+		hash = h
+		sum = func() []byte { return h.Sum(nil) }
+		src = io.TeeReader(src, hash)
+	}
+	reader := bufio.NewReader(src)
 	read := func(v any) error {
 		line, err := reader.ReadBytes('\n')
 		if err != nil {
@@ -255,7 +263,7 @@ func decodeArchive(r io.Reader, n Node) (TurnCapture, error) {
 	if _, err := reader.ReadByte(); err != io.EOF {
 		return TurnCapture{}, ErrCorrupt
 	}
-	if hex.EncodeToString(hash.Sum(nil)) != n.Digest {
+	if sum != nil && hex.EncodeToString(sum()) != n.Digest {
 		return TurnCapture{}, fmt.Errorf("%w: digest", ErrCorrupt)
 	}
 	c := TurnCapture{Frame: groups[0], Bootstrap: groups[1], Delta: groups[2], Complete: true}

@@ -67,6 +67,52 @@ func ReadGroupMemory(ctx context.Context, scope AgentV3Scope, category, director
 
 // ListGroupMemoryItems returns stored items in scope, optionally filtered by category and/or directory.
 func ListGroupMemoryItems(ctx context.Context, scope AgentV3Scope, category, directory string) ([]AgentV3MemoryItem, error) {
+	if category != "" || directory != "" {
+		catalog, err := GroupMemoryCatalog(ctx, scope)
+		if err != nil {
+			return nil, err
+		}
+		fields := make([]string, 0)
+		for _, dir := range catalog {
+			if category != "" && dir.Category != category {
+				continue
+			}
+			if directory != "" && dir.Directory != directory {
+				continue
+			}
+			for _, id := range dir.IDs {
+				fields = append(fields, groupItemFieldPrefix+id)
+			}
+		}
+		if len(fields) == 0 {
+			return nil, nil
+		}
+		values, err := rc.HMGet(ctx, groupMemoryKey(scope), fields...).Result()
+		if err != nil {
+			return nil, err
+		}
+		items := make([]AgentV3MemoryItem, 0, len(values))
+		for _, val := range values {
+			raw, ok := val.(string)
+			if !ok {
+				continue
+			}
+			var item AgentV3MemoryItem
+			if err := json.Unmarshal([]byte(raw), &item); err != nil {
+				return nil, err
+			}
+			if category != "" && item.Category != category {
+				continue
+			}
+			if directory != "" && item.Directory != directory {
+				continue
+			}
+			items = append(items, item)
+		}
+		sortGroupMemoryItems(items)
+		return items, nil
+	}
+
 	fields, err := rc.HGetAll(ctx, groupMemoryKey(scope)).Result()
 	if err != nil {
 		return nil, err
@@ -79,12 +125,6 @@ func ListGroupMemoryItems(ctx context.Context, scope AgentV3Scope, category, dir
 		var item AgentV3MemoryItem
 		if err := json.Unmarshal([]byte(data), &item); err != nil {
 			return nil, err
-		}
-		if category != "" && item.Category != category {
-			continue
-		}
-		if directory != "" && item.Directory != directory {
-			continue
 		}
 		items = append(items, item)
 	}

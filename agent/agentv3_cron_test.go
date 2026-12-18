@@ -120,7 +120,9 @@ func (f *cronFixture) runTask(t *testing.T, task cronjob.Task) cronjob.Task {
 	candidates, err := f.s.store.Due(t.Context(), cronjob.DueRequest{Coordinator: f.s.coordinator, Now: f.now, Limit: 20})
 	require.NoError(t, err)
 	require.Len(t, candidates, 1)
-	f.s.executeCandidate(t.Context(), candidates[0])
+	lease, err := f.s.claimCandidate(t.Context(), candidates[0])
+	require.NoError(t, err)
+	f.s.execute(t.Context(), lease)
 	got, err := f.s.store.Get(t.Context(), cronjob.GetRequest{Scope: task.Scope, TaskID: task.ID})
 	require.NoError(t, err)
 	require.NotNil(t, got.LatestResult)
@@ -345,7 +347,7 @@ func TestCronPolicyFailClosedAndBackgroundBuiltinGuard(t *testing.T) {
 	}
 	task = f.deliver(t, task)
 	require.Equal(t, cronjob.DeliverySuppressed, task.Report.State)
-	for _, state := range []orm.AgentCronPolicyState{{Shutdown: true}, {Banned: true}, {BlockList: []string{"7"}}, {BlockList: []string{"-100"}}} {
+	for _, state := range []orm.AgentCronPolicyState{{Shutdown: true}, {Banned: true}, {Blocked: true}} {
 		f.s.policy = func(context.Context, int64, int64) (orm.AgentCronPolicyState, error) { return state, nil }
 		require.ErrorIs(t, f.s.allowed(t.Context(), task), cronjob.ErrForbidden)
 	}
@@ -355,7 +357,7 @@ func TestCronPolicyFailClosedAndBackgroundBuiltinGuard(t *testing.T) {
 	}
 	require.ErrorIs(t, f.s.allowed(t.Context(), task), cronjob.ErrForbidden)
 	f.s.policy = func(context.Context, int64, int64) (orm.AgentCronPolicyState, error) {
-		return orm.AgentCronPolicyState{WhiteList: []string{"-100"}}, nil
+		return orm.AgentCronPolicyState{WhiteListed: true}, nil
 	}
 	require.NoError(t, f.s.allowed(t.Context(), task))
 	(*config.BotConfig.Agents)[0].Agent.Enable = false

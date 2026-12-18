@@ -1,20 +1,24 @@
 package store
 
 import (
+	"context"
 	"csust-got/log"
 	"csust-got/orm"
-	"csust-got/util"
-	"errors"
+	"sync"
 	"time"
 
 	"go.uber.org/zap"
 )
 
-// TaskDeadTime is the time how long the expired task can live.
-// Task will be deleted when bot started if task is expired for TaskDeadTime.
-const TaskDeadTime = time.Hour * 6 // 6h
-// FetchTaskTime fetch the task in the future.
-const FetchTaskTime = time.Minute // 1min
+// TaskDeadTime is how long an overdue task stays eligible after startup before being pruned.
+const TaskDeadTime = time.Hour * 6
+
+const (
+	timeTaskPollInterval = time.Second
+	timeTaskClaimBatch   = 100
+	timeTaskMaxBackoff   = 30 * time.Second
+	timeTaskMaxWorkers   = 8
+)
 
 // Task is an alias of orm.Task.
 type Task = orm.Task
@@ -25,255 +29,161 @@ type RawTask = orm.RawTask
 // TaskNonced is an alias of orm.TaskNonced.
 type TaskNonced = orm.TaskNonced
 
-// TimeTask is a time task runner.
+// TimeTask polls due tasks durably from Redis and executes callbacks with bounded concurrency.
 type TimeTask struct {
-	nextTime util.RWMutexed[int64]
+	fn           func(task *Task)
+	pollInterval time.Duration
+	wake         chan struct{}
+	sem          chan struct{}
 
-	fn func(task *Task)
-
-	// add task to this channel,
-	// it will be added to redis or add scheduler directly depending on execTime.
-	addChan chan *Task
-	// the tasks in this channel will be deleted from redis.
-	deleteChan chan *RawTask
-	// the tasks in this channel will be added to scheduler directly.
-	runningChan chan *Task
-	// the tasks in this channel will be added to scheduler, and deleted from redis.
-	toRunChan chan *RawTask
+	mu      sync.Mutex
+	started bool
+	cancel  context.CancelFunc
+	wg      sync.WaitGroup
 }
 
 // NewTimeTask creates a new time task runner.
 func NewTimeTask(fn func(task *Task)) *TimeTask {
 	return &TimeTask{
-		fn:          fn,
-		addChan:     make(chan *Task, 64),
-		deleteChan:  make(chan *RawTask, 64),
-		runningChan: make(chan *Task, 64),
-		toRunChan:   make(chan *RawTask, 64),
+		fn:           fn,
+		pollInterval: timeTaskPollInterval,
+		wake:         make(chan struct{}, 1),
+		sem:          make(chan struct{}, timeTaskMaxWorkers),
 	}
 }
 
-// RunTaskFn returns function to add task to scheduler.
-func (t *TimeTask) RunTaskFn(task *Task) func() {
-	return func() {
-		t.fn(task)
+// AddTask persists a task to Redis before returning and nudges the poller when due soon.
+func (t *TimeTask) AddTask(task *Task) error {
+	if task == nil {
+		return nil
 	}
-}
-
-// RunTaskAndDeleteFn returns function to add task to scheduler, and delete from redis after finished.
-func (t *TimeTask) RunTaskAndDeleteFn(task *RawTask) func() {
-	return func() {
-		t.fn(&task.Task)
-		t.DeleteTask(task)
+	if err := orm.AddTasks(orm.NewTaskNonced(task)); err != nil {
+		return err
 	}
-}
-
-// Run start running loop.
-func (t *TimeTask) Run() {
-	const maxTries = 16
-	const maxIllTime = time.Second * 16
-
-	waiter := make(chan string, 1)
-
-	// start loops
-	go t.getLoopFn("add_loop", waiter)()
-	go t.getLoopFn("delete_loop", waiter)()
-	go t.getLoopFn("running_loop", waiter)()
-	go t.getLoopFn("fetch_loop", waiter)()
-
-	tries := 0
-	var timer <-chan time.Time
-
-	for tries < maxTries {
+	if task.ExecTime <= time.Now().UnixMilli() {
 		select {
-		case exited := <-waiter:
-			if timer == nil {
-				timer = time.After(maxIllTime)
-			}
-			log.Error("time task loop exited", zap.String("loop", exited))
-			go t.getLoopFn(exited, waiter)()
-			tries++
-		case <-timer:
-			log.Info("time task loop recovered", zap.Int("tries", tries))
-			tries = 0
-			timer = nil
+		case t.wake <- struct{}{}:
+		default:
 		}
 	}
-	log.Fatal("time task loop exited too many times", zap.Int("tries", tries))
+	return nil
 }
 
-// AddTask adds a task to addChan.
-func (t *TimeTask) AddTask(task *Task) {
-	t.addChan <- task
+// Start prunes tasks expired beyond TaskDeadTime synchronously and then starts the poller loop.
+func (t *TimeTask) Start(ctx context.Context) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+
+	t.mu.Lock()
+	if t.started {
+		t.mu.Unlock()
+		return
+	}
+	cutoff := time.Now().Add(-TaskDeadTime).UnixMilli()
+	if pruned, err := orm.PruneExpiredTasks(ctx, cutoff); err != nil {
+		log.Error("prune expired time tasks failed", zap.Error(err))
+	} else if pruned > 0 {
+		log.Info("pruned expired time tasks on startup", zap.Int64("count", pruned))
+	}
+	runCtx, cancel := context.WithCancel(ctx)
+	t.cancel = cancel
+	t.started = true
+	t.wg.Add(1)
+	t.mu.Unlock()
+
+	go t.pollLoop(runCtx)
 }
 
-// DeleteTask add a task to deleteChan.
-func (t *TimeTask) DeleteTask(task *RawTask) {
-	t.deleteChan <- task
+// Stop stops the poller and waits for all in-flight task callbacks to finish.
+func (t *TimeTask) Stop() {
+	t.mu.Lock()
+	cancel := t.cancel
+	t.cancel = nil
+	t.started = false
+	t.mu.Unlock()
+
+	if cancel != nil {
+		cancel()
+	}
+	t.wg.Wait()
 }
 
-func (t *TimeTask) addTaskLoop() {
-	tasks := make([]*Task, 0, 8)
-	timer := time.NewTimer(time.Second)
+func (t *TimeTask) pollLoop(ctx context.Context) {
+	defer t.wg.Done()
+
+	backoff := t.pollInterval
+	timer := time.NewTimer(0)
+	defer timer.Stop()
 
 	for {
-	FOR:
-		for {
-			select {
-			case <-timer.C:
-				break FOR
-			case task := <-t.addChan:
-				tasks = append(tasks, task)
-				if len(tasks) >= 8 {
-					break FOR
+		select {
+		case <-ctx.Done():
+			return
+		case <-timer.C:
+		case <-t.wake:
+			if !timer.Stop() {
+				select {
+				case <-timer.C:
+				default:
 				}
 			}
 		}
 
-		func() {
-			t.nextTime.Lock()
-			defer t.nextTime.Unlock()
-
-			ts, next := t.parseTasks(tasks)
-			// if add to redis error, then reset timer in 10ms, and try again.
-			if err := orm.AddTasks(ts...); err != nil {
-				log.Error("add tasks error", zap.Error(err))
-				timer.Reset(time.Millisecond * 10)
+		for {
+			if ctx.Err() != nil {
 				return
 			}
-
-			// if next < t.nextTime means a newer task has been added.
-			if next < t.nextTime.Get() {
-				t.nextTime.Set(next)
+			claimed, err := t.pollOnce(ctx)
+			if err != nil {
+				if ctx.Err() != nil {
+					return
+				}
+				log.Error("claim due time tasks failed", zap.Error(err))
+				timer.Reset(backoff)
+				backoff = min(backoff*2, timeTaskMaxBackoff)
+				break
 			}
-			// if add to redis success, then reset timer in 1s, then enter next loop.
-			tasks = tasks[:0]
-			timer.Reset(time.Second)
-		}()
-	}
-}
-
-func (t *TimeTask) parseTasks(tasks []*orm.Task) ([]*orm.TaskNonced, int64) {
-	ts := make([]*TaskNonced, 0, len(tasks))
-	next := t.nextTime.Get()
-	for _, task := range tasks {
-		now := time.Now()
-		if task.ExecTime < now.Add(FetchTaskTime).UnixMilli() {
-			t.runningChan <- task
-		} else {
-			if next == 0 || task.ExecTime < next {
-				next = task.ExecTime
-			}
-			ts = append(ts, orm.NewTaskNonced(task))
-		}
-	}
-	return ts, next
-}
-
-func (t *TimeTask) deleteTaskLoop() {
-	const timerCycleTime = time.Second * 15
-	const tryCycleTime = time.Millisecond * 10
-
-	taskStrs := make([]string, 0, 8)
-	timer := time.NewTimer(timerCycleTime)
-
-	for {
-	FOR:
-		for {
-			select {
-			case task := <-t.deleteChan:
-				taskStrs = append(taskStrs, task.Raw)
-			case <-timer.C:
-				break FOR
-			}
-		}
-
-		err := orm.DeleteTasks(taskStrs...)
-		if err != nil {
-			log.Error("delete tasks error", zap.Error(err))
-			timer.Reset(tryCycleTime)
-		} else {
-			taskStrs = taskStrs[:0]
-			timer.Reset(timerCycleTime)
-		}
-	}
-}
-
-func (t *TimeTask) runningTaskLoop() {
-	for {
-		select {
-		case task := <-t.runningChan:
-			time.AfterFunc(time.Until(time.UnixMilli(task.ExecTime)), t.RunTaskFn(task))
-		case task := <-t.toRunChan:
-			time.AfterFunc(time.Until(time.UnixMilli(task.ExecTime)), t.RunTaskAndDeleteFn(task))
-		}
-	}
-}
-
-func (t *TimeTask) fetchTaskLoop() {
-	ticker := time.NewTicker(time.Second)
-	for range ticker.C {
-		startTime := t.nextTime.LockGet()
-		endTime := time.Now().Add(FetchTaskTime).UnixMilli()
-
-		if startTime > endTime {
-			continue
-		}
-
-		// fetch tasks from redis, and add to toRunChan
-		err := t.fetchTask(startTime, endTime)
-		if err != nil {
-			if !errors.Is(err, orm.ErrNoTask) {
-				log.Error("query tasks error", zap.Error(err))
+			backoff = t.pollInterval
+			if claimed < timeTaskClaimBatch {
+				timer.Reset(t.pollInterval)
+				break
 			}
 		}
 	}
 }
 
-func (t *TimeTask) fetchTask(from, to int64) error {
-	// fetch tasks from redis, and add to toRunChan
-	ts, err := orm.QueryTasks(from, to)
+func (t *TimeTask) pollOnce(ctx context.Context) (claimed int, err error) {
+	defer func() {
+		if r := recover(); r != nil {
+			log.Error("time task poll panicked", zap.Any("panic", r))
+		}
+	}()
+
+	tasks, claimed, err := orm.ClaimDueTasks(ctx, time.Now().UnixMilli(), timeTaskClaimBatch)
 	if err != nil {
-		return err
+		return 0, err
 	}
-
-	for _, task := range ts {
-		t.toRunChan <- task
+	for _, rawTask := range tasks {
+		task := rawTask.Task
+		t.dispatch(&task)
 	}
-
-	// fetch next time from redis
-	next, err := orm.NextTaskTime(to)
-	if errors.Is(err, orm.ErrNoTask) {
-		t.nextTime.LockSet(time.Now().Add(FetchTaskTime).UnixMilli())
-		return nil
-	} else if err != nil {
-		return err
-	}
-	t.nextTime.LockSet(next)
-	return nil
+	return claimed, nil
 }
 
-func (t *TimeTask) getLoopFn(name string, waiter chan string) func() {
-	var run func()
-	switch name {
-	case "add_loop":
-		run = t.addTaskLoop
-	case "delete_loop":
-		run = t.deleteTaskLoop
-	case "running_loop":
-		run = t.runningTaskLoop
-	case "fetch_loop":
-		run = t.fetchTaskLoop
-	default:
-		panic("unknown loop name")
-	}
-	return func() {
+func (t *TimeTask) dispatch(task *Task) {
+	t.sem <- struct{}{}
+	t.wg.Add(1)
+	go func() {
 		defer func() {
 			if r := recover(); r != nil {
-				log.Error("time task loop panicked", zap.String("loop", name), zap.Any("panic", r))
+				log.Error("time task callback panicked", zap.Any("panic", r), zap.Any("task", task))
 			}
-			waiter <- name
+			<-t.sem
+			t.wg.Done()
 		}()
-		run()
-	}
+		if t.fn != nil {
+			t.fn(task)
+		}
+	}()
 }

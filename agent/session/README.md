@@ -5,10 +5,12 @@
 ## 生产装配与生命周期
 
 ```go
-svc, err := orm.NewProductionAgentV3SessionService(
-    "data/agent-sessions", session.Options{TTL: 24 * time.Hour},
-)
+repo, err := orm.NewProductionAgentV3SessionRepository()
 if err != nil { return err }
+files, err := session.NewFileStore("data/agent-sessions")
+if err != nil { return err }
+svc, err := session.NewService(repo, files, session.Options{TTL: 24 * time.Hour})
+if err != nil { return errors.Join(err, files.Close()) }
 defer svc.Close()
 
 // 启动时恢复 durable intents/deleting，再由 agent 生命周期每天调度。

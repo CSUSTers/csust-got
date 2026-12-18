@@ -190,10 +190,15 @@ func TestAgentCronPolicyReadsCurrentRedisStateAndReturnsErrors(t *testing.T) {
 
 	state, err := AgentCronPolicy(ctx, chatID, userID)
 	require.NoError(t, err)
-	assert.ElementsMatch(t, []string{"-2100", "-2101"}, state.WhiteList)
-	assert.Equal(t, []string{"-2200"}, state.BlockList)
+	assert.True(t, state.WhiteListed)
+	assert.False(t, state.Blocked)
 	assert.True(t, state.Shutdown)
 	assert.True(t, state.Banned)
+
+	require.NoError(t, rc.SAdd(ctx, wrapKey("black_list"), "121").Err())
+	state, err = AgentCronPolicy(ctx, chatID, userID)
+	require.NoError(t, err)
+	assert.True(t, state.Blocked)
 
 	require.NoError(t, rc.Close())
 	_, err = AgentCronPolicy(ctx, chatID, userID)
@@ -285,4 +290,34 @@ func TestAgentCronOncePromptUpdateAndExplicitReschedule(t *testing.T) {
 		require.NoError(t, createErr)
 		assert.NotEqual(t, task.ID, oldTask.Task.ID)
 	}
+}
+
+func TestAgentCronCompletedOneTimeTaskExemptFromQuota(t *testing.T) {
+	setupAgentV3Redis(t)
+	store := NewAgentCronStore()
+	now := time.Date(2026, 9, 24, 10, 0, 0, 0, time.UTC)
+	scope := agentCronTestScope(-3400)
+	req := agentCronScheduledRequest(t, scope, now, "@at 90s", "one-time")
+	req.MaxTasksPerChat = 1
+	created, err := store.Create(t.Context(), req)
+	require.NoError(t, err)
+	task := created.Task
+
+	secondReq := agentCronScheduledRequest(t, scope, now, "@at 120s", "second")
+	secondReq.MaxTasksPerChat = 1
+	_, err = store.Create(t.Context(), secondReq)
+	assert.ErrorIs(t, err, cronjob.ErrQuotaExceeded)
+
+	lease := claimAgentCronTask(t, store, dueCandidateForTask(t, store, task, task.NextRunAt), "run-1", task.NextRunAt, 2, 0)
+	_, err = store.Finish(t.Context(), cronjob.FinishRequest{
+		Lease:  lease,
+		Now:    task.NextRunAt.Add(time.Second),
+		Result: cronjob.ExecutionResult{Outcome: cronjob.OutcomeSucceeded},
+		Report: cronjob.Report{State: cronjob.DeliverySuppressed},
+	})
+	require.NoError(t, err)
+
+	second, err := store.Create(t.Context(), secondReq)
+	require.NoError(t, err)
+	assert.NotEqual(t, task.ID, second.Task.ID)
 }

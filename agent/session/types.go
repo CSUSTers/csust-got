@@ -36,6 +36,34 @@ var (
 	ErrStale = errors.New("session redirect source is no longer mapped")
 )
 
+// IsPureError reports whether err is non-nil and every leaf in its unwrap tree matches target.
+func IsPureError(err, target error) bool {
+	if err == nil {
+		return false
+	}
+	if joined, ok := err.(interface{ Unwrap() []error }); ok {
+		causes := joined.Unwrap()
+		if len(causes) == 0 {
+			return false
+		}
+		for _, cause := range causes {
+			if !IsPureError(cause, target) {
+				return false
+			}
+		}
+		return true
+	}
+	if cause := errors.Unwrap(err); cause != nil {
+		return IsPureError(cause, target)
+	}
+	return errors.Is(err, target)
+}
+
+// MaintenanceInspector optionally reports whether a scope has pending or deleting maintenance work.
+type MaintenanceInspector interface {
+	HasMaintenanceWork(context.Context, Scope) (pending, deleting bool, err error)
+}
+
 // Scope isolates storage by deployment, bot, platform, and chat.
 type Scope struct {
 	Namespace string `json:"namespace"`

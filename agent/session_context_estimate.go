@@ -10,6 +10,7 @@ import (
 	"reflect"
 	"sort"
 	"strconv"
+	"unicode/utf8"
 
 	"github.com/cloudwego/eino/schema"
 	"github.com/eino-contrib/jsonschema"
@@ -426,12 +427,39 @@ func (j *sessionJSONTokenCounter) writeRune(r rune) {
 	j.counter.add(2)
 }
 
+func (j *sessionJSONTokenCounter) writeASCII(n int64) {
+	if n <= 0 || j.counter.Capped {
+		return
+	}
+	total := j.ascii + n
+	if tokens := total / 4; tokens > 0 {
+		j.counter.add(tokens)
+		if j.counter.Capped {
+			j.ascii = 0
+			return
+		}
+	}
+	j.ascii = total % 4
+}
+
 func (j *sessionJSONTokenCounter) write(text string) {
-	for _, r := range text {
+	for i := 0; i < len(text); {
 		if j.counter.Capped {
 			return
 		}
-		j.writeRune(r)
+		if text[i] < utf8.RuneSelf {
+			start := i
+			i++
+			for i < len(text) && text[i] < utf8.RuneSelf {
+				i++
+			}
+			j.writeASCII(int64(i - start))
+			continue
+		}
+		_, size := utf8.DecodeRuneInString(text[i:])
+		j.finish()
+		j.counter.add(2)
+		i += size
 	}
 }
 

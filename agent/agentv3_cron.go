@@ -5,7 +5,6 @@ import (
 	"errors"
 	"fmt"
 	"slices"
-	"strconv"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -182,11 +181,10 @@ func (s *agentCronService) allowed(ctx context.Context, task cronjob.Task) error
 	if err != nil {
 		return cronjob.ErrUnavailable
 	}
-	chat, user := strconv.FormatInt(task.Scope.ChatID, 10), strconv.FormatInt(task.CreatorID, 10)
-	if state.Shutdown || state.Banned || slices.Contains(s.staticBlock, task.Scope.ChatID) || slices.Contains(s.staticBlock, task.CreatorID) || slices.Contains(state.BlockList, chat) || slices.Contains(state.BlockList, user) {
+	if state.Shutdown || state.Banned || state.Blocked || slices.Contains(s.staticBlock, task.Scope.ChatID) || slices.Contains(s.staticBlock, task.CreatorID) {
 		return cronjob.ErrForbidden
 	}
-	if config.BotConfig.WhiteListConfig.Enabled && !slices.Contains(s.staticWhite, task.Scope.ChatID) && !slices.Contains(state.WhiteList, chat) {
+	if config.BotConfig.WhiteListConfig.Enabled && !slices.Contains(s.staticWhite, task.Scope.ChatID) && !state.WhiteListed {
 		return cronjob.ErrForbidden
 	}
 	return nil
@@ -264,16 +262,6 @@ func (s *agentCronService) pollDue(ctx, lifetime context.Context, slots chan str
 			break
 		}
 	}
-}
-
-func (s *agentCronService) executeCandidate(ctx context.Context, candidate cronjob.Candidate) {
-	claimCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
-	defer cancel()
-	lease, err := s.claimCandidate(claimCtx, candidate)
-	if err != nil {
-		return
-	}
-	s.execute(ctx, lease)
 }
 
 func (s *agentCronService) claimCandidate(ctx context.Context, candidate cronjob.Candidate) (cronjob.Lease, error) {

@@ -27,6 +27,7 @@ func (r *AgentV3SessionRepository) pendingBatch(ctx context.Context, s sessionSc
 	err := r.atomic(ctx, func(t *sessionTxn) error {
 		out = nil
 		failures = nil
+		t.verifyRead = true
 		if err := t.check(map[string]string{s.dags: sessionRedisSet, s.pending: sessionRedisSet}); err != nil {
 			return err
 		}
@@ -75,7 +76,7 @@ func (r *AgentV3SessionRepository) pendingBatch(ctx context.Context, s sessionSc
 			}
 			return nil
 		})
-		if err != nil && !errors.Is(err, redis.Nil) && !sessionPureCorruption(sessionRedisError(err)) {
+		if err != nil && !errors.Is(err, redis.Nil) && !session.IsPureError(sessionRedisError(err), session.ErrCorrupt) {
 			return err
 		}
 		for i := range reads {
@@ -100,7 +101,7 @@ func (r *AgentV3SessionRepository) pendingBatch(ctx context.Context, s sessionSc
 			}
 			current, err := sessionPendingEntry(ctx, scope, entry)
 			if err != nil {
-				if !sessionPureCorruption(err) {
+				if !session.IsPureError(err, session.ErrCorrupt) {
 					return err
 				}
 				failures = append(failures, sessionDAGError(scope, entry.dag.id, err))
@@ -120,13 +121,13 @@ func (r *AgentV3SessionRepository) pendingBatch(ctx context.Context, s sessionSc
 }
 
 func sessionMaintenanceFailure(err error) error {
-	if !errors.Is(err, session.ErrCorrupt) || sessionPureCorruption(err) {
+	if !errors.Is(err, session.ErrCorrupt) || session.IsPureError(err, session.ErrCorrupt) {
 		return err
 	}
 	if joined, ok := err.(interface{ Unwrap() []error }); ok {
 		var operational []error
 		for _, cause := range joined.Unwrap() {
-			if !sessionPureCorruption(cause) {
+			if !session.IsPureError(cause, session.ErrCorrupt) {
 				operational = append(operational, sessionMaintenanceFailure(cause))
 			}
 		}

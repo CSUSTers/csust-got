@@ -5,6 +5,7 @@ import (
 	"errors"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"csust-got/config"
@@ -15,11 +16,77 @@ import (
 	"go.uber.org/zap"
 )
 
-var rc *redis.Client
+const (
+	redisDialTimeout  = 5 * time.Second
+	redisReadTimeout  = 5 * time.Second
+	redisWriteTimeout = 5 * time.Second
+	redisPoolTimeout  = 6 * time.Second
+)
 
-// InitRedis init redis.
+var (
+	rc      *redis.Client
+	closeMu sync.Mutex
+
+	addBanDurationScript = redis.NewScript(`
+local pttl = redis.call('PTTL', KEYS[1])
+if pttl <= 0 then
+	return 0
+end
+local newTTL = pttl + tonumber(ARGV[1])
+if newTTL <= 0 then
+	return 0
+end
+return redis.call('PEXPIRE', KEYS[1], newTTL)
+`)
+
+	mcRaiseSoulScript = redis.NewScript(`
+local count = redis.call('RPUSH', KEYS[1], ARGV[1])
+local maxCount = tonumber(ARGV[2])
+if count >= maxCount then
+	local souls = redis.call('LRANGE', KEYS[1], 0, -1)
+	redis.call('DEL', KEYS[1])
+	return {1, souls}
+end
+local ttl = tonumber(ARGV[3])
+if ttl > 0 then
+	redis.call('EXPIRE', KEYS[1], ttl)
+end
+return {0, {}}
+`)
+
+	popMcDeadSoulsScript = redis.NewScript(`
+local res = redis.call('LRANGE', KEYS[1], 0, -1)
+if #res > 0 then
+	redis.call('DEL', KEYS[1])
+end
+return res
+`)
+)
+
+// InitRedis initializes the global Redis client.
 func InitRedis() {
+	closeMu.Lock()
+	defer closeMu.Unlock()
 	rc = NewClient()
+}
+
+// Close closes the global Redis client and any shared auxiliary Redis clients.
+func Close() error {
+	closeMu.Lock()
+	client := rc
+	rc = nil
+	closeMu.Unlock()
+
+	var errs []error
+	if err := closeSharedMessageReaderClient(); err != nil {
+		errs = append(errs, err)
+	}
+	if client != nil {
+		if err := client.Close(); err != nil {
+			errs = append(errs, err)
+		}
+	}
+	return errors.Join(errs...)
 }
 
 // IsRedisReady reports whether the global Redis client has been initialized.
@@ -27,12 +94,89 @@ func IsRedisReady() bool {
 	return rc != nil
 }
 
-// NewClient new redis client.
+// NewClient creates a Redis client with configured connection and timeouts.
 func NewClient() *redis.Client {
 	return redis.NewClient(&redis.Options{
-		Addr:     config.BotConfig.RedisConfig.RedisAddr,
-		Password: config.BotConfig.RedisConfig.RedisPass,
+		Addr:         config.BotConfig.RedisConfig.RedisAddr,
+		Password:     config.BotConfig.RedisConfig.RedisPass,
+		DialTimeout:  redisDialTimeout,
+		ReadTimeout:  redisReadTimeout,
+		WriteTimeout: redisWriteTimeout,
+		PoolTimeout:  redisPoolTimeout,
 	})
+}
+
+// ChatMiddlewareFlags holds chat/member middleware flags fetched in a single pipeline.
+type ChatMiddlewareFlags struct {
+	Banned           bool
+	Shutdown         bool
+	NoSticker        bool
+	ByeWorld         bool
+	ByeWorldDuration time.Duration
+	McDead           bool
+}
+
+// GetChatMiddlewareFlags fetches chat and optional member middleware flags in one Redis pipeline.
+func GetChatMiddlewareFlags(ctx context.Context, chatID, userID int64) (ChatMiddlewareFlags, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	var flags ChatMiddlewareFlags
+	if rc == nil {
+		return flags, nil
+	}
+
+	pipe := rc.Pipeline()
+	shutdownCmd := pipe.Get(ctx, wrapKeyWithChat("shutdown", chatID))
+	noStickerCmd := pipe.Get(ctx, wrapKeyWithChat("no_sticker", chatID))
+	mcDeadCmd := pipe.Exists(ctx, wrapKeyWithChat("mc_dead", chatID))
+	var bannedCmd, byeWorldCmd *redis.StringCmd
+	if userID != 0 {
+		bannedCmd = pipe.Get(ctx, wrapKeyWithChatMember("banned", chatID, userID))
+		byeWorldCmd = pipe.Get(ctx, wrapKeyWithChatMember("bye_world", chatID, userID))
+	}
+	_, _ = pipe.Exec(ctx)
+
+	var errs []error
+	parseBoolCmd := func(cmd *redis.StringCmd) bool {
+		val, err := cmd.Int()
+		if err != nil {
+			if !errors.Is(err, redis.Nil) {
+				errs = append(errs, err)
+			}
+			return false
+		}
+		return val > 0
+	}
+
+	flags.Shutdown = parseBoolCmd(shutdownCmd)
+	flags.NoSticker = parseBoolCmd(noStickerCmd)
+	if exists, err := mcDeadCmd.Result(); err != nil {
+		errs = append(errs, err)
+	} else {
+		flags.McDead = exists > 0
+	}
+	if bannedCmd != nil {
+		flags.Banned = parseBoolCmd(bannedCmd)
+	}
+	if byeWorldCmd != nil {
+		raw, err := byeWorldCmd.Result()
+		if err != nil {
+			if !errors.Is(err, redis.Nil) {
+				errs = append(errs, err)
+			}
+		} else {
+			dur, parseErr := time.ParseDuration(raw)
+			if parseErr != nil {
+				errs = append(errs, parseErr)
+			} else {
+				flags.ByeWorld = true
+				flags.ByeWorldDuration = dur
+			}
+		}
+	}
+
+	return flags, errors.Join(errs...)
 }
 
 func wrapKey(key string) string {
@@ -180,13 +324,20 @@ func ResetBannedDuration(chatID int64, bannedID int64, d time.Duration) bool {
 	return ok
 }
 
-// AddBanDuration add ban duration.
+// AddBanDuration atomically extends an existing ban's TTL.
 func AddBanDuration(chatID int64, bannerID, bannedID int64, ad time.Duration) bool {
-	d := GetBannedDuration(chatID, bannedID)
-	if d <= 0 || !ResetBannedDuration(chatID, bannedID, ad+d) {
+	if ad <= 0 {
 		return false
 	}
-	// SYSTEM has SUPER SUPER POWER, so no need to CD
+	key := wrapKeyWithChatMember("banned", chatID, bannedID)
+	extended, err := addBanDurationScript.Run(context.Background(), rc, []string{key}, ad.Milliseconds()).Int64()
+	if err != nil {
+		log.Error("AddBanDuration failed", zap.Int64("chatID", chatID), zap.Int64("userID", bannedID), zap.Error(err))
+		return false
+	}
+	if extended == 0 {
+		return false
+	}
 	if bannerID != 0 {
 		MakeBannerCD(chatID, bannerID, util.GetBanCD(ad))
 	}
@@ -289,33 +440,40 @@ func KeepByeWorldDuration(chatID int64, userID int64) {
 	}
 }
 
-// McRaiseSoul raise a soul to chips area.
-// return true if endgame, and get all souls in the area.
+// McRaiseSoul atomically raises a soul to chips area.
+// Returns true if endgame along with all collected souls.
 func McRaiseSoul(chatID int64, userID int64) (endgame bool, souls []string, err error) {
-	expireTime := time.Duration(config.BotConfig.McConfig.Timout) * time.Second
+	expireSec := int64(config.BotConfig.McConfig.Timout)
 	maxCount := config.BotConfig.McConfig.Mc2Dead
-
 	rKey := wrapKeyWithChat("mc_souls", chatID)
 
-	count, err := rc.RPush(context.TODO(), rKey, userID).Result()
+	res, err := mcRaiseSoulScript.Run(context.Background(), rc, []string{rKey}, userID, maxCount, expireSec).Result()
 	if err != nil {
 		log.Error("raise soul failed", zap.Int64("chat", chatID), zap.Int64("user", userID), zap.Error(err))
 		return false, nil, err
 	}
-
-	if count >= int64(maxCount) {
-		defer func() {
-			_, _ = rc.Del(context.TODO(), rKey).Result()
-		}()
-		souls, err = rc.LRange(context.TODO(), rKey, 0, -1).Result()
-		if err != nil {
-			log.Error("get souls failed", zap.Int64("chat", chatID), zap.Int64("user", userID), zap.Error(err))
-			return false, nil, err
-		}
-		return true, souls, nil
+	arr, ok := res.([]any)
+	if !ok || len(arr) != 2 {
+		return false, nil, ErrWrongType
 	}
-	err = rc.Expire(context.TODO(), rKey, expireTime).Err()
-	return false, nil, err
+	flag, ok := arr[0].(int64)
+	if !ok {
+		return false, nil, ErrWrongType
+	}
+	if flag == 0 {
+		return false, nil, nil
+	}
+	rawSouls, ok := arr[1].([]any)
+	if !ok {
+		return false, nil, ErrWrongType
+	}
+	souls = make([]string, 0, len(rawSouls))
+	for _, s := range rawSouls {
+		if str, ok := s.(string); ok {
+			souls = append(souls, str)
+		}
+	}
+	return true, souls, nil
 }
 
 // McDead add dead user to dead list.
@@ -358,12 +516,27 @@ func GetMcDead(chatID int64) ([]string, error) {
 func ClearMcDead(chatID int64) error {
 	rKey := wrapKeyWithChat("mc_dead", chatID)
 
-	err := rc.Del(context.TODO(), rKey).Err()
+	err := rc.Del(context.Background(), rKey).Err()
 	if err != nil {
 		log.Error("clear mc_dead failed", zap.Int64("chat", chatID), zap.Error(err))
 		return err
 	}
 	return nil
+}
+
+// PopMcDeadSouls atomically reads and clears all dead souls for a chat.
+func PopMcDeadSouls(chatID int64) ([]string, error) {
+	rKey := wrapKeyWithChat("mc_dead", chatID)
+
+	souls, err := popMcDeadSoulsScript.Run(context.Background(), rc, []string{rKey}).StringSlice()
+	if err != nil {
+		log.Error("pop mc_dead failed", zap.Int64("chat", chatID), zap.Error(err))
+		return nil, err
+	}
+	if len(souls) == 0 {
+		return nil, nil
+	}
+	return souls, nil
 }
 
 // IsPrayerInPost check if user is prayed in post.
@@ -419,12 +592,20 @@ func GetIWantConfig(userID int64, fields ...string) (map[string]string, error) {
 	key := wrapKeyWithUser("iwant_config", userID)
 
 	if len(fields) == 0 {
-		return rc.HGetAll(context.TODO(), key).Result()
+		return rc.HGetAll(context.Background(), key).Result()
 	}
 
-	ret := make(map[string]string)
-	for _, k := range fields {
-		ret[k] = rc.HGet(context.TODO(), key, k).Val()
+	vals, err := rc.HMGet(context.Background(), key, fields...).Result()
+	if err != nil {
+		return nil, err
+	}
+	ret := make(map[string]string, len(fields))
+	for i, k := range fields {
+		if s, ok := vals[i].(string); ok {
+			ret[k] = s
+		} else {
+			ret[k] = ""
+		}
 	}
 	return ret, nil
 }
@@ -469,21 +650,27 @@ func GetFileCache(keys []string, expire ...time.Duration) (*FileCache, error) {
 	keys = append([]string{"file_cache"}, keys...)
 	key := wrapKey(strings.Join(keys, ":"))
 
-	file := new(FileCache)
-	ret := rc.HGetAll(context.TODO(), key)
-	if err := ret.Err(); err != nil && errors.Is(err, redis.Nil) {
-		log.Debug("file cache not found in redis", zap.String("key", key), zap.Error(err))
-		return nil, nil
-	}
-	err := ret.Scan(file)
-	if err != nil {
+	ret := rc.HGetAll(context.Background(), key)
+	if err := ret.Err(); err != nil {
+		if errors.Is(err, redis.Nil) {
+			log.Debug("file cache not found in redis", zap.String("key", key))
+			return nil, nil
+		}
 		log.Error("get file cache from redis failed", zap.String("key", key), zap.Error(err))
 		return nil, err
 	}
+	if len(ret.Val()) == 0 {
+		log.Debug("file cache not found in redis", zap.String("key", key))
+		return nil, nil
+	}
+	file := new(FileCache)
+	if err := ret.Scan(file); err != nil {
+		log.Error("scan file cache from redis failed", zap.String("key", key), zap.Error(err))
+		return nil, err
+	}
 
-	if len(expire) > 0 {
-		err = rc.Expire(context.TODO(), key, expire[0]).Err()
-		if err != nil {
+	if len(expire) > 0 && expire[0] > 0 {
+		if err := rc.Expire(context.Background(), key, expire[0]).Err(); err != nil {
 			log.Error("set file cache expire to redis failed", zap.String("key", key), zap.Error(err))
 		}
 	}

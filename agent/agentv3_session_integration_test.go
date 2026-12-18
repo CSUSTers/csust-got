@@ -403,7 +403,9 @@ func TestAgentV3SessionFallbackRootIncludesLegacyBaselineAndFreshMemory(t *testi
 	config.BotConfig.AgentV3.Memory.Enable = true
 	id := seedSessionMemory(t, scope, "教学楼", "教室位置", "OLD_MEMORY")
 	secondID := seedSessionMemory(t, scope, "教学楼", "教室位置", "ROOM_NUMBER")
-	require.NoError(t, orm.AgentV3SetSummary(t.Context(), scope, orm.AgentV3Summary{Content: "LEGACY_SUMMARY"}, time.Hour))
+	require.NoError(t, orm.AgentV3UpdateSummary(t.Context(), scope, 80, time.Hour, func([]orm.AgentV3Turn, *orm.AgentV3Summary) (*orm.AgentV3Summary, error) {
+		return &orm.AgentV3Summary{Content: "LEGACY_SUMMARY"}, nil
+	}))
 	require.NoError(t, orm.AgentV3AppendTurnPair(t.Context(), scope, orm.AgentV3Turn{Role: "user", Content: "LEGACY_USER"}, orm.AgentV3Turn{Role: "assistant", Content: "LEGACY_ASSISTANT"}, 12, time.Hour))
 	first := f.chat(t, cfg, sessionMessage(10, 7, 0, "REAL_USER"), nil)
 	root := f.node(t, first)
@@ -421,7 +423,7 @@ func TestAgentV3SessionFallbackRootIncludesLegacyBaselineAndFreshMemory(t *testi
 	require.Contains(t, replySessionSchemaText(sessionRecordMessages(capture.Delta)), "REAL_USER")
 	newID := seedSessionMemory(t, scope, "食堂", "餐饮时间", "NEW_MEMORY")
 	// A session hit must bypass every old summary/raw-turn read, even if those keys are broken.
-	keys, err := f.client.Keys(t.Context(), "*:hot:raw_turns").Result()
+	keys, err := f.client.Keys(t.Context(), "*:turns").Result()
 	require.NoError(t, err)
 	require.Len(t, keys, 1)
 	require.NoError(t, f.client.Del(t.Context(), keys[0]).Err())
@@ -463,7 +465,9 @@ func TestAgentV3SessionBadArchiveFallsBackWithoutParent(t *testing.T) {
 	require.NotEmpty(t, archivePath)
 	require.NoError(t, os.WriteFile(archivePath, []byte("bad JSONL\n"), 0600))
 	scope := orm.AgentV3Scope{Bot: f.scope().Bot, Platform: agentV3Platform, ChatID: -100}
-	require.NoError(t, orm.AgentV3SetSummary(t.Context(), scope, orm.AgentV3Summary{Content: "FALLBACK_SUMMARY"}, time.Hour))
+	require.NoError(t, orm.AgentV3UpdateSummary(t.Context(), scope, 80, time.Hour, func([]orm.AgentV3Turn, *orm.AgentV3Summary) (*orm.AgentV3Summary, error) {
+		return &orm.AgentV3Summary{Content: "FALLBACK_SUMMARY"}, nil
+	}))
 	second := f.chat(t, cfg, sessionMessage(20, 7, 60, "SECOND_INPUT"), nil)
 	newRoot := f.node(t, second)
 	require.Nil(t, newRoot.Parent)

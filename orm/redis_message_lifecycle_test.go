@@ -171,3 +171,27 @@ func TestBotLifecycleFinalUpdatesActiveAncestorReferencesWithoutAnotherAppend(t 
 	require.NoError(t, err)
 	require.Nil(t, state)
 }
+
+func TestBotLifecycleSurvivesVolatileLRUEvictionOfStreamHash(t *testing.T) {
+	mini := setupMessageCacheRedis(t)
+	ancestor := lifecycleTestMessage(1)
+	require.NoError(t, StoreBotMessageLifecycle(ancestor, 99, false))
+	require.NoError(t, PushMessageToStream(ancestor))
+	child := lifecycleTestMessage(2)
+	child.ReplyTo = ancestor
+	require.NoError(t, StoreBotMessageLifecycle(child, 99, false))
+	require.NoError(t, PushMessageToStream(child))
+
+	// Simulate volatile-lru eviction of the stream hash while refs/stream remain.
+	mini.Del(wrapKeyWithChat("message_bot_lifecycle_stream", -100))
+
+	// updateHeld path during final store must not fail in Lua.
+	child.Text = "final after eviction"
+	require.NoError(t, StoreBotMessageLifecycle(child, 99, true))
+
+	// Evict stream hash again and trigger stream trimming (release path).
+	mini.Del(wrapKeyWithChat("message_bot_lifecycle_stream", -100))
+	for id := 3; id <= int(messageStreamMaxLen)+3; id++ {
+		require.NoError(t, PushMessageToStream(&tb.Message{ID: id, Chat: ancestor.Chat, Sender: &tb.User{ID: 7}}))
+	}
+}

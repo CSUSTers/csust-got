@@ -8,6 +8,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+	"unicode/utf8"
 
 	"csust-got/agent/session"
 	"csust-got/config"
@@ -19,6 +20,7 @@ import (
 
 const (
 	agentV3SessionCompactQueueSize      = 16
+	agentV3SessionCompactWorkers        = 3
 	agentV3SessionCompactTimeout        = 3 * time.Minute
 	agentV3SessionCompactMessageChars   = 8000
 	agentV3SessionCompactTranscriptRune = 400000
@@ -44,16 +46,18 @@ type agentV3SessionCompactJob struct {
 // It never rewrites existing nodes; the new root is a one-time prompt-cache miss whose
 // message mappings take over from the compacted node.
 type agentV3SessionCompactor struct {
-	service  *session.Service
-	cfg      config.AgentV3SessionCompactConfig
-	newModel func(context.Context, *config.Model) (model.ToolCallingChatModel, error)
-	jobs     chan agentV3SessionCompactJob
-	mu       sync.Mutex
-	queued   map[string]struct{}
-	ctx      context.Context
-	cancel   context.CancelFunc
-	done     chan struct{}
-	pending  atomic.Int64
+	service     *session.Service
+	cfg         config.AgentV3SessionCompactConfig
+	newModel    func(context.Context, *config.Model) (model.ToolCallingChatModel, error)
+	jobs        chan agentV3SessionCompactJob
+	estimateSem chan struct{}
+	mu          sync.Mutex
+	closed      bool
+	queued      map[string]struct{}
+	ctx         context.Context
+	cancel      context.CancelFunc
+	wg          sync.WaitGroup
+	pending     atomic.Int64
 	// scheduled, compacted, and skipped are observability counters.
 	scheduled atomic.Int64
 	compacted atomic.Int64
@@ -65,18 +69,33 @@ func newAgentV3SessionCompactor(ctx context.Context, service *session.Service, c
 		return nil
 	}
 	ctx, cancel := context.WithCancel(ctx)
-	c := &agentV3SessionCompactor{service: service, cfg: cfg, newModel: buildModel, jobs: make(chan agentV3SessionCompactJob, agentV3SessionCompactQueueSize), queued: map[string]struct{}{}, ctx: ctx, cancel: cancel, done: make(chan struct{})}
-	go c.loop()
+	c := &agentV3SessionCompactor{
+		service:     service,
+		cfg:         cfg,
+		newModel:    buildModel,
+		jobs:        make(chan agentV3SessionCompactJob, agentV3SessionCompactQueueSize),
+		estimateSem: make(chan struct{}, agentV3SessionCompactWorkers*2),
+		queued:      map[string]struct{}{},
+		ctx:         ctx,
+		cancel:      cancel,
+	}
+	c.wg.Add(agentV3SessionCompactWorkers)
+	for range agentV3SessionCompactWorkers {
+		go c.loop()
+	}
 	return c
 }
 
 func (c *agentV3SessionCompactor) close() {
+	c.mu.Lock()
+	c.closed = true
+	c.mu.Unlock()
 	c.cancel()
-	<-c.done
+	c.wg.Wait()
 }
 
 func (c *agentV3SessionCompactor) loop() {
-	defer close(c.done)
+	defer c.wg.Done()
 	for {
 		select {
 		case <-c.ctx.Done():
@@ -95,6 +114,9 @@ func (c *agentV3SessionCompactor) loop() {
 func (c *agentV3SessionCompactor) enqueue(job agentV3SessionCompactJob) bool {
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	if c.closed {
+		return false
+	}
 	if _, ok := c.queued[job.node.Ref.DAGID]; ok {
 		return false
 	}
@@ -110,8 +132,8 @@ func (c *agentV3SessionCompactor) enqueue(job agentV3SessionCompactJob) bool {
 	}
 }
 
-// scheduleAgentV3SessionCompaction estimates the next replay of the committed node and
-// enqueues a compaction job when it exceeds the configured threshold.
+// scheduleAgentV3SessionCompaction runs token estimation asynchronously off the foreground
+// handler and enqueues a compaction job when the next replay exceeds the threshold.
 func scheduleAgentV3SessionCompaction(tc *TurnContext, node session.Node, input []*schema.Message) {
 	s := agentSessionService.Load()
 	if s == nil || s.compactor == nil || tc == nil || tc.Config == nil || tc.Session == nil || config.BotConfig == nil || config.BotConfig.AgentV3 == nil {
@@ -121,22 +143,49 @@ func scheduleAgentV3SessionCompaction(tc *TurnContext, node session.Node, input 
 	if !ok {
 		return
 	}
+	c := s.compactor
 	cc := val.(*CompiledAgent)
 	limit := tc.Config.EffectiveSessionTokenLimit(config.BotConfig.AgentV3.Session)
-	threshold := s.compactor.cfg.Threshold(limit)
-	ctx, cancel := context.WithTimeout(context.Background(), agentV3SessionCommitTimeout)
-	defer cancel()
-	estimate, err := cc.Agent.estimateSessionContext(ctx, input, threshold)
-	if err != nil {
-		zap.L().Debug("agentv3: session compaction estimate unknown; skipping", zap.String("agent", tc.Config.Name), zap.Int64("chat_id", tc.ChatID), zap.Error(err))
+	threshold := c.cfg.Threshold(limit)
+	scope := tc.Session.scope
+	sessionID := tc.SessionID
+	agentCfg := tc.Config
+	chatID := tc.ChatID
+
+	c.mu.Lock()
+	if c.closed {
+		c.mu.Unlock()
 		return
 	}
-	if estimate.Tokens <= threshold && !estimate.Capped {
-		return
-	}
-	if s.compactor.enqueue(agentV3SessionCompactJob{scope: tc.Session.scope, node: node, sessionID: tc.SessionID, agent: tc.Config, tokens: estimate.Tokens}) {
-		zap.L().Debug("agentv3: session compaction scheduled", zap.String("agent", tc.Config.Name), zap.Int64("chat_id", tc.ChatID), zap.String("dag_id", node.Ref.DAGID), zap.String("node_id", node.Ref.NodeID), zap.Int64("estimated_tokens", estimate.Tokens), zap.Int64("threshold_tokens", threshold))
-	}
+	c.wg.Add(1)
+	c.pending.Add(1)
+	c.mu.Unlock()
+
+	go func() {
+		defer func() {
+			c.pending.Add(-1)
+			c.wg.Done()
+		}()
+		select {
+		case c.estimateSem <- struct{}{}:
+			defer func() { <-c.estimateSem }()
+		case <-c.ctx.Done():
+			return
+		}
+		ctx, cancel := context.WithTimeout(c.ctx, agentV3SessionCommitTimeout)
+		defer cancel()
+		estimate, err := cc.Agent.estimateSessionContext(ctx, input, threshold)
+		if err != nil {
+			zap.L().Debug("agentv3: session compaction estimate unknown; skipping", zap.String("agent", agentCfg.Name), zap.Int64("chat_id", chatID), zap.Error(err))
+			return
+		}
+		if estimate.Tokens <= threshold && !estimate.Capped {
+			return
+		}
+		if c.enqueue(agentV3SessionCompactJob{scope: scope, node: node, sessionID: sessionID, agent: agentCfg, tokens: estimate.Tokens}) {
+			zap.L().Debug("agentv3: session compaction scheduled", zap.String("agent", agentCfg.Name), zap.Int64("chat_id", chatID), zap.String("dag_id", node.Ref.DAGID), zap.String("node_id", node.Ref.NodeID), zap.Int64("estimated_tokens", estimate.Tokens), zap.Int64("threshold_tokens", threshold))
+		}
+	}()
 }
 
 func (c *agentV3SessionCompactor) run(job agentV3SessionCompactJob) {
@@ -246,18 +295,21 @@ func summarizeAgentV3SessionHistory(ctx context.Context, mdl model.ToolCallingCh
 // entries and dropping the oldest ones when the whole transcript would be excessive.
 func renderAgentV3SessionTranscript(history []*schema.Message) string {
 	entries := make([]string, 0, len(history))
+	lengths := make([]int, 0, len(history))
 	total := 0
 	for _, message := range history {
 		entry := renderAgentV3SessionTranscriptMessage(message)
 		if entry == "" {
 			continue
 		}
+		n := utf8.RuneCountInString(entry)
 		entries = append(entries, entry)
-		total += len([]rune(entry))
+		lengths = append(lengths, n)
+		total += n
 	}
 	dropped := 0
 	for dropped < len(entries)-1 && total > agentV3SessionCompactTranscriptRune {
-		total -= len([]rune(entries[dropped]))
+		total -= lengths[dropped]
 		dropped++
 	}
 	var b strings.Builder
@@ -313,10 +365,10 @@ func renderAgentV3SessionTranscriptMessage(message *schema.Message) string {
 }
 
 func truncateAgentV3SessionTranscript(text string, limit int) string {
-	runes := []rune(text)
-	if len(runes) <= limit {
+	if len(text) <= limit || utf8.RuneCountInString(text) <= limit {
 		return text
 	}
+	runes := []rune(text)
 	head := limit / 2
 	tail := limit - head
 	return string(runes[:head]) + fmt.Sprintf("\n[... %d characters truncated ...]\n", len(runes)-limit) + string(runes[len(runes)-tail:])
