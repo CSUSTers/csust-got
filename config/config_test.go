@@ -484,3 +484,35 @@ func TestRuntimeEnvCustomInheritedMergeDoesNotFallBackToBase(t *testing.T) {
 	require.NotContains(t, errRuntimeEnvConfigState.Error(), "synthetic-secret")
 	require.PanicsWithValue(t, "invalid agent_v3 runtime env", checkConfig)
 }
+
+func TestMissingConfigYAMLUsesCustomAndEnv(t *testing.T) {
+	_, _, configFile := setupCustomConfigTest(t)
+	customFile := filepath.Join(filepath.Dir(configFile), "custom.yaml")
+	require.NoError(t, os.WriteFile(customFile, []byte("white_list:\n  enabled: true\n  chats: [-1001234567890]\n"), 0o644))
+
+	t.Setenv("BOT_ENVONLY_TOKEN", "env-token")
+	t.Setenv("BOT_ENVONLY_REDIS_ADDR", "redis:6379")
+
+	require.NotPanics(t, func() { InitConfig(configFile, "BOT_ENVONLY") })
+	require.Equal(t, "env-token", BotConfig.Token)
+	require.Equal(t, "redis:6379", BotConfig.RedisConfig.RedisAddr)
+	require.Equal(t, []int64{-1001234567890}, BotConfig.WhiteListConfig.Chats)
+}
+
+func TestGetVoiceCheckAllowsOwnMeiliHost(t *testing.T) {
+	_, _, _ = setupCustomConfigTest(t)
+	BotConfig = NewBotConfig()
+	BotConfig.GetVoiceConfig = &GetVoiceConfig{
+		Enable: true,
+		Meili:  &MeiliSearch{Host: "http://voice-meili:7700"},
+	}
+	require.NotPanics(t, BotConfig.GetVoiceConfig.checkConfig)
+
+	BotConfig.GetVoiceConfig.Meili = nil
+	require.Panics(t, BotConfig.GetVoiceConfig.checkConfig)
+}
+
+func TestAgentTriggerValidateRejectsInvalidRegex(t *testing.T) {
+	tr := &AgentTrigger{Regex: "[unclosed"}
+	require.ErrorIs(t, tr.Validate(), errAgentTriggerRegexInvalid)
+}

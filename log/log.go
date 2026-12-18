@@ -23,9 +23,21 @@ const (
 )
 
 var (
-	logger      *zap.Logger
+	logger      = newBootstrapLogger()
 	closeLogger = func() error { return nil }
 )
+
+func newBootstrapLogger() *zap.Logger {
+	cfg := prodConfig()
+	core := zapcore.NewCore(zapcore.NewJSONEncoder(cfg.EncoderConfig), stderrSyncer{}, zapcore.InfoLevel)
+	return zap.New(core, zap.ErrorOutput(stderrSyncer{}), zap.AddCaller(), zap.AddCallerSkip(1))
+}
+
+// InitBootstrapLogger installs a stderr zap logger before InitConfig so early warnings and panics are visible.
+func InitBootstrapLogger() {
+	logger = newBootstrapLogger()
+	zap.ReplaceGlobals(logger)
+}
 
 // InitLogger init logger.
 func InitLogger() {
@@ -39,7 +51,7 @@ func NewLogger() (*zap.Logger, func() error) {
 	// create log dir if not exists
 	if config.BotConfig.LogFileDir != "" {
 		if err := os.MkdirAll(config.BotConfig.LogFileDir, 0755); err != nil {
-			zap.L().Fatal("Create log dir failed", zap.Error(err))
+			newBootstrapLogger().Fatal("Create log dir failed", zap.Error(err))
 		}
 	}
 	if config.BotConfig.DebugMode {

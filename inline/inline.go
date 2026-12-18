@@ -71,9 +71,16 @@ func writeAll(buf, translatedBuf *bytes.Buffer, exs []*urlx.Extra) (bool, error)
 			translatedBuf.WriteString(e.Text)
 			continue
 		}
+		bufStart := buf.Len()
+		translatedStart := translatedBuf.Len()
 		ok, err := writeUrl(buf, translatedBuf, e)
 		if err != nil {
-			return false, err
+			log.Warn("inline process url failed, keeping original", zap.String("url", e.Text), zap.Error(err))
+			buf.Truncate(bufStart)
+			translatedBuf.Truncate(translatedStart)
+			buf.WriteString(e.Text)
+			translatedBuf.WriteString(e.Text)
+			continue
 		}
 		translated = translated || ok
 	}

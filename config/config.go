@@ -28,7 +28,6 @@ var (
 
 	noTokenMsg = "bot token is not set! Please set config file config.yaml or env BOT_TOKEN!"
 	noRedisMsg = "redis address is not set! Please set config file config.yaml or env BOT_REDIS_ADDR!"
-	noMeiliMsg = "meili configuration is not set! Please set config file config.yaml!"
 )
 
 // interface for module config
@@ -77,7 +76,6 @@ type Config struct {
 	URL          string
 	Token        string
 	Proxy        string
-	Listen       string
 	DebugMode    bool
 	SkipDuration int64
 	LogFileDir   string
@@ -110,33 +108,19 @@ func GetBot() *Bot {
 func InitViper(configFile, envPrefix string) {
 	runtimeEnvConfig = nil
 	errRuntimeEnvConfigState = nil
-	if configFile != "" {
-		baseEnv, err := readRuntimeEnvFile(configFile)
-		if err != nil {
-			errRuntimeEnvConfigState = err
-		}
-		mergeRuntimeEnvEntries(baseEnv)
-		if err := checkRuntimeEnvLookups(runtimeEnvConfig); err != nil {
-			errRuntimeEnvConfigState = err
-		}
-		viper.SetConfigFile(configFile)
-		if err := viper.ReadInConfig(); err != nil {
-			if len(baseEnv) > 0 && errRuntimeEnvConfigState == nil {
-				errRuntimeEnvConfigState = errRuntimeEnvLoad
-			}
-			if errRuntimeEnvConfigState != nil {
-				zap.L().Warn("an error was produced when reading config!", zap.String("configFile", configFile), zap.Error(errRuntimeEnvConfigState))
-			} else {
-				zap.L().Warn("an error was produced when reading config!", zap.String("configFile", configFile), zap.Error(err))
-			}
-			return
-		}
-		mergeCustomViperConfig(configFile)
-	}
+
 	viper.SetEnvPrefix(envPrefix)
 	viper.SetEnvKeyReplacer(strings.NewReplacer(".", "_"))
 	viper.AllowEmptyEnv(true)
 	viper.AutomaticEnv()
+
+	noTokenMsg = fmt.Sprintf("bot token is not set! Please set config file %s or env %s_TOKEN!", configFile, envPrefix)
+	noRedisMsg = fmt.Sprintf("redis address is not set! Please set config file %s or env %s_REDIS_ADDR!", configFile, envPrefix)
+
+	if configFile != "" {
+		loadBaseConfigFile(configFile)
+		mergeCustomViperConfig(configFile)
+	}
 	if errRuntimeEnvConfigState == nil {
 		for name := range runtimeEnvConfig {
 			lookup := "AGENT_V3_RUNTIME_ENV_" + strings.ToUpper(name)
@@ -148,9 +132,33 @@ func InitViper(configFile, envPrefix string) {
 			}
 		}
 	}
+}
 
-	noTokenMsg = fmt.Sprintf("bot token is not set! Please set config file %s or env %s_TOKEN!", configFile, envPrefix)
-	noRedisMsg = fmt.Sprintf("redis address is not set! Please set config file %s or env %s_REDIS_ADDR!", configFile, envPrefix)
+func loadBaseConfigFile(configFile string) {
+	baseEnv, err := readRuntimeEnvFile(configFile)
+	if errors.Is(err, os.ErrNotExist) {
+		zap.L().Warn("config file not found, continuing with custom config and environment variables",
+			zap.String("configFile", configFile), zap.Error(err))
+		return
+	}
+	if err != nil {
+		errRuntimeEnvConfigState = err
+	}
+	mergeRuntimeEnvEntries(baseEnv)
+	if err := checkRuntimeEnvLookups(runtimeEnvConfig); err != nil {
+		errRuntimeEnvConfigState = err
+	}
+	viper.SetConfigFile(configFile)
+	if err := viper.ReadInConfig(); err != nil {
+		if len(baseEnv) > 0 && errRuntimeEnvConfigState == nil {
+			errRuntimeEnvConfigState = errRuntimeEnvLoad
+		}
+		if errRuntimeEnvConfigState != nil {
+			zap.L().Warn("an error was produced when reading config!", zap.String("configFile", configFile), zap.Error(errRuntimeEnvConfigState))
+		} else {
+			zap.L().Warn("an error was produced when reading config!", zap.String("configFile", configFile), zap.Error(err))
+		}
+	}
 }
 
 func mergeCustomViperConfig(configFile string) {
@@ -214,6 +222,9 @@ func checkRuntimeEnvLookups(entries map[string]string) error {
 func readRuntimeEnvFile(path string) (map[string]string, error) {
 	data, err := os.ReadFile(path)
 	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil, err
+		}
 		return nil, errRuntimeEnvLoad
 	}
 	return parseRuntimeEnvYAML(data)
@@ -288,7 +299,6 @@ func readConfig() {
 	BotConfig.URL = viper.GetString("url")
 	BotConfig.Token = viper.GetString("token")
 	BotConfig.Proxy = viper.GetString("proxy")
-	BotConfig.Listen = viper.GetString("listen")
 	BotConfig.SkipDuration = viper.GetInt64("skip_duration")
 	BotConfig.LogFileDir = viper.GetString("log_file_dir")
 	BotConfig.LogConfig.readConfig()

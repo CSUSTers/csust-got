@@ -382,3 +382,50 @@ func TestMediaEventHandlersAndTriggerFiltering(t *testing.T) {
 		require.Equal(t, before, regexCalls)
 	})
 }
+
+func TestBlockMiddlewareHonorsEnabledFlag(t *testing.T) {
+	originalConfig := config.BotConfig
+	t.Cleanup(func() { config.BotConfig = originalConfig })
+
+	config.BotConfig = config.NewBotConfig()
+	config.BotConfig.BlockListConfig.Chats = []int64{-100}
+	config.BotConfig.BlockListConfig.Enabled = false
+
+	called := false
+	mw := blockMiddleware(func(Context) error {
+		called = true
+		return nil
+	})
+	require.NoError(t, mw(&mainTestContext{chat: &Chat{ID: -100, Title: "grp"}}))
+	require.True(t, called)
+
+	config.BotConfig.BlockListConfig.Enabled = true
+	called = false
+	require.NoError(t, mw(&mainTestContext{chat: &Chat{ID: -100, Title: "grp"}}))
+	require.False(t, called)
+}
+
+func TestEscapeCodeBlockAndNilAgentGuards(t *testing.T) {
+	require.Equal(t, `{"a":"\\\`+"`"+`"}`, escapeCodeBlock(`{"a":"\`+"`"+`"}`))
+
+	originalConfig := config.BotConfig
+	originalRegexHandlers := regexHandlers
+	t.Cleanup(func() {
+		config.BotConfig = originalConfig
+		regexHandlers = originalRegexHandlers
+	})
+
+	config.BotConfig = config.NewBotConfig()
+	*config.BotConfig.Agents = config.AgentV3Configs{
+		nil,
+		{Name: "a", Trigger: []*config.AgentTrigger{nil, {Regex: "[invalid"}}},
+	}
+	regexHandlers = nil
+	bot, err := NewBot(Settings{Token: "test-token", Offline: true, Synchronous: true})
+	require.NoError(t, err)
+	require.NotPanics(t, func() {
+		registerAgentConfigHandler(bot)
+		initAgentRegexHandlers(*config.BotConfig.Agents)
+	})
+	require.Empty(t, regexHandlers)
+}

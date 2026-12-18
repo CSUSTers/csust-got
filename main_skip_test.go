@@ -52,6 +52,7 @@ func TestSkipMiddlewareUsesEditTimeForEditedUpdates(t *testing.T) {
 		{name: "expired edit skipped", skipSec: 60, update: Update{EditedMessage: &Message{Unixtime: old, LastEdit: old + 1}}, wantNext: false},
 		{name: "edit without edit date uses message time", skipSec: 60, update: Update{EditedMessage: &Message{Unixtime: old}}, wantNext: false},
 		{name: "skip disabled passes expired", skipSec: 0, update: Update{Message: &Message{Unixtime: old}}, wantNext: true},
+		{name: "non-message and non-query skipped", skipSec: 60, update: Update{ID: 99}, wantNext: false},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {

@@ -14,12 +14,14 @@ import (
 	"iter"
 	"math"
 	"math/rand/v2"
+	"net/http"
 	"net/url"
 	"os"
 	"reflect"
 	"regexp"
 	"slices"
 	"strings"
+	"time"
 
 	"github.com/go-viper/mapstructure/v2"
 	"github.com/meilisearch/meilisearch-go"
@@ -154,6 +156,7 @@ func InitGetVoice() error {
 				}()
 
 				var it iter.Seq[*VoiceChip]
+				var scanErr error
 				switch t {
 				case "json":
 					datas := []*VoiceChip{}
@@ -168,24 +171,23 @@ func InitGetVoice() error {
 					r := bufio.NewScanner(fd)
 					it = func(yield func(*VoiceChip) bool) {
 						for r.Scan() {
-							if r.Err() != nil {
-								log.Error("fail to read file", zap.String("file", file), zap.Error(r.Err()))
+							s := strings.TrimSpace(r.Text())
+							if s == "" {
+								continue
+							}
+							v := &VoiceChip{}
+							if err := json.Unmarshal([]byte(s), v); err != nil {
+								log.Error("fail to decode json line", zap.String("s", s), zap.Error(err))
+								scanErr = err
 								return
 							}
-
-							s := r.Text()
-							s = strings.TrimSpace(s)
-							if s != "" {
-								v := &VoiceChip{}
-								err := json.Unmarshal([]byte(s), v)
-								if err != nil {
-									log.Error("fail to decode json line", zap.String("s", s), zap.Error(err))
-									return
-								}
-								if !yield(v) {
-									return
-								}
+							if !yield(v) {
+								return
 							}
+						}
+						if err := r.Err(); err != nil {
+							log.Error("fail to read file", zap.String("file", file), zap.Error(err))
+							scanErr = err
 						}
 					}
 				default:
@@ -193,7 +195,7 @@ func InitGetVoice() error {
 					return fmt.Errorf("not support type: %s", t)
 				}
 				n.VoiceDb = NewVoiceDb(it)
-				return nil
+				return scanErr
 			}()
 
 			if err != nil {
@@ -210,19 +212,26 @@ func InitGetVoice() error {
 	return nil
 }
 
+const getVoiceHTTPTimeout = 15 * time.Second
+
 func getMeilisearchClient(c *config.MeiliSearch) meilisearch.ServiceManager {
-	if c == nil {
-		c = &config.MeiliSearch{
-			Host:   config.BotConfig.MeiliConfig.HostAddr,
-			ApiKey: config.BotConfig.MeiliConfig.ApiKey,
+	host, apiKey := "", ""
+	if c != nil {
+		host, apiKey = c.Host, c.ApiKey
+	}
+	if host == "" && config.BotConfig != nil && config.BotConfig.MeiliConfig != nil {
+		host = config.BotConfig.MeiliConfig.HostAddr
+		if apiKey == "" {
+			apiKey = config.BotConfig.MeiliConfig.ApiKey
 		}
 	}
-	opts := []meilisearch.Option{}
-	if c.ApiKey != "" {
-		opts = append(opts, meilisearch.WithAPIKey(c.ApiKey))
+	opts := []meilisearch.Option{
+		meilisearch.WithCustomClient(&http.Client{Timeout: getVoiceHTTPTimeout}),
 	}
-	client := meilisearch.New(c.Host, opts...)
-	return client
+	if apiKey != "" {
+		opts = append(opts, meilisearch.WithAPIKey(apiKey))
+	}
+	return meilisearch.New(host, opts...)
 }
 
 func setSearchRequestHitsPerPage(searchOpt *meilisearch.SearchRequest, hitsPerPage int64) {
@@ -243,9 +252,17 @@ var (
 )
 
 var (
-	voiceQueryArgPatt = regexp.MustCompile(`(?i)^(?:\s*(?P<arg>\S+=(?:[^"'\s]\S*|\".*\"|\'.*\'))\s*)`)
-	idChars           = append(lo.NumbersCharset, []rune("abcde")...)
+	voiceQueryArgPatt = regexp.MustCompile(`(?i)^(?:\s*(?P<arg>\S+=(?:[^"'\s]\S*|"[^"]*"|'[^']*'))\s*)`)
+	idChars           = []rune("0123456789abcdef")
 )
+
+func buildVoiceRandomPrefixFilter(baseFilter, prefix string) string {
+	idFilter := "id STARTS WITH '" + prefix + "'"
+	if baseFilter != "" {
+		return "(" + baseFilter + ") AND (" + idFilter + ")"
+	}
+	return idFilter
+}
 
 func escapeMeiliFilterValue(s string) string {
 	s = strings.ReplaceAll(s, `\`, `\\`)
@@ -307,16 +324,11 @@ func getVoiceMeta(indexName string, query *GetVoiceQuery) (ret *GetVoiceResult, 
 			idx := getVoiceClient.Index(index.IndexUid)
 			ret = &GetVoiceResult{}
 
-			filterTempl := "id STARTS WITH '%s'"
-			if searchOpt.Filter != "" {
-				filterTempl = fmt.Sprintf("(%s) AND (%s)", searchOpt.Filter, filterTempl)
-			}
-
 			var resp *meilisearch.SearchResponse
 			for range 64 {
 				prefix := lo.RandomString(2, idChars)
 
-				searchOpt.Filter = fmt.Sprintf(filterTempl, prefix)
+				searchOpt.Filter = buildVoiceRandomPrefixFilter(filter, prefix)
 
 				searchOpt.Limit = 2000
 				setSearchRequestHitsPerPage(searchOpt, 1)
@@ -394,7 +406,7 @@ func getVoiceMeta(indexName string, query *GetVoiceQuery) (ret *GetVoiceResult, 
 				return 0
 			}
 		})
-		if len(res[0]) > 0 {
+		if len(res) > 0 && len(res[0]) > 0 {
 			ret = res[0][rand.IntN(len(res[0]))]
 		}
 	}
@@ -562,7 +574,7 @@ func handleVoiceError(ctx tb.Context, err error, indexName string) error {
 
 	var gameTag string
 	if gameName != "" {
-		gameTag = "#" + strings.ReplaceAll(gameName, " ", "_") + " "
+		gameTag = "#" + html.EscapeString(strings.ReplaceAll(gameName, " ", "_")) + " "
 	}
 	errorCaption := fmt.Sprintf("%s%s\n<blockquote expandable>…异常…</blockquote>\n%s",
 		gameTag, "#异常", errorMsg)

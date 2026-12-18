@@ -14,7 +14,7 @@ import (
 	"image/png"
 	"io"
 	"os"
-	"path"
+	"path/filepath"
 	"regexp"
 	"runtime"
 	"slices"
@@ -41,8 +41,24 @@ import (
 	"csust-got/util/ffconv"
 )
 
-// var illegalFilenameChars = []string{"\\", "/", ":", "*", "?", "\"", "'", "<", ">", "|", "\t", "\n", "\r", "\u0000", "\ufffd"}
-var illegalFilenameCharsPatt = regexp.MustCompile(`[\\/:*?"'<>|\t\n\r\x00\x{fffd}]+`)
+const (
+	defaultStickerStem = "sticker"
+	singleVideoTimeout = 30 * time.Second
+	packVideoTimeout   = 120 * time.Second
+)
+
+var (
+	illegalFilenameCharsPatt = regexp.MustCompile(`[\\/:*?"'<>|\t\n\r\x00\x{fffd}]+`)
+
+	allowedAllFormats     = []string{"", "webp", "jpg", "jpeg", "png", "apng", "mp4", "gif", "webm"}
+	allowedVideoFormats   = []string{"", "mp4", "gif", "webm", "webp", "png", "apng"}
+	allowedStickerFormats = []string{"", "webp", "jpg", "jpeg", "png", "gif"}
+	allowedPackFormats    = []string{"", "zip"}
+
+	errUnknownStickerFormat   = errors.New("unknown target image format")
+	errUnsupportedVideoFormat = errors.New("unsupported target video format")
+	errInvalidStickerPath     = errors.New("invalid sticker output path")
+)
 
 func replaceIllegalFilenameChars(s string, replacer func(in string) string) string {
 	if illegalFilenameCharsPatt.FindStringIndex(s) == nil {
@@ -55,9 +71,42 @@ func replaceIllegalFilenameChars(s string, replacer func(in string) string) stri
 }
 
 func replaceIllegalFilenameCharsWithString(s string, r string) string {
-	return replaceIllegalFilenameChars(s, func(in string) string {
+	return replaceIllegalFilenameChars(s, func(string) string {
 		return r
 	})
+}
+
+func sanitizeFilenameStem(name, fallback string) string {
+	stem := strings.TrimSpace(replaceIllegalFilenameCharsWithString(name, "_"))
+	stem = strings.Trim(stem, ". ")
+	if stem == "" {
+		return fallback
+	}
+	return stem
+}
+
+func safeJoinTempDir(tempDir, name string) (string, error) {
+	if name == "" || strings.ContainsAny(name, `/\`) {
+		return "", errInvalidStickerPath
+	}
+	base := filepath.Base(name)
+	if base != name || base == "." || base == ".." {
+		return "", errInvalidStickerPath
+	}
+	joined := filepath.Join(tempDir, base)
+	rel, err := filepath.Rel(tempDir, joined)
+	if err != nil || rel == "." || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) || filepath.IsAbs(rel) {
+		return "", errInvalidStickerPath
+	}
+	return joined, nil
+}
+
+func isAllowedVideoFormat(format string) bool {
+	return slices.Contains(allowedVideoFormats, strings.ToLower(format))
+}
+
+func isAllowedStickerFormat(format string) bool {
+	return slices.Contains(allowedStickerFormats, strings.ToLower(format))
 }
 
 type stickerOpts struct {
@@ -66,9 +115,7 @@ type stickerOpts struct {
 	Vf     string `json:"videoformat"`
 	Sf     string `json:"stickerformat"`
 
-	// pack format
-	pf string
-
+	pf      string
 	nocache bool
 }
 
@@ -81,57 +128,45 @@ func defaultOpts() stickerOpts {
 
 func defaultOptsWithConfig(m map[string]string) stickerOpts {
 	o := defaultOpts()
-	o = o.merge(m, false)
-	return o
+	return o.merge(m, false)
 }
 
 // nolint: gocritic
 func (o stickerOpts) merge(m map[string]string, final bool) stickerOpts {
-	if final {
-		sets := make(map[string]struct{}, len(m))
-		for k := range m {
-			ok, kk, _ := normalizeParams(k, "")
-			if ok {
-				sets[kk] = struct{}{}
-			}
+	normalized := make(map[string]string, len(m))
+	for k, v := range m {
+		if ok, nk, nv := normalizeParams(k, v); ok {
+			normalized[nk] = nv
 		}
+	}
 
-		if _, ok := sets["format"]; ok {
-			if _, ok = sets["videoformat"]; !ok {
+	if final {
+		if _, ok := normalized["format"]; ok {
+			if _, ok = normalized["videoformat"]; !ok {
 				o.Vf = ""
 			}
-
-			if _, ok = sets["stickerformat"]; !ok {
+			if _, ok = normalized["stickerformat"]; !ok {
 				o.Sf = ""
 			}
 		}
 	}
 
-	for k, v := range m {
-		k = strings.ToLower(k)
+	for k, v := range normalized {
 		switch k {
-		case "format", "f":
+		case "format":
 			o.Format = v
-		case "!pack", "!p", "nopack", "pack!", "p!":
-			v = "false"
-			fallthrough
-		case "pack", "p":
-			if v == "false" {
-				o.Pack = false
-			} else {
-				o.Pack = true
-			}
-		case "vf", "videoformat":
+		case "pack":
+			o.Pack = v != "false"
+		case "videoformat":
 			o.Vf = v
-		case "sf", "stickerformat":
+		case "stickerformat":
 			o.Sf = v
-		case "pf", "packformat":
+		case "packformat":
 			o.pf = v
 		case "nocache":
-			if strings.ToLower(v) == "false" {
+			if v == "false" {
 				o.nocache = false
 			} else if final {
-				// only final can do
 				o.nocache = true
 			}
 		}
@@ -143,36 +178,42 @@ func (o stickerOpts) merge(m map[string]string, final bool) stickerOpts {
 // VideoFormat will return video format
 func (o stickerOpts) VideoFormat() string {
 	if o.Vf != "" {
-		return o.Vf
+		return strings.ToLower(o.Vf)
 	}
-	return o.Format
+	return strings.ToLower(o.Format)
 }
 
 // StickerFormat will return sticker format
 func (o stickerOpts) StickerFormat() string {
 	if o.Sf != "" {
-		return o.Sf
+		return strings.ToLower(o.Sf)
 	}
-	return o.Format
+	return strings.ToLower(o.Format)
 }
 
-// FileExt will return file extension
-func (o stickerOpts) FileExt(video bool) string {
+// FileExt will return file extension for a validated target format
+func (o stickerOpts) FileExt(video bool) (string, error) {
 	if video {
 		f := o.VideoFormat()
+		if !isAllowedVideoFormat(f) {
+			return "", fmt.Errorf("%w: %s", errUnsupportedVideoFormat, f)
+		}
 		if f == "" {
 			f = "webm"
 		}
-		return "." + f
+		return "." + f, nil
 	}
 	f := o.StickerFormat()
+	if !isAllowedStickerFormat(f) {
+		return "", fmt.Errorf("%w: %s", errUnknownStickerFormat, f)
+	}
 	switch f {
 	case "":
 		f = "webp"
 	case "jpg", "jpeg":
 		f = "jpg"
 	}
-	return "." + f
+	return "." + f, nil
 }
 
 // NotConvert will return true if the sticker is not convert
@@ -182,14 +223,54 @@ func (o stickerOpts) NotConvert(s *tb.Sticker) bool {
 		case "", "webm":
 			return true
 		}
-	} else {
-		switch o.StickerFormat() {
-		case "", "webp":
-			return true
-		}
+		return false
 	}
-
+	switch o.StickerFormat() {
+	case "", "webp":
+		return true
+	}
 	return false
+}
+
+func encodeStaticSticker(w io.Writer, img image.Image, format string) error {
+	switch strings.ToLower(format) {
+	case "jpg", "jpeg":
+		return jpeg.Encode(w, img, &jpeg.Options{Quality: 100})
+	case "png":
+		return png.Encode(w, img)
+	case "gif":
+		return gif.Encode(w, img, &gif.Options{NumColors: 255})
+	default:
+		return fmt.Errorf("%w: %s", errUnknownStickerFormat, format)
+	}
+}
+
+func videoStickerConvSpec(format string) (ffconv.StreamApply, []ffmpeg_go.KwArgs, error) {
+	input := ffconv.NewPipeInputStream("webm")
+	switch strings.ToLower(format) {
+	case "gif":
+		return input.Combine(ffconv.GifPaletteVfStream), []ffmpeg_go.KwArgs{{
+			"loop": "0",
+			"c:v":  "gif",
+			"f":    "gif",
+		}}, nil
+	case "mp4":
+		return input, nil, nil
+	case "png", "apng":
+		return input, []ffmpeg_go.KwArgs{{
+			"plays": "0",
+			"f":     "apng",
+			"c:v":   "apng",
+		}}, nil
+	case "webp":
+		return input, []ffmpeg_go.KwArgs{{
+			"loop": "0",
+			"f":    "webp",
+			"c:v":  "libwebp",
+		}}, nil
+	default:
+		return nil, nil, fmt.Errorf("%w: %s", errUnsupportedVideoFormat, format)
+	}
 }
 
 // GetSticker will download sticker file, and convert to expected format, and send to chat
@@ -202,26 +283,20 @@ func GetSticker(ctx tb.Context) error {
 	} else if replyTo := msg.ReplyTo; replyTo != nil && replyTo.Sticker != nil {
 		sticker = replyTo.Sticker
 	} else {
-		// not found sticker error
 		log.Debug("sticker not found", zap.Any("msg", msg))
-		err := ctx.Reply("please use this command when reply a sticker message, or send a sticker in PM")
-		if err != nil {
-			return err
-		}
-		return nil
+		return ctx.Reply("please use this command when reply a sticker message, or send a sticker in PM")
 	}
 
 	if sticker.Animated {
 		return ctx.Reply("animated sticker is not supported")
-	} else if sticker.PremiumAnimation != nil {
-		// TODO: I dont know how to handle premium animation sticker
+	}
+	if sticker.PremiumAnimation != nil {
 		return ctx.Reply("premium animation sticker is not supported")
 	}
 
 	userID := msg.Sender.ID
 	opt := defaultOpts()
-	userConfig, err := orm.GetIWantConfig(userID)
-	if err == nil {
+	if userConfig, err := orm.GetIWantConfig(userID); err == nil {
 		opt = defaultOptsWithConfig(userConfig)
 	}
 
@@ -229,27 +304,22 @@ func GetSticker(ctx tb.Context) error {
 		o, err := parseOpts(msg.Text)
 		if err != nil {
 			log.Error("parse command error", zap.String("text", msg.Text), zap.Error(err))
-			err1 := ctx.Reply("failed to parse command args")
-			if err1 != nil {
-				return err
-			}
+			_ = ctx.Reply("failed to parse command args")
 			return err
 		}
 		opt = opt.merge(o, true)
 	}
 
 	if !opt.Pack {
-		filename := replaceIllegalFilenameCharsWithString(sticker.SetName, "_")
+		filename := sanitizeFilenameStem(sticker.SetName, defaultStickerStem)
 		emoji := sticker.Emoji
 		if sticker.CustomEmoji != "" {
 			emoji += " " + sticker.CustomEmoji
 		}
 
-		// send video is sticker is video
 		if sticker.Video {
 			return sendVideoSticker(ctx, sticker, filename, emoji, &opt)
 		}
-
 		return sendImageSticker(ctx, sticker, filename, emoji, &opt)
 	}
 	return sendStickerPack(ctx, sticker, &opt)
@@ -257,34 +327,32 @@ func GetSticker(ctx tb.Context) error {
 
 func sendImageSticker(ctx tb.Context, sticker *tb.Sticker, filename string, emoji string, opt *stickerOpts) error {
 	f := opt.StickerFormat()
+	ext, err := opt.FileExt(false)
+	if err != nil {
+		return ctx.Reply("unknown image format")
+	}
 
 	reader, err := ctx.Bot().File(&sticker.File)
 	if err != nil {
 		err1 := ctx.Reply("failed to get sticker file")
 		return errors.Join(err, err1)
 	}
-
-	defer func(reader io.ReadCloser) {
-		err = reader.Close()
-		if err != nil {
-			log.Error("failed to close reader", zap.Error(err))
+	defer func() {
+		if closeErr := reader.Close(); closeErr != nil {
+			log.Error("failed to close reader", zap.Error(closeErr))
 		}
-	}(reader)
+	}()
 
-	// send origin file with `format=[webp]`
-	switch f {
-	case "webp", "":
-		sendFile := &tb.Document{
+	if opt.NotConvert(sticker) {
+		return ctx.Reply(&tb.Document{
 			File:                 tb.FromReader(reader),
-			FileName:             filename + ".webp",
+			FileName:             filename + ext,
 			Thumbnail:            sticker.Thumbnail,
 			Caption:              emoji,
 			DisableTypeDetection: true,
-		}
-		return ctx.Reply(sendFile)
+		})
 	}
 
-	// convert image format to params targeted
 	img, _, err := image.Decode(reader)
 	if err != nil {
 		err1 := ctx.Reply("failed to convert image format")
@@ -292,160 +360,225 @@ func sendImageSticker(ctx tb.Context, sticker *tb.Sticker, filename string, emoj
 	}
 
 	bs := bytes.NewBuffer(nil)
-	f = strings.ToLower(f)
-	switch f {
-	case "jpg", "jpeg":
-		filename += ".jpg"
-		err := jpeg.Encode(bs, img, &jpeg.Options{Quality: 100})
-		if err != nil {
-			err1 := ctx.Reply("failed to convert image format")
-			return errors.Join(err, err1)
+	if err := encodeStaticSticker(bs, img, f); err != nil {
+		if errors.Is(err, errUnknownStickerFormat) {
+			return ctx.Reply("unknown image format")
 		}
-	case "png":
-		filename += ".png"
-		err := png.Encode(bs, img)
-		if err != nil {
-			err1 := ctx.Reply("failed to convert image format")
-			return errors.Join(err, err1)
-		}
-	case "gif":
-		filename += ".gif"
-		err := gif.Encode(bs, img, &gif.Options{NumColors: 255})
-		if err != nil {
-			err1 := ctx.Reply("failed to convert image format")
-			return errors.Join(err, err1)
-		}
-	default:
-		return ctx.Reply("unknown image format")
+		err1 := ctx.Reply("failed to convert image format")
+		return errors.Join(err, err1)
 	}
 
-	sendFile := &tb.Document{
+	return ctx.Reply(&tb.Document{
 		File:                 tb.FromReader(bs),
-		FileName:             filename,
+		FileName:             filename + ext,
 		Caption:              emoji,
 		DisableTypeDetection: true,
-	}
-
-	return ctx.Reply(sendFile)
+	})
 }
 
 func sendVideoSticker(ctx tb.Context, sticker *tb.Sticker, filename string, emoji string, opt *stickerOpts) error {
 	f := opt.VideoFormat()
+	ext, err := opt.FileExt(true)
+	if err != nil {
+		return ctx.Reply(fmt.Sprintf("not implement `%s` format for video sticker yet", f))
+	}
 
 	reader, err := ctx.Bot().File(&sticker.File)
 	if err != nil {
 		err1 := ctx.Reply("failed to get sticker file")
 		return errors.Join(err, err1)
 	}
-
-	defer func(reader io.ReadCloser) {
-		err = reader.Close()
-		if err != nil {
-			log.Error("failed to close reader", zap.Error(err))
+	defer func() {
+		if closeErr := reader.Close(); closeErr != nil {
+			log.Error("failed to close reader", zap.Error(closeErr))
 		}
-	}(reader)
+	}()
 
-	f = strings.ToLower(f)
-	switch f {
-	case "", "webm":
-		sendFile := &tb.Document{
+	if opt.NotConvert(sticker) {
+		return ctx.Reply(&tb.Document{
 			File:                 tb.FromReader(reader),
-			FileName:             filename + ".webm",
+			FileName:             filename + ext,
 			Caption:              emoji,
 			DisableTypeDetection: true,
-		}
-		return ctx.Reply(sendFile)
-	case "gif":
-		ff := ffconv.FFConv{LogCmd: true}
-		r, errCh := ff.Convert2GifFromReader(reader, "webm")
-		tempFile, err0 := os.CreateTemp("", "*.gif")
-		if err0 != nil {
-			log.Error("failed to create temp file", zap.Error(err0))
-			err1 := ctx.Reply("convert to gif failed")
-			return errors.Join(err0, err1)
-		}
+		})
+	}
+
+	ff := ffconv.FFConv{LogCmd: true}
+	if f == "gif" {
+		return sendVideoStickerAsGif(ctx, &ff, reader, filename+ext, emoji)
+	}
+
+	input, outputArgs, err := videoStickerConvSpec(f)
+	if err != nil {
+		return ctx.Reply(fmt.Sprintf("not implement `%s` format for video sticker yet", f))
+	}
+
+	convCtx, cancel := context.WithTimeout(context.Background(), singleVideoTimeout)
+	defer cancel()
+	r, errCh := ff.ConvertPipe2File(convCtx, reader, input, filename+ext, outputArgs...)
+	if r != nil {
 		defer func() {
-			_ = tempFile.Close()
-			_ = os.Remove(tempFile.Name())
+			_ = r.Close()
 		}()
+	}
 
-		_, err0 = io.Copy(tempFile, r)
-		if err0 != nil {
-			log.Error("failed to copy", zap.Error(err0))
-			err1 := ctx.Reply("convert to gif failed")
-			return errors.Join(err0, err1)
-		}
-
-		select {
-		case err := <-errCh:
-			if err != nil {
-				log.Error("failed to convert", zap.Error(err))
-				err1 := ctx.Reply("convert to gif failed")
-				return errors.Join(err, err1)
-			}
-		case <-time.After(time.Second * 5):
-			log.Error("wait ffmpeg exec result timeout")
-			return ctx.Reply("convert to gif failed")
-		}
-
-		sendFile := &tb.Document{
-			File:                 tb.FromDisk(tempFile.Name()),
-			FileName:             filename + ".gif",
-			Caption:              emoji,
-			DisableTypeDetection: true,
-		}
-		return ctx.Reply(sendFile)
-	case "mp4", "png", "apng", "webp":
-		ff := ffconv.FFConv{LogCmd: true}
-		outputArgs := []ffmpeg_go.KwArgs{}
-		switch f {
-		case "png", "apng":
-			outputArgs = append(outputArgs, ffmpeg_go.KwArgs{
-				"plays": "0",
-				"f":     "apng",
-				"c:v":   "apng",
-			})
-		case "webp":
-			outputArgs = append(outputArgs, ffmpeg_go.KwArgs{
-				"plays": "0",
-				"f":     "webp",
-				"c:v":   "libwebp",
-			})
-		}
-
-		cc, cancel := context.WithCancel(context.Background())
-		defer cancel()
-		r, errCh := ff.ConvertPipe2File(cc, reader, ffconv.NewPipeInputStream("webm"), filename+"."+f, outputArgs...)
-		if r != nil {
-			defer func() {
-				_ = r.Close()
-			}()
-		}
-		select {
-		case err := <-errCh:
-			if err != nil {
-				log.Error("failed to convert", zap.Error(err))
-				err1 := ctx.Reply(fmt.Sprintf("convert to %s failed", f))
-				return errors.Join(err, err1)
-			}
-		case <-time.After(time.Second * 30):
-			cancel()
+	if err := <-errCh; err != nil {
+		if errors.Is(convCtx.Err(), context.DeadlineExceeded) {
 			log.Error("wait ffmpeg exec result timeout", zap.String("filename", filename), zap.String("convert_format", f))
 			return ctx.Reply(fmt.Sprintf("convert to %s failed", f))
 		}
-		sendFile := &tb.Document{
-			File:                 tb.FromReader(r),
-			FileName:             filename + "." + f,
-			Caption:              emoji,
-			DisableTypeDetection: true,
-		}
-		return ctx.Reply(sendFile)
-	default:
-		return ctx.Reply(fmt.Sprintf("not implement `%s` format for video sticker yet", f))
+		log.Error("failed to convert", zap.Error(err))
+		err1 := ctx.Reply(fmt.Sprintf("convert to %s failed", f))
+		return errors.Join(err, err1)
 	}
+
+	return ctx.Reply(&tb.Document{
+		File:                 tb.FromReader(r),
+		FileName:             filename + ext,
+		Caption:              emoji,
+		DisableTypeDetection: true,
+	})
+}
+
+func sendVideoStickerAsGif(ctx tb.Context, ff *ffconv.FFConv, reader io.Reader, outName, emoji string) error {
+	convCtx, cancel := context.WithTimeout(context.Background(), singleVideoTimeout)
+	defer cancel()
+
+	r, errCh := ff.Convert2GifFromReader(convCtx, reader, "webm")
+	defer func() {
+		_ = r.Close()
+	}()
+
+	tempFile, err := os.CreateTemp("", "*.gif")
+	if err != nil {
+		cancel()
+		log.Error("failed to create temp file", zap.Error(err))
+		err1 := ctx.Reply("convert to gif failed")
+		return errors.Join(err, err1)
+	}
+	tempPath := tempFile.Name()
+	defer func() {
+		_ = tempFile.Close()
+		_ = os.Remove(tempPath)
+	}()
+
+	if _, err := io.Copy(tempFile, r); err != nil {
+		cancel()
+		log.Error("failed to copy", zap.Error(err))
+		err1 := ctx.Reply("convert to gif failed")
+		return errors.Join(err, err1)
+	}
+
+	if err := <-errCh; err != nil {
+		log.Error("failed to convert", zap.Error(err))
+		err1 := ctx.Reply("convert to gif failed")
+		return errors.Join(err, err1)
+	}
+
+	if err := tempFile.Close(); err != nil {
+		log.Error("failed to close temp file", zap.Error(err))
+		err1 := ctx.Reply("convert to gif failed")
+		return errors.Join(err, err1)
+	}
+
+	return ctx.Reply(&tb.Document{
+		File:                 tb.FromDisk(tempPath),
+		FileName:             outName,
+		Caption:              emoji,
+		DisableTypeDetection: true,
+	})
+}
+
+func convertPackSticker(ctx context.Context, bot *tb.Bot, s *tb.Sticker, outPath string, opt *stickerOpts, setReplyMsg func(string)) error {
+	if opt.NotConvert(s) {
+		fileR, err := bot.File(&s.File)
+		if err != nil {
+			return err
+		}
+		defer func() { _ = fileR.Close() }()
+
+		of, err := os.OpenFile(outPath, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o600)
+		if err != nil {
+			return err
+		}
+		defer func() { _ = of.Close() }()
+
+		_, err = io.Copy(of, fileR)
+		return err
+	}
+
+	if s.Video {
+		f := opt.VideoFormat()
+		input, outputArgs, err := videoStickerConvSpec(f)
+		if err != nil {
+			setReplyMsg(fmt.Sprintf("not implement `%s` format for video sticker yet", f))
+			return err
+		}
+
+		fileR, err := bot.File(&s.File)
+		if err != nil {
+			return err
+		}
+		defer func() { _ = fileR.Close() }()
+
+		ff := ffconv.FFConv{LogCmd: true}
+		convCtx, cancel := context.WithTimeout(ctx, packVideoTimeout)
+		defer cancel()
+		_, errCh := ff.ConvertPipe2File(convCtx, fileR, input, outPath, outputArgs...)
+		select {
+		case err := <-errCh:
+			if err != nil {
+				log.Error("failed to convert", zap.Error(err))
+			}
+			return err
+		case <-convCtx.Done():
+			if errors.Is(convCtx.Err(), context.DeadlineExceeded) {
+				log.Error("wait ffmpeg exec result timeout", zap.String("filename", filepath.Base(outPath)), zap.String("convert_format", f))
+				setReplyMsg("convert video sticker failed")
+			}
+			return convCtx.Err()
+		}
+	}
+
+	f := opt.StickerFormat()
+	if !isAllowedStickerFormat(f) {
+		setReplyMsg("unknown target image format: " + f)
+		return fmt.Errorf("%w: %s", errUnknownStickerFormat, f)
+	}
+
+	fileR, err := bot.File(&s.File)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = fileR.Close() }()
+
+	img, _, err := image.Decode(fileR)
+	if err != nil {
+		setReplyMsg("failed to decode image")
+		return err
+	}
+
+	of, err := os.OpenFile(outPath, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o600)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = of.Close() }()
+
+	if err := encodeStaticSticker(of, img, f); err != nil {
+		if errors.Is(err, errUnknownStickerFormat) {
+			setReplyMsg("unknown target image format: " + f)
+		} else {
+			setReplyMsg("failed to convert image format")
+		}
+		return err
+	}
+	return nil
 }
 
 func sendStickerPack(ctx tb.Context, sticker *tb.Sticker, opt *stickerOpts) error {
+	if sticker.SetName == "" {
+		return ctx.Reply("failed to get sticker set")
+	}
 	stickerSet, err := ctx.Bot().StickerSet(sticker.SetName)
 	if err != nil {
 		err2 := ctx.Reply("failed to get sticker set")
@@ -461,11 +594,6 @@ func sendStickerPack(ctx tb.Context, sticker *tb.Sticker, opt *stickerOpts) erro
 
 		fileCache, err := orm.GetFileCache(keys, time.Hour*24*7)
 		if err == nil && fileCache != nil && fileCache.FileId != "" {
-			// file, err := ctx.Bot().FileByID(fileCache.FileId)
-			// if err != nil {
-			// 	log.Error("failed to get file by id", zap.Error(err))
-			// 	goto process
-			// }
 			file := tb.File{FileID: fileCache.FileId}
 			err = ctx.Reply(&tb.Document{
 				FileName: fileCache.Filename,
@@ -475,19 +603,15 @@ func sendStickerPack(ctx tb.Context, sticker *tb.Sticker, opt *stickerOpts) erro
 				log.Error("failed to send cloud file", zap.Error(err))
 				goto process
 			}
-
 			return nil
 		}
 		log.Info("failed to get file cache, continue process", zap.Error(err))
 	}
 
 process:
-
-	// TODO support other compression format
-	// pf := opt.pf
-	// if pf == "" {
-	// 	pf = "zip"
-	// }
+	if len(stickerSet.Stickers) == 0 {
+		return ctx.Reply("sticker set is empty")
+	}
 
 	tempDir, err := os.MkdirTemp("", "telebot")
 	if err != nil {
@@ -498,21 +622,24 @@ process:
 		_ = os.RemoveAll(tempDir)
 	}()
 
-	if len(stickerSet.Stickers) == 0 {
-		return ctx.Reply("sticker set is empty")
-	}
-
+	setName := sanitizeFilenameStem(stickerSet.Name, defaultStickerStem)
 	outputFiles := make([]string, 0, len(stickerSet.Stickers))
 
 	lastNotify := time.Now()
 	_ = ctx.Notify(tb.ChoosingSticker)
 
-	var MaxTask = runtime.NumCPU() + 2
 	taskGroup, cc := errgroup.WithContext(context.Background())
-	taskGroup.SetLimit(MaxTask)
+	taskGroup.SetLimit(runtime.NumCPU() + 2)
 
 	replyMsg := ""
 	replyMsgLock := sync.Mutex{}
+	setReplyMsg := func(msg string) {
+		replyMsgLock.Lock()
+		if replyMsg == "" {
+			replyMsg = msg
+		}
+		replyMsgLock.Unlock()
+	}
 
 loop:
 	for i := range stickerSet.Stickers {
@@ -530,160 +657,31 @@ loop:
 			lastNotify = now
 		}
 
-		emoji := s.Emoji
+		ext, err := opt.FileExt(s.Video)
+		if err != nil {
+			if s.Video {
+				setReplyMsg(fmt.Sprintf("not implement `%s` format for video sticker yet", opt.VideoFormat()))
+			} else {
+				setReplyMsg("unknown target image format: " + opt.StickerFormat())
+			}
+			taskGroup.Go(func() error { return err })
+			break loop
+		}
+
+		emoji := sanitizeFilenameStem(s.Emoji, "")
 		if emoji != "" {
 			emoji = "_" + emoji
 		}
-		filename := fmt.Sprintf("%s_%03d%s%s", stickerSet.Name, i+1, emoji, opt.FileExt(s.Video))
+		filename := fmt.Sprintf("%s_%03d%s%s", setName, i+1, emoji, ext)
+		outPath, err := safeJoinTempDir(tempDir, filename)
+		if err != nil {
+			taskGroup.Go(func() error { return err })
+			break loop
+		}
 		outputFiles = append(outputFiles, filename)
 
 		taskGroup.Go(func() error {
-
-			// TODO reduce complexity by move some code to function
-			// nolint: nestif,gocritic
-			if opt.NotConvert(s) {
-
-				of, err := os.OpenFile(path.Join(tempDir, filename), os.O_CREATE|os.O_RDWR, 0o640)
-				if err != nil {
-					return err
-				}
-				defer func() { _ = of.Close() }()
-
-				fileR, err := ctx.Bot().File(&s.File)
-				if err != nil {
-					return err
-				}
-				defer func() { _ = fileR.Close() }()
-
-				_, err = io.Copy(of, fileR)
-				if err != nil {
-					return err
-				}
-			} else if s.Video {
-				f := opt.VideoFormat()
-
-				ff := ffconv.FFConv{LogCmd: true}
-				var outputArgs []ffmpeg_go.KwArgs
-
-				// limit ffmpeg threads
-				// outputArgs = append(outputArgs,
-				// 	ffmpeg_go.KwArgs{"threads": FFmpegThreadsPerTask})
-
-				fileR, err := ctx.Bot().File(&s.File)
-				if err != nil {
-					return err
-				}
-
-				input := ffconv.NewPipeInputStream("webm")
-				defer func() {
-					_ = fileR.Close()
-				}()
-				switch f {
-				case "gif":
-					input = input.Combine(ffconv.GifPaletteVfStream)
-					outputArgs = append(outputArgs, ffmpeg_go.KwArgs{
-						"loop": "0",
-						"c:v":  "gif",
-						"f":    "gif",
-					})
-				case "mp4":
-					// nothing to do
-				case "png", "apng":
-					outputArgs = append(outputArgs, ffmpeg_go.KwArgs{
-						"loop": "0",
-						"c:v":  "apng",
-						"f":    "apng",
-					})
-				case "webp":
-					outputArgs = append(outputArgs, ffmpeg_go.KwArgs{
-						"loop": "0",
-						"c:v":  "libwebp",
-						"f":    "webp",
-					})
-				}
-				ccc, cancel := context.WithTimeout(cc, time.Second*120)
-				defer cancel()
-				_, errCh := ff.ConvertPipe2File(ccc, fileR, input, path.Join(tempDir, filename), outputArgs...)
-				select {
-				case err := <-errCh:
-					if err != nil {
-						log.Error("failed to convert", zap.Error(err))
-					}
-					return err
-				case <-ccc.Done():
-					if errors.Is(ccc.Err(), context.DeadlineExceeded) {
-						log.Error("wait ffmpeg exec result timeout", zap.String("filename", filename), zap.String("convert_format", f))
-
-						replyMsgLock.Lock()
-						if replyMsg == "" {
-							replyMsg = "convert video sticker failed"
-						}
-						replyMsgLock.Unlock()
-
-						return ccc.Err()
-					}
-				}
-			} else {
-				f := opt.StickerFormat()
-
-				fileR, err := ctx.Bot().File(&s.File)
-				if err != nil {
-					return err
-				}
-
-				defer func() {
-					_ = fileR.Close()
-				}()
-
-				img, _, err1 := image.Decode(fileR)
-				if err1 != nil {
-					replyMsgLock.Lock()
-					if replyMsg == "" {
-						replyMsg = "failed to decode image"
-					}
-					replyMsgLock.Unlock()
-
-					return err1
-				}
-
-				of, err1 := os.OpenFile(path.Join(tempDir, filename), os.O_CREATE|os.O_WRONLY, 0o640)
-				if err1 != nil {
-					return err1
-				}
-				defer func() { _ = of.Close() }()
-
-				var err2 error
-				switch f {
-				case "jpg", "jpeg":
-					err2 = jpeg.Encode(of, img, &jpeg.Options{Quality: 100})
-				case "png":
-					err2 = png.Encode(of, img)
-				case "gif":
-					err2 = gif.Encode(of, img, &gif.Options{NumColors: 255})
-				default:
-					replyMsgLock.Lock()
-					if replyMsg == "" {
-						replyMsg = "unknown target image format: " + f
-					}
-					replyMsgLock.Unlock()
-
-					// TODO use static error
-					// nolint: err113
-					return errors.New("unknown target image format")
-				}
-
-				if err2 != nil {
-					replyMsgLock.Lock()
-					if replyMsg == "" {
-						replyMsg = "failed to convert image format"
-					}
-					replyMsgLock.Unlock()
-
-					return err2
-				}
-			}
-
-			return nil
+			return convertPackSticker(cc, ctx.Bot(), s, outPath, opt, setReplyMsg)
 		})
 	}
 
@@ -716,13 +714,18 @@ loop:
 		}()
 		compress := zip.NewWriter(packFile)
 		for _, f := range outputFiles {
+			srcPath, err1 := safeJoinTempDir(tempDir, f)
+			if err1 != nil {
+				_ = compress.Close()
+				return err1
+			}
 			w, err1 := compress.Create(f)
 			if err1 != nil {
 				_ = compress.Close()
 				return err1
 			}
 
-			file, err1 := os.Open(path.Join(tempDir, f))
+			file, err1 := os.Open(srcPath)
 			if err1 != nil {
 				_ = compress.Close()
 				return err1
@@ -744,10 +747,9 @@ loop:
 	fileInfo, _ := os.Stat(packPath)
 
 	cpFile := tb.FromDisk(packPath)
-	setName := replaceIllegalFilenameCharsWithString(stickerSet.Name, "_")
-	setTitle := replaceIllegalFilenameCharsWithString(stickerSet.Title, "_")
+	setTitle := sanitizeFilenameStem(stickerSet.Title, defaultStickerStem)
 	respMsg, err := ctx.Bot().Send(ctx.Recipient(), &tb.Document{
-		FileName: fmt.Sprintf("%s-%s%s", setName, setTitle, ".zip"),
+		FileName: fmt.Sprintf("%s-%s.zip", setName, setTitle),
 		File:     cpFile,
 	}, &tb.SendOptions{ReplyTo: ctx.Message(), AllowWithoutReply: true})
 	if errors.Is(err, tb.ErrTooLarge) {
@@ -796,11 +798,8 @@ func getFileCacheKeys(set *tb.StickerSet, opt *stickerOpts) ([]string, error) {
 	o.Vf = ""
 
 	keys := make([]string, 0, 2)
-
-	// key 1: sticker id
 	keys = append(keys, setName)
 
-	// key 2: hash of opt json string
 	hash := xxhash.New()
 	optStr, err := json.MarshalIndent(o, "", "")
 	if err != nil {
@@ -826,43 +825,11 @@ func parseOpts(text string) (map[string]string, error) {
 	ret := make(map[string]string, 4)
 	for _, arg := range cmd.Args() {
 		k, v := util.ParseKeyValueMapStr(arg)
-
-		ok, k, v := normalizeParams(k, v)
+		ok, nk, nv := normalizeParams(k, v)
 		if !ok {
 			continue
 		}
-
-		switch strings.ToLower(k) {
-		case "format", "f":
-			f := strings.ToLower(v)
-			// check available formats
-			if slices.Contains([]string{"", "webp", "jpg", "jpeg", "png", "apng", "mp4", "gif", "webm"}, f) {
-				ret[k] = v
-			}
-		case "!pack", "!p", "nopack", "pack!", "p!":
-			v = "false"
-			fallthrough
-		case "pack", "p":
-			k = "pack"
-			if v == "false" {
-				ret[k] = "false"
-			} else {
-				ret[k] = "true"
-			}
-		case "vf", "videoformat":
-			f := strings.ToLower(v)
-			if slices.Contains([]string{"", "mp4", "gif", "webm", "webp", "png", "apng"}, f) {
-				ret[k] = v
-			}
-		case "sf", "stickerformat":
-			f := strings.ToLower(v)
-			if slices.Contains([]string{"", "webp", "jpg", "jpeg", "png", "gif"}, f) {
-				ret[k] = v
-			}
-		// other available params without check
-		case "nocache":
-			ret[k] = v
-		}
+		ret[nk] = nv
 	}
 	return ret, nil
 }
@@ -871,35 +838,44 @@ func normalizeParams(k, v string) (bool, string, string) {
 	k = strings.ToLower(k)
 	switch k {
 	case "format", "f":
-		k = "format"
+		v = strings.ToLower(v)
+		if !slices.Contains(allowedAllFormats, v) {
+			return false, "format", v
+		}
+		return true, "format", v
 	case "!pack", "!p", "nopack", "pack!", "p!":
-		v = "false"
-		fallthrough
+		return true, "pack", "false"
 	case "pack", "p":
-		k = "pack"
-		if strings.ToLower(v) == "false" {
-			v = "false"
-		} else {
-			v = "true"
+		if strings.EqualFold(v, "false") {
+			return true, "pack", "false"
 		}
+		return true, "pack", "true"
 	case "vf", "videoformat":
-		k = "videoformat"
-	case "sf", "stickerformat":
-		k = "stickerformat"
-	case "pf", "packformat":
-		k = "packformat"
-	case "nocache":
-		k = "nocache"
-		if strings.ToLower(v) == "false" {
-			v = "false"
-		} else {
-			v = "true"
+		v = strings.ToLower(v)
+		if !slices.Contains(allowedVideoFormats, v) {
+			return false, "videoformat", v
 		}
+		return true, "videoformat", v
+	case "sf", "stickerformat":
+		v = strings.ToLower(v)
+		if !slices.Contains(allowedStickerFormats, v) {
+			return false, "stickerformat", v
+		}
+		return true, "stickerformat", v
+	case "pf", "packformat":
+		v = strings.ToLower(v)
+		if !slices.Contains(allowedPackFormats, v) {
+			return false, "packformat", v
+		}
+		return true, "packformat", v
+	case "nocache":
+		if strings.EqualFold(v, "false") {
+			return true, "nocache", "false"
+		}
+		return true, "nocache", "true"
 	default:
 		return false, k, v
 	}
-
-	return true, k, v
 }
 
 // SetStickerConfig is command for set sticker config
@@ -934,15 +910,14 @@ func SetStickerConfig(ctx tb.Context) error {
 			_, err = util.ReplyWithError(
 				ctx,
 				util.RawTgText(fmt.Sprintf("iwant config: ```\n%s```",
-					util.EscapeTgMDv2ReservedChars(string(cs)))),
+					escapeMdCodeBlockChars(string(cs)))),
 				&tb.SendOptions{ParseMode: tb.ModeMarkdownV2},
 			)
 			return err
 		}
 
-		ok, k, v := normalizeParams(k, v)
-		if ok {
-			m[k] = v
+		if ok, nk, nv := normalizeParams(k, v); ok {
+			m[nk] = nv
 		}
 	}
 

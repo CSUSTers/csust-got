@@ -12,7 +12,7 @@ func init() {
 		newRetainQueryProcessor(`^(?i)(?:.*\.)?tb\.cn$`, "id"),
 		newRetainQueryProcessor(`^(?i)(?:www\.)?(?:cn\.)?bing\.com$`, "q"),
 		newRetainQueryProcessor(`^(?i)(?:www\.)?google\.com$`, "q"),
-		newRetainQueryProcessor(`^(?i)(?:(?:(?:www|m)\.)?(youtube)\.com|youtu\.be)$`),
+		newRetainQueryProcessor(`^(?i)(?:(?:(?:www|m)\.)?(youtube)\.com|youtu\.be)$`, "v", "t", "list", "index"),
 	)
 }
 

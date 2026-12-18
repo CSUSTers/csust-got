@@ -58,9 +58,15 @@ func Decode(ctx tb.Context) error {
 
 	result, err := decodeText(from, to, text)
 	if err != nil {
-		return err
+		log.Debug("decode failed", zap.String("from", from), zap.String("to", to), zap.Error(err))
+		_, replyErr := util.ReplyWithError(ctx, "解码失败")
+		return errors.Join(err, replyErr)
 	}
 	log.Debug("decode result", zap.String("result", result))
+	if result == "" {
+		_, err = util.ReplyWithError(ctx, "解码结果为空")
+		return err
+	}
 
 	result = fmt.Sprintf("```%s```", escapeMdCodeBlockChars(result))
 
@@ -111,6 +117,7 @@ func decodeText(from, to, text string) (string, error) {
 		bs, err = encoder.Bytes([]byte(text))
 		if err != nil {
 			log.Debug("encode error", zap.Error(err))
+			return "", err
 		}
 	} else {
 		switch from {
@@ -167,6 +174,7 @@ func decodeText(from, to, text string) (string, error) {
 		bs, err = decoder.Bytes(bs)
 		if err != nil {
 			log.Debug("decode error", zap.Error(err))
+			return "", err
 		}
 		result = string(bs)
 	} else {

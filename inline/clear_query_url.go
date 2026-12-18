@@ -7,7 +7,7 @@ import (
 )
 
 func init() {
-	registerUrlProcessor(newClearAllQueryProcessor(`^(?:.*\.)?(zhihu|jd)\.com$`))
+	registerUrlProcessor(newClearAllQueryProcessor(`^(?i)(?:.*\.)?(zhihu|jd)\.com$`))
 }
 
 // clearAllQueryProcessor 清除 query 部分的所有参数

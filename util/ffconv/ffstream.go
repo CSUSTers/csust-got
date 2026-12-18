@@ -19,13 +19,6 @@ func NewPipeInputStream(format string) StreamApply {
 	}
 }
 
-// WithStream returns a [StreamApply] with an existing [ff.Stream]
-func WithStream(s *ff.Stream) StreamApply {
-	return func(_ *ff.Stream) *ff.Stream {
-		return s
-	}
-}
-
 var _ StreamApply = NewPipeInputStream("")
 
 // GetPipeInputStream get pipe input stream

@@ -74,6 +74,7 @@ func ExecFakeBan(m *Message, d time.Duration) {
 		// ban who want to ban bot
 		text = config.BotConfig.MessageConfig.RestrictBot
 		banned = m.Sender
+		bannedName = util.GetName(banned)
 	} else if banned.ID == m.Sender.ID {
 		// they want to ban themselves
 		text = fmt.Sprintf("那我就不客气了，我将会追杀你，直到时间过去所谓“%v”。", d)

@@ -16,8 +16,14 @@ import (
 )
 
 const (
-	b23URL      = "b23.tv"
-	bili2233URL = "bili2233.cn"
+	b23URL           = "b23.tv"
+	bili2233URL      = "bili2233.cn"
+	maxBiliRedirects = 5
+)
+
+var (
+	errInvalidBiliShortURL = errors.New("invalid bilibili short url")
+	errTooManyBiliRedirect = errors.New("too many bilibili redirects")
 )
 
 var urlPathPatt = regexp.MustCompile(`(?i)(?:/)(?P<fragment>[^/\s]*)`)
@@ -95,6 +101,29 @@ func isBiliShortURL(domain string) bool {
 	}
 }
 
+func isStandardHTTPPort(u *url.URL) bool {
+	if u == nil {
+		return false
+	}
+	port := u.Port()
+	switch strings.ToLower(u.Scheme) {
+	case "http":
+		return port == "" || port == "80"
+	case "https":
+		return port == "" || port == "443"
+	default:
+		return false
+	}
+}
+
+func (c *biliProcessor) isBiliHost(host string) bool {
+	h := strings.ToLower(host)
+	if _, ok := c.domainMap[h]; ok {
+		return true
+	}
+	return strings.HasSuffix(h, ".bilibili.com")
+}
+
 func (c *biliProcessor) writeUrl(buf *bytes.Buffer, u *urlx.ExtraUrl) error {
 	ctx, cancel := context.WithTimeout(context.Background(), c.Timeout)
 	defer cancel()
@@ -148,18 +177,26 @@ func (c *biliProcessor) processB23Url(ctx context.Context, u *urlx.ExtraUrl) (st
 }
 
 func (c *biliProcessor) processBiliShortenUrl(ctx context.Context, u *urlx.ExtraUrl) (string, error) {
-	oriUrl := u.Text
-	oriUrl = fixUrl(oriUrl)
+	oriUrl := fixUrl(u.Text)
 
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, oriUrl, nil)
 	if err != nil {
 		return "", err
+	}
+	if !isStandardHTTPPort(req.URL) || !isBiliShortURL(req.URL.Hostname()) {
+		return "", errInvalidBiliShortURL
 	}
 
 	client := http.Client{
 		CheckRedirect: func(req *http.Request, via []*http.Request) error {
 			if !isBiliShortURL(req.URL.Hostname()) {
 				return http.ErrUseLastResponse
+			}
+			if !isStandardHTTPPort(req.URL) {
+				return errInvalidBiliShortURL
+			}
+			if len(via) >= maxBiliRedirects {
+				return errTooManyBiliRedirect
 			}
 			return nil
 		},
@@ -178,6 +215,12 @@ func (c *biliProcessor) processBiliShortenUrl(ctx context.Context, u *urlx.Extra
 		if err != nil {
 			return "", err
 		}
+		if !c.isBiliHost(to.Hostname()) {
+			if scheme := strings.ToLower(to.Scheme); scheme == "http" || scheme == "https" {
+				return to.String(), nil
+			}
+			return u.Text, nil
+		}
 		e := urlx.UrlToExtraUrl(to)
 
 		if strings.HasPrefix(e.Path, "/video/") {
@@ -187,7 +230,7 @@ func (c *biliProcessor) processBiliShortenUrl(ctx context.Context, u *urlx.Extra
 			paths := splitUrlPath(e.Path)
 			if len(paths) >= 2 && e.Query == "" {
 				e.Path = "/" + paths[1]
-				e.Domain = "b23.tv"
+				e.Domain = b23URL
 			}
 		} else {
 			err = c.clearBiliUrlQuery(e)
@@ -214,7 +257,7 @@ func splitUrlPath(path string) []string {
 
 func fixUrl(s string) string {
 	if !startWithHttpScheme.MatchString(s) {
-		return "http://" + s
+		return "https://" + s
 	}
 	return s
 }

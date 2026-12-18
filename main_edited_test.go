@@ -50,6 +50,7 @@ func TestEditedMessagesBypassSideEffectMiddlewares(t *testing.T) {
 		name       string
 		middleware MiddlewareFunc
 	}{
+		{name: "chat flags", middleware: chatFlagsMiddleware},
 		{name: "rate", middleware: rateMiddleware},
 		{name: "fake ban", middleware: fakeBanMiddleware},
 		{name: "no sticker", middleware: noStickerMiddleware},
@@ -178,4 +179,25 @@ func TestMessageStoreMiddlewareFallsBackToCounterWithoutUpdateID(t *testing.T) {
 		full, err := orm.GetMessage(chat.ID, 7)
 		return err == nil && full.Text == "second edit"
 	}, 2*time.Second, 10*time.Millisecond)
+}
+
+func TestMcMiddlewareBlocksNonCommandsWhenDeadAndChatFlagsBatches(t *testing.T) {
+	setupMainTestRedis(t)
+	config.BotConfig.McConfig.Mc2Dead = 2
+	chat := &Chat{ID: -200, Type: ChatSuperGroup, Title: "group"}
+	require.NoError(t, orm.McDead(chat.ID, []int64{42}))
+
+	called := false
+	handler := chatFlagsMiddleware(mcMiddleware(func(Context) error {
+		called = true
+		return nil
+	}))
+
+	plain := &Message{ID: 1, Chat: chat, Sender: &User{ID: 42}, Text: "hello world"}
+	require.NoError(t, handler(&newMessageTestContext{message: plain}))
+	require.False(t, called)
+
+	reburn := &Message{ID: 2, Chat: chat, Sender: &User{ID: 42}, Text: "/reburn"}
+	require.NoError(t, handler(&newMessageTestContext{message: reburn}))
+	require.True(t, called)
 }

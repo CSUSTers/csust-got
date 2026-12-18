@@ -50,9 +50,11 @@ func (r *HitokotoResponse) format(withSource bool) string {
 		html.EscapeString(r.From))
 }
 
+const maxHitokotoBodyBytes = 64 * 1024
+
 func (r *HitokotoResponse) get(withSource bool) string {
 	str := r.format(withSource)
-	if withSource {
+	if withSource && strings.TrimSpace(r.Sentence) != "" {
 		go orm.StoreHitokoto(str)
 	}
 	return str
@@ -73,8 +75,10 @@ func HitokotoEmptyArg() HitokotoArg {
 
 func (arg HitokotoArg) toURL() *url.URL {
 	q := url.Values{}
-	for _, b := range arg {
-		q.Add("c", string(b))
+	for _, r := range strings.ToLower(string(arg)) {
+		if r >= 'a' && r <= 'l' {
+			q.Add("c", string(r))
+		}
 	}
 	u := hitokotoAPI()
 	u.RawQuery = q.Encode()
@@ -102,6 +106,9 @@ if there is multiple args, api will randomly choose from them.
 */
 func parseAPI(ctx Context) HitokotoArg {
 	cmd := entities.FromMessage(ctx.Message())
+	if cmd == nil {
+		return HitokotoEmptyArg()
+	}
 	cmdSlice := cmd.MultiArgsFrom(0)
 	if len(cmdSlice) > 15 {
 		return HitokotoEmptyArg()
@@ -150,9 +157,17 @@ func GetHitokoto(arg HitokotoArg, withSource bool) string {
 			log.Error("close response body failed", zap.Error(err))
 		}
 	}()
-	word, err := io.ReadAll(resp.Body)
+	if resp.StatusCode != http.StatusOK {
+		log.Error("Err@Hitokoto [HTTP STATUS]", zap.Int("status", resp.StatusCode))
+		return orm.GetHitokoto(withSource)
+	}
+	word, err := io.ReadAll(io.LimitReader(resp.Body, maxHitokotoBodyBytes+1))
 	if err != nil {
 		log.Error("Err@Hitokoto [READ FROM HTTP]", zap.Error(err), zap.String("response", fmt.Sprintf("%#v", resp)))
+		return orm.GetHitokoto(withSource)
+	}
+	if len(word) > maxHitokotoBodyBytes {
+		log.Error("Err@Hitokoto [BODY TOO LARGE]", zap.Int("limit", maxHitokotoBodyBytes))
 		return orm.GetHitokoto(withSource)
 	}
 	koto := HitokotoResponse{}
@@ -161,6 +176,9 @@ func GetHitokoto(arg HitokotoArg, withSource bool) string {
 		log.Error("Err@Hitokoto [JSON PARSE]", zap.Error(err), zap.ByteString("json", word))
 		return orm.GetHitokoto(withSource)
 	}
-	koto.setDefault()
+	if strings.TrimSpace(koto.Sentence) == "" {
+		log.Error("Err@Hitokoto [EMPTY SENTENCE]", zap.ByteString("json", word))
+		return orm.GetHitokoto(withSource)
+	}
 	return koto.get(withSource)
 }

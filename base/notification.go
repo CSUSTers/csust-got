@@ -20,10 +20,3 @@ func WelcomeNewMember(ctx Context) error {
 	}
 	return nil
 }
-
-// LeftMember is handle for some member left.
-func LeftMember(m *Message) {
-	if m.UserLeft == nil {
-		return
-	}
-}
