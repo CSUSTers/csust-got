@@ -36,7 +36,7 @@ Bot 进程的文件日志、Agent v3 trace JSONL 的落盘方式，以及收到�
 | `agent_v3.observability.trace_max_backups` | 配置项 | `5` | 最多保留 5 个轮转 trace 文件 | 无 |
 | `agent_v3.observability.trace_queue` | 配置项 | `256` | 异步写入队列容量 256 条，满则丢弃并计数 | 无 |
 | `agent_v3.shutdown_grace` | 配置项 | `60s` | 退出信号后最多等 60s 让进行中的轮次完成；`0s` 表示不等待，负值在启动时报配置错误 | 无；仓库 `docker-compose.yml` 已配置 `stop_grace_period: 75s`，调大本项时需同步调大编排层 stop grace |
-| `<log_file_dir>/` | 挂载 | `logs` | 日志与 trace 在容器可写层，重建即丢 | 需要挂载（已有）；`bot` 容器以 UID/GID `10001:10001` 运行，已有部署升级前需确认宿主目录可写 |
+| `<log_file_dir>/` | 挂载 | `logs` | 日志与 trace 在容器可写层，重建即丢 | 需要挂载（已有） |
 
 轮转文件名使用本地时间（`LocalTime: true`），依赖进程 `TZ`，只影响备份文件名，不影响内容。
 
@@ -44,7 +44,7 @@ Redis key：无新增。
 
 ### 对已有部署的迁移步骤
 
-1. 升级前：确认 `logs/` 挂载有足够空间容纳 `max_backups × max_size_mb`（默认约 700 MB 日志 + 250 MB trace，压缩后更少）；若此前以 root 运行 `bot` 容器，升级到非 root 镜像（UID/GID `10001:10001`）前执行 `chown -R 10001:10001 ./logs ./agent-sessions` 并确认 `./config.yaml` 可读。现有超大的 `got.log` 不会被切分，会在下一次达到阈值时整体轮转为备份；需要立即释放空间可先手动截断。
+1. 升级前：确认 `logs/` 挂载有足够空间容纳 `max_backups × max_size_mb`（默认约 700 MB 日志 + 250 MB trace，压缩后更少）。现有超大的 `got.log` 不会被切分，会在下一次达到阈值时整体轮转为备份；需要立即释放空间可先手动截断。
 2. 升级后：观察启动日志是否有未知配置键 warning；若关停时出现 `in-flight agent turns did not finish within grace`，适当调大 `shutdown_grace` 或编排层 stop grace。
 
 ### 回滚方式

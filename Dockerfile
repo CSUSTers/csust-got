@@ -25,21 +25,15 @@ RUN make deploy
 # deploy image
 FROM alpine
 
-RUN apk add --no-cache tzdata \
-    && addgroup -g 10001 bot \
-    && adduser -D -H -u 10001 -G bot -s /sbin/nologin bot \
-    && mkdir -p /app/logs /app/data/agent-sessions \
-    && chown -R bot:bot /app
-
+RUN apk add --no-cache tzdata
 COPY --from=ghcr.io/hugefiver/static-ffmpeg:latest /ffmpeg /usr/local/bin/ffmpeg
 
 WORKDIR /app
 ENV TZ=Asia/Shanghai
-COPY --from=buildenv --chown=bot:bot /go/src/app/got .
-COPY --from=buildenv --chown=bot:bot /go/src/app/config.yaml .
-COPY --from=buildenv --chown=bot:bot /go/src/app/docs ./docs
+COPY --from=buildenv /go/src/app/got .
+COPY --from=buildenv /go/src/app/config.yaml .
+COPY --from=buildenv /go/src/app/docs ./docs
 
 VOLUME ["/app/data/agent-sessions"]
 
-USER bot
 CMD ["./got"]
