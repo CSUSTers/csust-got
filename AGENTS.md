@@ -3,7 +3,7 @@ This repo is a modern Telegram bot for CSUST built with Go 1.27+, featuring AI c
 ## Architecture Overview
 
 ### Core Components
-- **Entry Point**: `main.go` - Initializes all services, registers handlers, and configures middleware chain
+- **Entry Point**: `main.go` (plus `middleware.go` and `agent_dispatch.go`) - Initializes all services, registers handlers, and configures middleware chain
 - **Bot Framework**: `gopkg.in/telebot.v3` - All commands registered via `bot.Handle()`
 - **Configuration**: `config.yaml` → structs in `config/` → global `config.BotConfig`
 - **Data Layer**: `orm/` - Redis-based persistence (NOT a SQL ORM); stores chat state, user lists, caches
@@ -11,19 +11,19 @@ This repo is a modern Telegram bot for CSUST built with Go 1.27+, featuring AI c
 - **Feature Packages**: `agent/` (package `agentv3`), `restrict/`, `base/`, `inline/`
 
 ### Middleware Pipeline
-All requests flow through this ordered chain (see `main.go:108-111`):
+All requests flow through this ordered chain (registered in `initBot()` in `main.go`, implemented in `middleware.go`):
 ```go
-loggerMiddleware → skipMiddleware → blockMiddleware → fakeBanMiddleware →
-rateMiddleware → noStickerMiddleware → shutdownMiddleware →
-messageStoreMiddleware → byeWorldMiddleware → mcMiddleware
+middleware.Recover() → loggerMiddleware → skipMiddleware → blockMiddleware →
+chatFlagsMiddleware → fakeBanMiddleware → rateMiddleware → noStickerMiddleware →
+shutdownMiddleware → messageStoreMiddleware → byeWorldMiddleware → mcMiddleware
 ```
-**Key Insight**: Middleware order matters! `blockMiddleware` must run before permission checks.
+**Key Insight**: Middleware order matters! `blockMiddleware` must run before permission checks, and `chatFlagsMiddleware` batches Redis chat/member flags before downstream middlewares.
 
 ### Handler Registration Patterns
-1. **Static Commands**: `bot.Handle("/hello", base.Hello)` in `registerBaseHandler()`
-2. **Dynamic Agent Commands**: Generated from top-level `agents:` entries in `config.yaml` by `registerAgentConfigHandler()`
-3. **Regex Triggers**: Initialized via `initAgentRegexHandlers()` and matched in `customHandler()`
-4. **Event Handlers**: `OnUserJoined`, `OnSticker`, `OnPhoto`, etc. in `registerEventHandler()`
+1. **Static Commands**: `bot.Handle("/hello", base.Hello)` in `registerBaseHandler()` (`main.go`)
+2. **Dynamic Agent Commands**: Generated from top-level `agents:` entries in `config.yaml` by `registerAgentConfigHandler()` (`agent_dispatch.go`)
+3. **Regex Triggers**: Initialized via `initAgentRegexHandlers()` and matched in `customHandler()` (`agent_dispatch.go`)
+4. **Event Handlers**: `OnUserJoined`, `OnPhoto`, `OnAudio`, `OnVideo`, `OnVoice`, `OnVideoNote`, `OnDocument`, etc. in `registerEventHandler()` (`main.go`); `OnSticker` (private-chat sticker download), `OnText`, `OnEdited`, and `OnEditedChannelPost` are registered in `registerBaseHandler()` (`main.go`)
 
 ### Command Scope Helpers (util/utils.go)
 - `util.PrivateCommand(handler)` - Only in private chats
@@ -39,9 +39,9 @@ messageStoreMiddleware → byeWorldMiddleware → mcMiddleware
 ### Async Task Queues (store/)
 - `TaskQueue[T]` interface: `Push()`, `Cancel()`, `fetch()`, `process()`
 - Example: `ByeWorldQueue` for delayed message deletion
-- Background goroutines: `store.InitQueues(bot)`
+- Background goroutines: `store.InitQueues(ctx, bot)` (stopped via `store.CloseQueues()`)
 
-### Agent Configuration (`config/agent.go`)
+### Agent Configuration (`config/`)
 - Top-level `agents:` entries define models, templates, command/regex/reply triggers, filters, and output settings.
 - Each enabled entry is compiled at startup by the `agentv3` package.
 - Agent options support configured tools, subagents, and skill configuration.
@@ -91,7 +91,7 @@ make run       # Deploy + execute
 
 ### Config Loading (config/config.go)
 - `InitConfig("config.yaml", "BOT")` - Loads file + env vars with `BOT_*` prefix
-- Viper merges: `config.yaml` < `custom.yaml` < env vars
+- Viper merges: `config.yaml` (optional; missing file falls through cleanly) < `custom.yaml` < env vars
 - Special lists: `orm.LoadWhiteList()`, `orm.LoadBlockList()` from Redis
 
 ### Code Style Notes

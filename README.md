@@ -3,8 +3,8 @@
 [![Go Report](https://goreportcard.com/badge/github.com/csusters/csust-got)](https://goreportcard.com/report/github.com/csusters/csust-got)
 [![codebeat badge](https://codebeat.co/badges/4d134b7f-e345-4378-b00d-7ab2177b94bc)](https://codebeat.co/projects/github-com-csusters-csust-got-master)
 
-![GitHub Workflow Status](https://img.shields.io/github/actions/workflow/status/CSUSTers/csust-got/test.yml?branch=master&label=Test%20%7C%20master)
-![GitHub Workflow Status](https://img.shields.io/github/actions/workflow/status/CSUSTers/csust-got/test.yml?branch=dev&label=Test%20%7C%20dev)
+[![Build and Deploy (master)](https://img.shields.io/github/actions/workflow/status/CSUSTers/csust-got/push.yml?branch=master&label=CI%20%7C%20master)](https://github.com/CSUSTers/csust-got/actions/workflows/push.yml)
+[![Build and Deploy (dev)](https://img.shields.io/github/actions/workflow/status/CSUSTers/csust-got/push.yml?branch=dev&label=CI%20%7C%20dev)](https://github.com/CSUSTers/csust-got/actions/workflows/push.yml)
 
 ![GitHub language count](https://img.shields.io/github/languages/count/csusters/csust-got)
 ![GitHub](https://img.shields.io/github/license/csusters/csust-got)
@@ -220,11 +220,12 @@ compatible with an old Runtime; loading a Runtime-global skill always requires
 version 1 because only the Runtime can see its `.env`. Do not route one
 endpoint to mixed Runtime versions.
 Protect the Bot-to-Runtime HTTP link and disable logging of secret request
-bodies. Runtime skill directories remain readable through the existing
-`/skills` mount even before activation: activation is **not** a secret-access
-boundary, and Bash output or an allowed Fetch request can expose values. Do
-not place credentials there that must be hidden from other commands sharing
-that Runtime. No Bot-local root is mounted by the checked-in Compose file.
+bodies. Although Runtime blocks `/skills/**/.env` in `/v1/read` and `/v1/grep`
+and masks discovered `/skills/<name>/.env` files in PRoot, other files in
+`/skills` remain readable, and once activated, Bash output or an allowed Fetch
+request can still expose loaded values. Do not place credentials there that must
+be hidden from other commands sharing that Runtime. No Bot-local root is mounted
+by the checked-in Compose file.
 
 #### Runtime-global rollout and mounts
 
@@ -328,8 +329,14 @@ github - <Key Words> Search on GitHub
 
 ``` text
 chat - <text> Chat with AI
+sear - <text> Search with AI tools before answering
+whatis - <text> Concisely explain a concept (also regex-triggered)
 think - <text> Deep thinking mode
 summary - Summarize replied content (reply to a message)
+trace_last - Show the latest Agent v3 trace summary [Admin]
+context_cache - Show the latest Agent v3 context cache summary [Admin]
+runtime_status - Show remote Agent Runtime status [Admin]
+runtime_reset - confirm Reset this chat's Agent Runtime workspace [Admin]
 ```
 
 ### Management Functions
@@ -359,7 +366,7 @@ reburn - Respawn (MC game)
 ### Voice Related
 
 ``` text
-getvoice - character=<character> gender=<sex> theme=<topic> type=<type> <text> 
+getvoice - [index_alias] [i|index|p|索引|游戏=<index>] [ch|角色=<character>] [text] Search or fetch a random game voice line
 ```
 
 ### Utility Functions

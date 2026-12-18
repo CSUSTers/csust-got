@@ -2,6 +2,13 @@ FROM rust:1.95-bookworm AS build
 
 WORKDIR /src
 COPY agent-runtime/Cargo.toml agent-runtime/Cargo.lock ./
+RUN mkdir -p src \
+    && printf 'pub fn _dummy() {}\n' > src/lib.rs \
+    && printf 'fn main() {}\n' > src/main.rs \
+    && cargo build --locked --release --bins \
+    && cargo clean --locked --release -p agent-runtime \
+    && rm -rf src
+
 COPY agent-runtime/src ./src
 RUN cargo build --locked --release --bins
 

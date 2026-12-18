@@ -15,10 +15,41 @@ on:
     types:
       - published
 
+permissions:
+  contents: read
+
 jobs:
+  check:
+    name: Rust Check
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: ./agent-runtime
+    steps:
+      - name: Get source
+        uses: actions/checkout@v7
+
+      - name: Setup Rust toolchain
+        run: |
+          rustup toolchain install 1.95 --profile minimal --component rustfmt,clippy
+          rustup default 1.95
+
+      - name: Format check
+        run: cargo fmt --check
+
+      - name: Clippy
+        run: cargo clippy --locked --all-targets -- -D warnings
+
+      - name: Test
+        run: cargo test --locked
+
   build:
     name: Build and Push (${{ matrix.target }})
+    needs: [check]
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
     strategy:
       matrix:
         include:
@@ -32,10 +63,12 @@ jobs:
 
       - name: Sanitize ref name for Docker tag
         id: sanitize
+        env:
+          REF_NAME: ${{ github.ref_name }}
         run: |
-          # Replace / with - in ref name to make it valid for Docker tags
-          SANITIZED_REF=$(echo "${{ github.ref_name }}" | sed 's/\//-/g')
-          echo "tag_name=$SANITIZED_REF" >> $GITHUB_OUTPUT
+          # Replace invalid Docker tag characters (including /) with -
+          SANITIZED_REF=$(printf '%s' "$REF_NAME" | sed 's/[^A-Za-z0-9._-]/-/g')
+          printf 'tag_name=%s\n' "$SANITIZED_REF" >> "$GITHUB_OUTPUT"
 
       - name: Build Image
         id: build-image

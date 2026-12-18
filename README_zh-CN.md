@@ -3,8 +3,8 @@
 [![Go Report](https://goreportcard.com/badge/github.com/csusters/csust-got)](https://goreportcard.com/report/github.com/csusters/csust-got)
 [![codebeat badge](https://codebeat.co/badges/4d134b7f-e345-4378-b00d-7ab2177b94bc)](https://codebeat.co/projects/github-com-csusters-csust-got-master)
 
-![GitHub Workflow Status](https://img.shields.io/github/actions/workflow/status/CSUSTers/csust-got/test.yml?branch=master&label=Test%20%7C%20master)
-![GitHub Workflow Status](https://img.shields.io/github/actions/workflow/status/CSUSTers/csust-got/test.yml?branch=dev&label=Test%20%7C%20dev)
+[![Build and Deploy (master)](https://img.shields.io/github/actions/workflow/status/CSUSTers/csust-got/push.yml?branch=master&label=CI%20%7C%20master)](https://github.com/CSUSTers/csust-got/actions/workflows/push.yml)
+[![Build and Deploy (dev)](https://img.shields.io/github/actions/workflow/status/CSUSTers/csust-got/push.yml?branch=dev&label=CI%20%7C%20dev)](https://github.com/CSUSTers/csust-got/actions/workflows/push.yml)
 
 ![GitHub language count](https://img.shields.io/github/languages/count/csusters/csust-got)
 ![GitHub](https://img.shields.io/github/license/csusters/csust-got)
@@ -207,8 +207,9 @@ snapshot 或 prompt；格式错误使所属服务启动失败，更新后须重�
 Bot-local skill 不会使 Bash 带 env；Runtime-global skill 的 `.env` 只有 Runtime
 可见，加载后总是需要版本 1。不要将一个 endpoint
 混合路由到新旧版本；保护 Bot 到 Runtime 的 HTTP 链路并禁止记录含密钥的请求体。
-当前 `/skills` 挂载允许 Bash 在激活前读取 skill 文件：`load_skill` 不是密钥
-访问授权边界，Bash 输出及获许可的 Fetch 请求也能外发值。不要在共享 Runtime
+尽管 Runtime 已在 `/v1/read` 与 `/v1/grep` 中禁止访问 `/skills/**/.env` 并在
+PRoot 中遮蔽已发现的 `/skills/<name>/.env`，`/skills` 下其余文件仍可读，且激
+活后 Bash 输出及获许可的 Fetch 请求仍可能外发环境变量值。不要在共享 Runtime
 的目录放置需要对其他命令保密的凭据。仓库 Compose 不挂载 Bot-local root。
 
 #### Runtime-global 上线与挂载
@@ -306,8 +307,14 @@ github - <Key Words> 在github搜索...
 
 ``` text
 chat - <text> 聊会天呗
+sear - <text> 先用搜索工具查证再回答
+whatis - <text> 简明解释一个概念（也支持正则触发）
 think - <text> 深度思考模式
 summary - 总结回复的内容（需要回复消息使用）
+trace_last - 查看最近一次 Agent v3 trace 摘要【Admin】
+context_cache - 查看最近一次 Agent v3 上下文缓存摘要【Admin】
+runtime_status - 查看远程 Agent Runtime 状态【Admin】
+runtime_reset - confirm 重置本聊天的 Agent Runtime 工作区【Admin】
 ```
 
 ### 管理功能
@@ -337,7 +344,7 @@ reburn - 重生（MC小游戏）
 ### 语音相关
 
 ``` text
-getvoice - 角色=<character> 性别=<sex> 主题=<topic> 类型=<type> <text> 
+getvoice - [索引别名] [i|index|p|索引|游戏=<index>] [ch|角色=<character>] [text] 搜索或随机获取游戏语音
 ```
 
 ### 工具功能

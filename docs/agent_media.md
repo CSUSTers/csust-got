@@ -21,14 +21,14 @@
   - **仅限当前聊天**：调用 Telegram `getFile` 前，必须先证明 `file_id` 属于当前聊天（当前消息/回复链、当前聊天 `message_id` 缓存或当前聊天 `message_stream`），拒绝跨聊天 `file_id` 越权拉取。
   - **Bot Token 零暴露与错误脱敏**：Telegram Bot Token 与 Runtime Auth Token 绝不传入 Runtime、工具输出或报错信息；所有 Telegram 与 Runtime 错误统一脱敏 URL、Bot Token 与 Runtime Token。
   - **路径与文件名防护**：落盘目录固定为 `/workspace/.tg_media`；自定义 `filename` 仅允许 ASCII 安全文件名（`^[A-Za-z0-9][A-Za-z0-9._-]{0,119}$`，禁止 `/`、`\`、`..`、隐藏文件与空白/控制字符）；省略时自动生成安全文件名。
-  - **流式分块与现有 Runtime 兼容**：以 `768 KiB` 固定缓冲流式读取 Telegram 响应，通过现有 `agent-runtime` 的 `/v1/write`（单块 base64 约 `1 MiB`，低于 Axum `2 MiB` 默认请求体上限）与 `/v1/bash`（短命令 `base64 -d` 追加写入临时 `.part` 并最终原子 `mv`）完成落盘，无需重编 Rust `agent-runtime` 镜像；任意失败或取消均尽力清理临时文件。
+  - **流式二进制写入与旧版 Runtime 兼容**：优先调用 `agent-runtime` 新增的流式端点 **`POST /v1/write_bytes`**（`Authorization: Bearer <token>`，鉴权不匹配返回 `403`；请求头携带 `X-Runtime-Namespace`、`X-Runtime-Run-Id`、可选 `X-Runtime-Cwd`（默认 `/workspace`）、`X-Runtime-Path` 与可选 `X-Runtime-Max-Bytes`（默认 `64 MiB`，硬上限 `256 MiB`），`Content-Type: application/octet-stream`，请求体为原始二进制流，返回 `{"ok": true, "path": "/workspace/...", "bytes_written": N, "sha256": "<64-hex>"}`；服务端全程持有 `NamespaceGate` 读租约、增量校验 `WorkspaceBudget`、nofollow 建父目录与临时文件并 `fsync` + 原子重命名，失败或取消时自动清理临时文件并回滚配额，错误码含 `400`/`403`/`404`/`413`/`500`）。若连接旧版 `agent-runtime` 返回 `404`，自动无感回退到原有分块路径（`768 KiB` 固定缓冲 + `/v1/write` base64 + `/v1/bash` `base64 -d` 追加 `.part` 并原子 `mv`），保持对旧版 Runtime 的完全向后兼容；任意失败或取消均尽力清理临时文件。
   - **单文件大小上限**：在元数据阶段、`getFile` 阶段与流式读取阶段三重拦截超出 `agent_v3.runtime.max_media_bytes` 的文件（默认 `64 MiB`，对齐现有 `agent-runtime` 默认 `RLIMIT_FSIZE=64MiB`）。
 
 ## 4. 多图工作区视觉分析与折叠富文本关键帧
 
 - **`analyze_image` 支持 `workspace_paths` 多图数组**：
   - 在保留原单图 `file_id` 与公网 `url` 100% 兼容的基础上，新增 `workspace_paths`（1–8 张 `/workspace/...` 本地 `.jpg/.jpeg/.png/.webp` 图片，单张 ≤ 2 MiB、总计 ≤ 10 MiB）与可选 `labels`（如每帧时间戳标注）。
-  - 通过现有 `agent-runtime` `/v1/bash` 分片安全读取（自适应 `max_output_chars` 截断、防路径穿越与符号链接逃逸、SHA256 完整性与 JPEG/PNG/WebP 魔数校验），免重编 Rust Runtime 镜像。
+  - 优先通过 `agent-runtime` `POST /v1/read_bytes` 流式读取并做有界截断、防路径穿越与符号链接逃逸、SHA256 完整性与 JPEG/PNG/WebP 魔数校验；若旧版 Runtime 返回 `404`，自动回退到 `/v1/bash` 分片安全读取，免强制同步升级旧版 Runtime 镜像。
   - 将多张关键帧组装为单条 `Role: user` 的多模态消息送入当前视觉模型（或 `tool_models.analyze_image` 覆盖模型），仅向主对话返回结构化文本分析，不把 base64 大图永久写入主会话 JSONL 归档。
 - **折叠富文本内嵌本地关键帧**：
   - 当开启 `agents[].agent.rich: true` 并加载内置 `rich-message` skill 时，模型可在 `<telegram_rich_message>` 的 `<details><summary>...</summary>...</details>` 折叠块内引用 `![00:15 封面](workspace://.tg_media/frames/f01_00m15s.jpg)`；
@@ -67,7 +67,7 @@ Redis key：无新增，复用现有 `<prefix>message_full:c<chat>:u<message_id>
 
 ### 对已有部署的迁移步骤
 
-1. 升级前：若通过 `send_telegram_file` 发送 `> 2 MiB`（最高 `50 MiB`）的音视频或大文件，需同步升级 `agent-runtime` 镜像至包含 `POST /v1/read_bytes` 的版本（对旧版 `agent-runtime` 仅支持 `≤ 2 MiB` 小文件回退读取，且现有 `bot-prod` 共享新版 `agent-runtime` 100% 向后兼容）。
+1. 升级前：若通过 `send_telegram_file` 发送 `> 2 MiB`（最高 `50 MiB`）的音视频或大文件，或希望 `stage_telegram_media` 启用 `POST /v1/write_bytes` 零 base64 流式落盘及工作区图片 `POST /v1/read_bytes` 直读，建议同步升级 `agent-runtime` 镜像至包含 `POST /v1/read_bytes` 与 `POST /v1/write_bytes` 的版本；未升级旧版 `agent-runtime` 时，Bot 收到 `404` 会自动回退旧路径（`stage_telegram_media` 回退 `/v1/write` + `/v1/bash` 分块，`analyze_image` / `send_telegram_file` 对 `≤ 2 MiB` 文件回退 `/v1/bash`），与旧版 Runtime 100% 向后兼容。
 2. 升级后：若需要模型在 Runtime 内处理 Telegram 音视频/文档（例如配合 `media-asr` skill 转写语音或视频），在目标 agent（或子 agent）的 `agent.tools`（或 `skills[].tools`）中加入 `stage_telegram_media`；若需要模型把 `/workspace` 中生成的 `.srt`/`.md`/`.txt`/`.pdf` 等文件发回当前群聊，加入 `send_telegram_file`；如需自定义大小/频次上限，配置 `agent_v3.runtime.max_media_bytes`、`max_send_file_bytes`、`max_send_files_per_turn`。
 
 ### 回滚方式
