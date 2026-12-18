@@ -147,7 +147,7 @@ fn runtime_skill_snapshot_rejects_symlinks_malformed_utf8_and_capacity_overflow(
         assert!(FrozenSkillSnapshot::load(Some(&child_link_root)).is_err());
 
         let skill_link_root = fixture.path().join("skill-link-root");
-        fs::create_dir(skill_link_root.join("alpha")).unwrap();
+        fs::create_dir_all(skill_link_root.join("alpha")).unwrap();
         symlink(
             target.join("alpha/SKILL.md"),
             skill_link_root.join("alpha/SKILL.md"),
@@ -434,7 +434,7 @@ fn runtime_skill_environment_rejects_unreadable_file_when_access_is_denied() {
     write_skill(root.path(), "alpha", b"# Alpha\nDescription\n");
     let env = root.path().join("alpha/.env");
     fs::write(&env, b"API_KEY=private-marker\n").unwrap();
-    fs::set_permissions(&env, fs::Permissions::from_mode(0)).unwrap();
+    fs::set_permissions(&env, fs::Permissions::from_mode(0o0)).unwrap();
     if fs::File::open(&env).is_err() {
         let error = FrozenSkillSnapshot::load(Some(root.path())).unwrap_err();
         assert!(!error.to_string().contains("private-marker"));

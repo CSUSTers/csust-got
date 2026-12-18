@@ -99,7 +99,11 @@ fn grep_stops_at_byte_and_elapsed_budgets_with_one_marker() {
     )
     .unwrap();
     let elapsed_output = finish_bounded_text(
-        stopped.then_some(String::new()).unwrap_or(elapsed_output),
+        if stopped {
+            String::new()
+        } else {
+            elapsed_output
+        },
         stopped || elapsed_budget.stopped(),
     );
 

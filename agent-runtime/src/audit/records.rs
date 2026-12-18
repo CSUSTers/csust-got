@@ -232,7 +232,7 @@ pub(super) enum AuditRecord<'a> {
         #[serde(flatten)]
         request: CompletionAuditRequest<'a>,
         #[serde(flatten)]
-        completion: CompletionAuditRecord,
+        completion: Box<CompletionAuditRecord>,
     },
 }
 

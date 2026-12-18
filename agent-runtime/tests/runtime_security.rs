@@ -214,6 +214,33 @@ fn underlying_filesystem_capacity_is_checked_before_mutation() {
     let error = budget.reserve_replace(&file, 7).unwrap_err();
     assert_eq!(fs::read(&file).unwrap(), b"stable");
     assert!(error.to_string().contains("filesystem capacity"));
+
+    // Replacing an existing file still requires free space for the full temporary file
+    let tight =
+        WorkspaceBudget::with_capacity_probe(root.path(), 1_024, Arc::new(|_| Ok(3))).unwrap();
+    let temp_err = tight.reserve_replace(&file, 6).unwrap_err();
+    assert!(temp_err.to_string().contains("filesystem capacity"));
+}
+
+#[cfg(unix)]
+#[test]
+fn workspace_budget_excludes_runtime_jails_and_tolerates_unreadable_sibling_dir() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let root = tempdir().unwrap();
+    let jails = root.path().join(".runtime-jails/ns-a/cmd-1");
+    fs::create_dir_all(&jails).unwrap();
+    fs::write(jails.join("huge.bin"), vec![0_u8; 64]).unwrap();
+
+    let locked = root.path().join("ns-a/locked");
+    fs::create_dir_all(&locked).unwrap();
+    fs::write(locked.join("secret.txt"), b"x").unwrap();
+    fs::set_permissions(&locked, fs::Permissions::from_mode(0o000)).unwrap();
+
+    let budget = WorkspaceBudget::new(root.path(), 16).unwrap();
+    let res = budget.reserve_replace(root.path().join("ns-b/ok.txt"), 12);
+    fs::set_permissions(&locked, fs::Permissions::from_mode(0o700)).unwrap();
+    assert!(res.is_ok(), "unexpected budget error: {res:?}");
 }
 
 #[test]

@@ -128,9 +128,9 @@ impl CommandSupervisor {
         #[cfg(not(target_os = "linux"))]
         {
             let _ = (config, rlimits, exec_helper);
-            return Err(SupervisorError::Unavailable(
+            Err(SupervisorError::Unavailable(
                 "agent runtime production execution requires Linux".to_string(),
-            ));
+            ))
         }
         #[cfg(target_os = "linux")]
         {
@@ -179,7 +179,15 @@ impl CommandSupervisor {
             match &self.inner.backend {
                 #[cfg(target_os = "linux")]
                 SupervisorBackend::Production { cgroups, .. } => {
-                    cgroups.recover_stale().map_err(SupervisorError::from)?;
+                    let cgroups = cgroups.clone();
+                    tokio::task::spawn_blocking(move || cgroups.recover_stale())
+                        .await
+                        .map_err(|error| {
+                            SupervisorError::Cleanup(format!(
+                                "stale cgroup recovery task failed: {error}"
+                            ))
+                        })?
+                        .map_err(SupervisorError::from)?;
                 }
                 #[cfg(any(test, feature = "c7-test-support"))]
                 SupervisorBackend::Direct { faults, .. } => {

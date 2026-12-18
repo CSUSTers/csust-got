@@ -153,7 +153,7 @@ impl JsonlAuditSink {
         let record = AuditRecord::Completion {
             identity: &transaction.identity,
             request: CompletionAuditRequest::from(&transaction.request),
-            completion: CompletionAuditRecord::from(completion),
+            completion: Box::new(CompletionAuditRecord::from(completion)),
         };
         self.persist(&record)
             .map_err(|error| self.latch_unhealthy(error))

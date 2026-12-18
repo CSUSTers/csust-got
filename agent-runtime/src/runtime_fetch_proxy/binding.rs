@@ -49,9 +49,9 @@ impl RuntimeFetchProxy {
         #[cfg(not(target_os = "linux"))]
         {
             let _ = (namespace, run_id, command_id, effective_timeout, health);
-            return Ok(CommandBindingLease {
+            Ok(CommandBindingLease {
                 lifecycle: CommandLifecycleLease::from_entry(None),
-            });
+            })
         }
         #[cfg(target_os = "linux")]
         {

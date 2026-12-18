@@ -1,4 +1,5 @@
 use super::super::*;
+use crate::scan::TRUNCATION_MARKER;
 
 pub(in crate::exec) struct CollectedOutput {
     pub(super) text: String,
@@ -16,10 +17,6 @@ where
         let read = reader.read(&mut buffer).await?;
         if read == 0 {
             break;
-        }
-        if limit == 0 {
-            bytes.extend_from_slice(&buffer[..read]);
-            continue;
         }
         let retained = read.min(limit.saturating_sub(bytes.len()));
         bytes.extend_from_slice(&buffer[..retained]);

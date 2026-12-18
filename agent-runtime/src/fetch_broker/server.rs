@@ -169,21 +169,44 @@ where
 
     #[cfg(target_os = "linux")]
     pub async fn serve(&self) -> Result<(), BrokerError> {
-        use tokio::net::UnixListener;
+        use tokio::{
+            net::UnixListener,
+            signal::unix::{SignalKind, signal},
+        };
 
         prepare_socket_path(&self.state.config.socket_path)?;
         let listener =
             UnixListener::bind(&self.state.config.socket_path).map_err(BrokerError::Io)?;
         set_socket_permissions(&self.state.config.socket_path, self.state.config.peer_gid)?;
         let _socket = OwnedSocket::capture(&self.state.config.socket_path)?;
+        let mut terminate = signal(SignalKind::terminate()).map_err(BrokerError::Io)?;
+        let mut interrupt = signal(SignalKind::interrupt()).map_err(BrokerError::Io)?;
         loop {
-            let (mut stream, _) = listener.accept().await.map_err(BrokerError::Io)?;
+            let mut stream = tokio::select! {
+                _ = terminate.recv() => break,
+                _ = interrupt.recv() => break,
+                accepted = listener.accept() => match accepted {
+                    Ok((stream, _)) => stream,
+                    Err(error) => {
+                        eprintln!("agent-fetch-broker: accept failed: {error}");
+                        tokio::time::sleep(Duration::from_millis(50)).await;
+                        continue;
+                    }
+                },
+            };
             let accepted_at = Instant::now();
             let Some(admission) = self.state.admit_pre_auth(accepted_at) else {
                 let _ = stream.shutdown().await;
                 continue;
             };
-            let raw_peer = stream.peer_cred().map_err(BrokerError::Io)?;
+            let raw_peer = match stream.peer_cred() {
+                Ok(peer) => peer,
+                Err(error) => {
+                    eprintln!("agent-fetch-broker: peer_cred failed: {error}");
+                    let _ = stream.shutdown().await;
+                    continue;
+                }
+            };
             let peer = PeerCred {
                 uid: raw_peer.uid(),
                 gid: raw_peer.gid(),
@@ -196,6 +219,7 @@ where
                 }
             });
         }
+        Ok(())
     }
 
     #[cfg(not(target_os = "linux"))]

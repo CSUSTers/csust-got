@@ -1,6 +1,5 @@
 use super::{BodyStream, ConnectError, PinnedConnector, ReviewedRequest, UpstreamResponse};
 use crate::fetch_policy::{ApprovedTarget, TargetHost};
-use async_trait::async_trait;
 use bytes::Bytes;
 use futures_util::StreamExt as _;
 use http::{HeaderValue, Request, header};
@@ -43,7 +42,6 @@ impl fmt::Debug for PinnedHttpClient {
     }
 }
 
-#[async_trait]
 impl PinnedConnector for PinnedHttpClient {
     async fn execute(
         &self,

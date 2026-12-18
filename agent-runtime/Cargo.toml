@@ -9,8 +9,7 @@ default = []
 c7-test-support = []
 
 [dependencies]
-async-compression = { version = "0.4", features = ["tokio", "gzip", "deflate", "zlib", "brotli"] }
-async-trait = "0.1"
+async-compression = { version = "0.4", features = ["tokio", "gzip", "zlib", "brotli"] }
 anyhow = "1"
 axum = "0.8"
 bytes = "1"
@@ -18,7 +17,6 @@ cap-fs-ext = "4.0.2"
 cap-std = "4.0.2"
 diffy = "0.5"
 futures-util = "0.3"
-fs2 = "0.4"
 getrandom = "0.4"
 hickory-resolver = { version = "0.26", default-features = false, features = ["tokio"] }
 http = "1"
@@ -31,7 +29,7 @@ rustls = { version = "0.23", default-features = false, features = ["ring", "std"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha2 = "0.11"
-tokio = { version = "1", features = ["full"] }
+tokio = { version = "1", features = ["fs", "io-std", "io-util", "macros", "net", "process", "rt", "rt-multi-thread", "signal", "sync", "time"] }
 tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }
 tokio-util = { version = "0.7", features = ["io", "rt"] }
 tracing = "0.1"
@@ -54,3 +52,8 @@ flate2 = "1"
 tempfile = "3"
 tokio = { version = "1", features = ["test-util"] }
 tower = { version = "0.5", features = ["util"] }
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = "symbols"

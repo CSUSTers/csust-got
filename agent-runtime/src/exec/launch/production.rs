@@ -11,7 +11,8 @@ pub(super) struct PreparedProductionCommand {
     pub(super) lifecycle: CommandLifecycleLease,
 }
 
-pub(super) fn prepare<F>(
+#[allow(clippy::too_many_arguments)]
+pub(super) async fn prepare<F>(
     supervisor: &CommandSupervisor,
     cgroups: &CgroupManager,
     exec_helper: &Path,
@@ -26,16 +27,28 @@ pub(super) fn prepare<F>(
 where
     F: FnOnce() -> Result<CommandLaunch, String>,
 {
-    let group = cgroups.create(identity).map_err(|_| {
-        supervisor.inner.health.latch_enforcement_failure();
-        SupervisorError::Unavailable(supervisor.inner.health.reason())
-    })?;
+    let group = {
+        let cgroups = cgroups.clone();
+        let identity = identity.clone();
+        tokio::task::spawn_blocking(move || cgroups.create(&identity))
+            .await
+            .map_err(|_| {
+                supervisor.inner.health.latch_enforcement_failure();
+                SupervisorError::Unavailable(supervisor.inner.health.reason())
+            })?
+            .map_err(|_| {
+                supervisor.inner.health.latch_enforcement_failure();
+                SupervisorError::Unavailable(supervisor.inner.health.reason())
+            })?
+    };
     #[cfg(feature = "c7-test-support")]
     if spawn_controls.fixture_cpu_stat
-        && std::fs::write(group.path().join("cpu.stat"), "usage_usec 0\n").is_err()
+        && tokio::fs::write(group.path().join("cpu.stat"), "usage_usec 0\n")
+            .await
+            .is_err()
     {
         supervisor.inner.health.latch_enforcement_failure();
-        let _ = group.kill_wait_remove_blocking();
+        let _ = group.kill_wait_remove().await;
         return Err(SupervisorError::Unavailable(
             supervisor.inner.health.reason(),
         ));
@@ -48,7 +61,7 @@ where
     {
         Ok(launch) => launch,
         Err(error) => {
-            let cleanup_error = group.kill_wait_remove_blocking().err();
+            let cleanup_error = group.kill_wait_remove().await.err();
             if cleanup_error.is_some() {
                 supervisor.inner.health.latch_cleanup_failure();
             }
@@ -68,7 +81,8 @@ where
             &launch.lifecycle,
             cleanup_dir,
             error.to_string(),
-        );
+        )
+        .await;
     }
     let lifecycle = launch.lifecycle;
     let spec = ExecSpec {
@@ -86,17 +100,20 @@ where
             &lifecycle,
             cleanup_dir,
             error.to_string(),
-        );
+        )
+        .await;
     }
     #[cfg(not(feature = "c7-test-support"))]
-    let spawn_result = spawn_exec_helper_with_control(exec_helper, &spec, launch.control_source);
+    let spawn_result =
+        spawn_exec_helper_with_control_async(exec_helper, &spec, launch.control_source).await;
     #[cfg(feature = "c7-test-support")]
-    let spawn_result = spawn_exec_helper_with_control_and_controls(
+    let spawn_result = spawn_exec_helper_with_control_and_controls_async(
         exec_helper,
         &spec,
         launch.control_source,
         spawn_controls.clone(),
-    );
+    )
+    .await;
     match spawn_result {
         Ok(spawned) => Ok(PreparedProductionCommand {
             child: spawned.child,
@@ -108,9 +125,9 @@ where
         }),
         Err(_) => {
             supervisor.inner.health.latch_enforcement_failure();
-            match revoke_before_cgroup_cleanup(&lifecycle, &supervisor.inner.health) {
+            match revoke_before_cgroup_cleanup(&lifecycle, &supervisor.inner.health).await {
                 Ok(()) => {
-                    let cleanup_error = group.kill_wait_remove_blocking().err();
+                    let cleanup_error = group.kill_wait_remove().await.err();
                     if cleanup_error.is_some() {
                         supervisor.inner.health.latch_cleanup_failure();
                     }
@@ -137,16 +154,16 @@ where
     }
 }
 
-fn reject_launch_before_spawn(
+async fn reject_launch_before_spawn(
     supervisor: &CommandSupervisor,
     group: CommandCgroup,
     lifecycle: &CommandLifecycleLease,
     cleanup_dir: Option<PathBuf>,
     reason: String,
 ) -> Result<PreparedProductionCommand, SupervisorError> {
-    match revoke_before_cgroup_cleanup(lifecycle, &supervisor.inner.health) {
+    match revoke_before_cgroup_cleanup(lifecycle, &supervisor.inner.health).await {
         Ok(()) => {
-            let cleanup_error = group.kill_wait_remove_blocking().err();
+            let cleanup_error = group.kill_wait_remove().await.err();
             if cleanup_error.is_some() {
                 supervisor.inner.health.latch_cleanup_failure();
             }
@@ -173,18 +190,15 @@ fn reject_launch_before_spawn(
     }
 }
 
-pub(super) fn revoke_before_cgroup_cleanup(
+pub(super) async fn revoke_before_cgroup_cleanup(
     lifecycle: &CommandLifecycleLease,
     health: &BashHealth,
 ) -> Result<(), String> {
-    let runtime = tokio::runtime::Handle::try_current()
-        .map_err(|error| format!("runtime is unavailable for command binding cleanup: {error}"))?;
-    tokio::task::block_in_place(|| {
-        runtime
-            .block_on(lifecycle.revoke_and_wait_with_slow_observer(|| {
-                health.latch_cleanup_failure();
-            }))
-            .map(|_| ())
-            .map_err(|error| error.to_string())
-    })
+    lifecycle
+        .revoke_and_wait_with_slow_observer(|| {
+            health.latch_cleanup_failure();
+        })
+        .await
+        .map(|_| ())
+        .map_err(|error| error.to_string())
 }

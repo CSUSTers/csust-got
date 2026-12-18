@@ -120,14 +120,7 @@ impl RuntimeFetchSecurity {
     }
 
     pub fn shell_environment(&self) -> Vec<(String, String)> {
-        vec![
-            ("PATH".to_string(), SHELL_PATH.to_string()),
-            ("HOME".to_string(), "/tmp".to_string()),
-            (
-                "AGENT_FETCH_CONTROL_FD".to_string(),
-                COMMAND_CONTROL_FD.to_string(),
-            ),
-        ]
+        default_shell_environment()
     }
 
     pub fn socket_path(&self) -> &Path {
@@ -224,13 +217,19 @@ impl fmt::Display for RuntimeSecurityError {
 
 impl std::error::Error for RuntimeSecurityError {}
 
+pub(crate) fn default_shell_environment() -> Vec<(String, String)> {
+    vec![
+        ("PATH".to_string(), SHELL_PATH.to_string()),
+        ("HOME".to_string(), "/tmp".to_string()),
+        (
+            "AGENT_FETCH_CONTROL_FD".to_string(),
+            COMMAND_CONTROL_FD.to_string(),
+        ),
+    ]
+}
+
 fn random_command_id() -> Result<String, RuntimeSecurityError> {
     let mut bytes = [0_u8; 16];
     getrandom::fill(&mut bytes).map_err(|_| RuntimeSecurityError::Randomness)?;
-    let mut output = String::with_capacity(32);
-    for byte in bytes {
-        use std::fmt::Write as _;
-        write!(&mut output, "{byte:02x}").expect("writing to a String cannot fail");
-    }
-    Ok(output)
+    Ok(crate::hex_string(&bytes))
 }

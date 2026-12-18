@@ -27,6 +27,8 @@ pub(in crate::exec) fn cleanup_command_process_group(child_id: Option<u32>) -> R
         .ok_or_else(|| format!("command process id {child_id} is not positive"))?;
     match kill_process_group(pid, Signal::KILL) {
         Ok(()) | Err(Errno::SRCH) => Ok(()),
+        #[cfg(target_os = "macos")]
+        Err(Errno::PERM) => Ok(()),
         Err(error) => Err(error.to_string()),
     }
 }

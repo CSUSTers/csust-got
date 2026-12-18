@@ -21,6 +21,7 @@ const DEFAULT_SKILLS_ROOT: &str = "skills";
 const DEFAULT_TRACE_PATH: &str = "logs/runtime-traces.jsonl";
 const DEFAULT_LISTEN_ADDR: &str = "0.0.0.0:8080";
 const DEFAULT_MAX_OUTPUT_CHARS: usize = 12_000;
+const MAX_OUTPUT_CHARS_LIMIT: usize = 1024 * 1024;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct FetchClaimLimits {
@@ -226,7 +227,7 @@ impl RuntimeConfig {
                 &get,
                 "AGENT_RUNTIME_MAX_OUTPUT_CHARS",
                 DEFAULT_MAX_OUTPUT_CHARS,
-                usize::MAX,
+                MAX_OUTPUT_CHARS_LIMIT,
             )?,
             trace_jsonl_path,
             exec_helper: optional_supplied_path(&get, "AGENT_RUNTIME_EXEC_HELPER")?,

@@ -49,6 +49,7 @@ mod real_cgroup {
                 12_000,
                 None,
             )
+            .await
             .unwrap()
             .wait()
             .await
@@ -97,6 +98,7 @@ mod real_cgroup {
                 12_000,
                 None,
             )
+            .await
             .unwrap()
             .wait()
             .await

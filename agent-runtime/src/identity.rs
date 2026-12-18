@@ -37,10 +37,7 @@ impl RuntimeIdentity {
 }
 
 pub(crate) fn namespace_storage_key(namespace: &str) -> String {
-    Sha256::digest(namespace.as_bytes())
-        .iter()
-        .map(|byte| format!("{byte:02x}"))
-        .collect()
+    crate::hex_string(&Sha256::digest(namespace.as_bytes()))
 }
 
 pub(crate) fn command_jail_root(

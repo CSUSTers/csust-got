@@ -43,7 +43,6 @@ mod linux_proxy {
         },
         runtime_security::RuntimeFetchSecurity,
     };
-    use async_trait::async_trait;
     use http::{HeaderMap, StatusCode};
     use std::{
         io,
@@ -63,7 +62,6 @@ mod linux_proxy {
 
     struct IdentityResolver;
 
-    #[async_trait]
     impl Resolver for IdentityResolver {
         async fn resolve_all(&self, _host: &str) -> Result<Vec<IpAddr>, ResolveError> {
             Ok(vec![IpAddr::V4(Ipv4Addr::new(8, 8, 8, 8))])
@@ -72,7 +70,6 @@ mod linux_proxy {
 
     struct IdentityConnector;
 
-    #[async_trait]
     impl PinnedConnector for IdentityConnector {
         async fn execute(
             &self,

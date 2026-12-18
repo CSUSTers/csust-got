@@ -49,7 +49,7 @@ impl CommandLifecycleLease {
         let control_reader = tokio::spawn(async move {
             control
                 .await
-                .map(|()| ControlReport::default())
+                .map(|()| ControlReport)
                 .map_err(RuntimeFetchProxyError::new)
         });
         let guardian = tokio::spawn(async move {

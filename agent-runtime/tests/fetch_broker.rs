@@ -13,7 +13,6 @@ use agent_runtime::{
     },
     runtime_security::RuntimeFetchSecurity,
 };
-use async_trait::async_trait;
 use bytes::Bytes;
 use flate2::{
     Compression,
@@ -2048,7 +2047,6 @@ impl ScriptedResolver {
     }
 }
 
-#[async_trait]
 impl Resolver for ScriptedResolver {
     async fn resolve_all(&self, _host: &str) -> Result<Vec<IpAddr>, ResolveError> {
         self.calls.fetch_add(1, Ordering::Relaxed);
@@ -2100,7 +2098,6 @@ impl ScriptedConnector {
     }
 }
 
-#[async_trait]
 impl PinnedConnector for ScriptedConnector {
     async fn execute(
         &self,
@@ -2140,7 +2137,6 @@ impl DrainingConnector {
     }
 }
 
-#[async_trait]
 impl PinnedConnector for DrainingConnector {
     async fn execute(
         &self,
@@ -2175,7 +2171,6 @@ impl GatedStreamingConnector {
     }
 }
 
-#[async_trait]
 impl PinnedConnector for GatedStreamingConnector {
     async fn execute(
         &self,
@@ -2213,7 +2208,6 @@ impl PendingConnector {
     }
 }
 
-#[async_trait]
 impl PinnedConnector for PendingConnector {
     async fn execute(
         &self,
@@ -2247,7 +2241,6 @@ impl PendingResponseConnector {
     }
 }
 
-#[async_trait]
 impl PinnedConnector for PendingResponseConnector {
     async fn execute(
         &self,

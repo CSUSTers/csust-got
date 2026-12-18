@@ -14,11 +14,11 @@ mod read;
 mod tests;
 
 pub use grep::{
-    GREP_MAX_ELAPSED, GREP_MAX_ENTRIES, GREP_MAX_SCANNED_BYTES, ScanBudget, ScanLimits,
-    finish_bounded_text, grep_reader_bounded,
+    GREP_MAX_ELAPSED, GREP_MAX_ENTRIES, GREP_MAX_LINE_BYTES, GREP_MAX_SCANNED_BYTES, ScanBudget,
+    ScanLimits, grep_reader_bounded,
 };
 pub use read::{
-    BoundedText, READ_CHUNK_BYTES, TRUNCATION_MARKER, read_text_bounded,
+    BoundedText, READ_CHUNK_BYTES, TRUNCATION_MARKER, finish_bounded_text, read_text_bounded,
     read_text_bounded_cancellable,
 };
 

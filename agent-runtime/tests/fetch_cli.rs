@@ -162,10 +162,8 @@ fn c7_output_policy_and_internal_terminal_errors_map_exact_exit_codes() {
 
 #[cfg(target_os = "linux")]
 fn linux_cli_fixture_lock() -> std::fs::File {
-    use fs2::FileExt as _;
-
     let executable = std::fs::File::open(env!("CARGO_BIN_EXE_fetch")).unwrap();
-    executable.lock_exclusive().unwrap();
+    executable.lock().unwrap();
     executable
 }
 

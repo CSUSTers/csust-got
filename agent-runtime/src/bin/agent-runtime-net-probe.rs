@@ -9,6 +9,7 @@ fn main() -> anyhow::Result<()> {
         Some("unix-connect") if args.next().is_none() => unix_connect(),
         Some("syscall") => syscall_probe(args.next().as_deref(), args.next()),
         Some("clone") => clone_probe(args.next().as_deref(), args.next()),
+        Some("kill") => kill_probe(args.next().as_deref(), args.next()),
         _ => anyhow::bail!("invalid probe arguments"),
     }
 }
@@ -166,6 +167,15 @@ fn syscall_probe(syscall: Option<&str>, trailing: Option<String>) -> anyhow::Res
             }
             Some("bpf") => libc::syscall(libc::SYS_bpf, 0, std::ptr::null::<u8>(), 0),
             Some("pidfd_getfd") => libc::syscall(libc::SYS_pidfd_getfd, -1, -1, 0),
+            Some("pidfd_send_signal") => libc::syscall(
+                libc::SYS_pidfd_send_signal,
+                -1,
+                0,
+                std::ptr::null::<u8>(),
+                0,
+            ),
+            Some("tkill") => libc::syscall(libc::SYS_tkill, libc::getpid(), 0),
+            Some("tgkill_nonpositive") => libc::syscall(libc::SYS_tgkill, -1, 1, 0),
             Some("clone3") => libc::syscall(libc::SYS_clone3, std::ptr::null::<u8>(), 0),
             _ => anyhow::bail!("invalid syscall name"),
         }
@@ -191,6 +201,24 @@ fn clone_probe(flag: Option<&str>, trailing: Option<String>) -> anyhow::Result<(
             0,
         )
     })
+}
+
+#[cfg(target_os = "linux")]
+fn kill_probe(pid: Option<&str>, trailing: Option<String>) -> anyhow::Result<()> {
+    if trailing.is_some() {
+        anyhow::bail!("invalid kill probe arguments");
+    }
+    let pid = match pid {
+        Some("self") => unsafe { libc::getpid() },
+        Some(raw) => raw.parse::<libc::pid_t>()?,
+        None => anyhow::bail!("missing kill target pid"),
+    };
+    let result = unsafe { libc::syscall(libc::SYS_kill, pid, 0) };
+    if result == 0 {
+        println!("kill=ok");
+        return Ok(());
+    }
+    report_syscall(result)
 }
 
 #[cfg(target_os = "linux")]

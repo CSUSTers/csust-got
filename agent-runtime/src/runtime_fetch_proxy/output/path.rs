@@ -1,5 +1,7 @@
 use super::super::{RuntimeFetchProxyError, output_error};
-use cap_fs_ext::DirExt as _;
+use crate::workspace_fs::{
+    adjacent_temporary_name_io, is_symlink_loop, open_or_create_dir_nofollow,
+};
 use cap_std::{ambient_authority, fs::Dir};
 use std::{
     ffi::OsString,
@@ -63,20 +65,7 @@ pub(super) fn open_output_parent_nofollow(
 }
 
 fn open_or_create_output_dir(parent: &Dir, name: &Path) -> Result<Dir, RuntimeFetchProxyError> {
-    match parent.open_dir_nofollow(name) {
-        Ok(directory) => Ok(directory),
-        Err(error) if error.kind() == io::ErrorKind::NotFound => {
-            if let Err(error) = parent.create_dir(name)
-                && error.kind() != io::ErrorKind::AlreadyExists
-            {
-                return Err(output_error(error));
-            }
-            parent
-                .open_dir_nofollow(name)
-                .map_err(classify_output_parent_error)
-        }
-        Err(error) => Err(classify_output_parent_error(error)),
-    }
+    open_or_create_dir_nofollow(parent, name, true).map_err(classify_output_parent_error)
 }
 
 fn classify_output_parent_error(error: io::Error) -> RuntimeFetchProxyError {
@@ -85,16 +74,6 @@ fn classify_output_parent_error(error: io::Error) -> RuntimeFetchProxyError {
     } else {
         output_error(error)
     }
-}
-
-#[cfg(unix)]
-fn is_symlink_loop(error: &io::Error) -> bool {
-    error.raw_os_error() == Some(libc::ELOOP)
-}
-
-#[cfg(not(unix))]
-fn is_symlink_loop(_error: &io::Error) -> bool {
-    false
 }
 
 pub(super) fn reject_cap_destination(
@@ -114,17 +93,8 @@ pub(super) fn reject_cap_destination(
 pub(super) fn unique_temporary_name(
     destination: &OsString,
 ) -> Result<OsString, RuntimeFetchProxyError> {
-    let mut nonce = [0_u8; 8];
-    getrandom::fill(&mut nonce)
-        .map_err(|_| RuntimeFetchProxyError::new("create output temporary name failed"))?;
-    let suffix = nonce
-        .iter()
-        .map(|byte| format!("{byte:02x}"))
-        .collect::<String>();
-    Ok(OsString::from(format!(
-        ".{}.agent-runtime-{suffix}.tmp",
-        destination.to_string_lossy()
-    )))
+    adjacent_temporary_name_io(destination)
+        .map_err(|_| RuntimeFetchProxyError::new("create output temporary name failed"))
 }
 
 #[cfg(test)]

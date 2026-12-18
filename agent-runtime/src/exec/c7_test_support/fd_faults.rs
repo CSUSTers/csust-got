@@ -79,6 +79,7 @@ async fn run_success_control() -> bool {
             1024,
             None,
         )
+        .await
         .unwrap();
     let output = handle.wait().await.unwrap();
     assert_eq!(output.exit_code, 0);
@@ -113,20 +114,24 @@ async fn run_fault_row(
     let lifecycle = launch.lifecycle.clone();
     let identity = CommandIdentity::new("c7", stage, &command_id);
     let cgroup_path = cgroup_root.join(identity.cgroup_name());
-    let current = supervisor.start_command_with_launch(
-        identity,
-        marker_target(&marker),
-        move || Ok(launch),
-        Duration::from_secs(2),
-        1024,
-        None,
-    );
+    let current = supervisor
+        .start_command_with_launch(
+            identity,
+            marker_target(&marker),
+            move || Ok(launch),
+            Duration::from_secs(2),
+            1024,
+            None,
+        )
+        .await;
     let binding_phase = lifecycle.phase().unwrap().unwrap();
     let binding_registry_entries = proxy.active_binding_count().unwrap();
     let cgroup_cleanup_count = cleanup.fixture_kill_log().len();
     let deferred_cleanup_count = supervisor.deferred_cleanup_count_for_tests().await;
     let reason = health.reason();
-    let subsequent = supervisor.start(marker_target(&marker), Vec::new(), Duration::from_secs(1));
+    let subsequent = supervisor
+        .start(marker_target(&marker), Vec::new(), Duration::from_secs(1))
+        .await;
     FdFaultRowReceipt {
         stage,
         current_command_failed: matches!(current, Err(SupervisorError::Unavailable(_))),

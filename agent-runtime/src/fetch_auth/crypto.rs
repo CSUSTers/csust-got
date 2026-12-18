@@ -111,7 +111,7 @@ pub(super) fn base64url_decode(value: &str) -> Option<Vec<u8>> {
     let remainder = bytes.len() % 4;
     let full_end = full_chunks * 4;
 
-    for chunk in bytes[..full_end].chunks_exact(4) {
+    for chunk in bytes[..full_end].as_chunks::<4>().0 {
         let a = base64url_value(chunk[0])?;
         let b = base64url_value(chunk[1])?;
         let c = base64url_value(chunk[2])?;
@@ -157,7 +157,7 @@ fn base64url_value(byte: u8) -> Option<u8> {
     }
 }
 
-pub(super) fn constant_time_eq(expected: &[u8], supplied: &[u8]) -> bool {
+pub(crate) fn constant_time_eq(expected: &[u8], supplied: &[u8]) -> bool {
     let mut difference = expected.len() ^ supplied.len();
     for (index, expected_byte) in expected.iter().copied().enumerate() {
         difference |= usize::from(expected_byte ^ supplied.get(index).copied().unwrap_or_default());

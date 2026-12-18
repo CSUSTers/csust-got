@@ -63,9 +63,9 @@ pub use spawn::install_exec_fds;
 #[cfg(any(test, feature = "c7-test-support"))]
 use spawn::spawn_direct;
 #[cfg(all(target_os = "linux", not(feature = "c7-test-support")))]
-use spawn::spawn_exec_helper_with_control;
+use spawn::spawn_exec_helper_with_control_async;
 #[cfg(all(feature = "c7-test-support", target_os = "linux"))]
-use spawn::{SpawnControls, spawn_exec_helper_with_control_and_controls};
+use spawn::{SpawnControls, spawn_exec_helper_with_control_and_controls_async};
 pub use spawn::{SpawnedExecHelper, spawn_exec_helper};
 #[cfg(any(test, target_os = "linux", feature = "c7-test-support"))]
 use spawn::{serialize_exec_spec, validate_environment};
@@ -87,8 +87,6 @@ pub use supervisor::{CommandHandle, CommandSupervisor};
 const MAX_EXEC_SPEC_BYTES: usize = 32 * 1024;
 #[cfg(any(test, target_os = "linux", feature = "c7-test-support"))]
 const OUTPUT_READ_BUFFER_SIZE: usize = 8 * 1024;
-#[cfg(any(test, target_os = "linux", feature = "c7-test-support"))]
-const TRUNCATION_MARKER: &str = "\n[truncated]";
 #[cfg(any(test, target_os = "linux", feature = "c7-test-support"))]
 const CPU_POLL_INTERVAL: Duration = Duration::from_millis(50);
 pub const EXEC_CONFIG_FD: i32 = 3;

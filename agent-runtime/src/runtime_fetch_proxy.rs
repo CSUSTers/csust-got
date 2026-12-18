@@ -167,7 +167,7 @@ impl RuntimeFetchProxy {
                 getrandom::fill(&mut bytes).map_err(|_| {
                     RuntimeFetchProxyError::new("runtime could not create a command identity")
                 })?;
-                Ok(bytes.iter().map(|byte| format!("{byte:02x}")).collect())
+                Ok(crate::hex_string(&bytes))
             }
         }
     }
@@ -194,16 +194,6 @@ impl RuntimeFetchProxy {
     }
 
     pub fn shell_environment(&self) -> Vec<(String, String)> {
-        vec![
-            (
-                "PATH".to_string(),
-                crate::runtime_security::SHELL_PATH.to_string(),
-            ),
-            ("HOME".to_string(), "/tmp".to_string()),
-            (
-                "AGENT_FETCH_CONTROL_FD".to_string(),
-                crate::exec::COMMAND_CONTROL_FD.to_string(),
-            ),
-        ]
+        crate::runtime_security::default_shell_environment()
     }
 }

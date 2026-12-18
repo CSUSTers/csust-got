@@ -10,7 +10,7 @@ use crate::{
 use tokio::io::{AsyncRead, AsyncWrite};
 
 pub(super) enum PreAuthOutcome {
-    Authenticated(VerifiedClaims),
+    Authenticated(Box<VerifiedClaims>),
     Finished,
 }
 
@@ -65,7 +65,7 @@ where
     write_broker_frame(writer, &BrokerFrame::Authenticated)
         .await
         .map_err(protocol_io)?;
-    Ok(PreAuthOutcome::Authenticated(claims))
+    Ok(PreAuthOutcome::Authenticated(Box::new(claims)))
 }
 
 async fn serve_probe<W, R, C, A>(
