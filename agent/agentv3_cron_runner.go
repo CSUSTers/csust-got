@@ -5,13 +5,11 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
-	"net/url"
 	"slices"
 	"strings"
 	"time"
 	"unicode/utf8"
 
-	"csust-got/config"
 	"csust-got/cronjob"
 
 	tb "gopkg.in/telebot.v3"
@@ -181,15 +179,9 @@ func (s *agentCronService) sendReport(ctx context.Context, task cronjob.Task) (*
 	if len(parts) == 0 {
 		return receipt, errCronMissingResult
 	}
-	transport := http.DefaultTransport
-	if config.BotConfig != nil && config.BotConfig.Proxy != "" {
-		proxy, err := url.Parse(config.BotConfig.Proxy)
-		if err != nil {
-			return receipt, err
-		}
-		proxyTransport := &http.Transport{Proxy: http.ProxyURL(proxy)}
-		defer proxyTransport.CloseIdleConnections()
-		transport = proxyTransport
+	transport, err := sharedBotHTTPTransport()
+	if err != nil {
+		return receipt, err
 	}
 	// Telebot's Send lacks a context argument. A private sender binds every HTTP
 	// request to the report deadline without mutating the interactive bot client.

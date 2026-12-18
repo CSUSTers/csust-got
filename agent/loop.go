@@ -752,12 +752,31 @@ func (a *CustomAgent) executeToolCall(ctx context.Context, tc schema.ToolCall) *
 	return schema.ToolMessage(result, tc.ID, schema.WithToolName(name))
 }
 
+type safeToolError interface {
+	error
+	safeToolMessage() string
+}
+
+type safeDomainError string
+
+func (e safeDomainError) Error() string           { return string(e) }
+func (e safeDomainError) safeToolMessage() string { return string(e) }
+
+type safeDetailError struct {
+	cause error
+	msg   string
+}
+
+func (e safeDetailError) Error() string           { return e.msg }
+func (e safeDetailError) Unwrap() error           { return e.cause }
+func (e safeDetailError) safeToolMessage() string { return e.msg }
+
 // Upstream errors can contain request URLs, credentials and response bodies.
 func safeAgentError(err error) string {
 	for _, known := range []error{
 		context.Canceled, context.DeadlineExceeded, errModelStreamIdle, errEmptyFinalResponse, errSubAgentRequest,
 		errInvalidMsgID, errNegativeRecentSeconds, errNegativeAfterMessageID, errNegativeBeforeMessageID, errInvalidLimitFrom,
-		errRuntimeEnvCapability, errRuntimeEnvResponse, errRuntimeClientUnspecified, errUnknownTool,
+		errRuntimeEnvCapability, errRuntimeEnvResponse, errRuntimeClientUnspecified, errUnknownTool, errTelegramRichMissingResult,
 	} {
 		if errors.Is(err, known) {
 			return known.Error()
@@ -774,6 +793,9 @@ func safeAgentError(err error) string {
 	}
 	if message, ok := recoverableImageToolMessage(err); ok {
 		return message
+	}
+	if toolErr, ok := errors.AsType[safeToolError](err); ok {
+		return toolErr.safeToolMessage()
 	}
 	if _, ok := errors.AsType[net.Error](err); ok {
 		return "network request failed"

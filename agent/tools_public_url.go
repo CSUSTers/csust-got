@@ -307,6 +307,7 @@ func dialImageCandidates(ctx context.Context, deadline time.Time, targets []stri
 func newPublicImageHTTPClient(proxyURL *url.URL, serverName string, deadline time.Time) *http.Client {
 	dialer := &net.Dialer{Timeout: agentImageDialTimeout}
 	transport := &http.Transport{
+		DisableKeepAlives:     true,
 		TLSHandshakeTimeout:   15 * time.Second,
 		ResponseHeaderTimeout: 30 * time.Second,
 	}

@@ -5,6 +5,7 @@ import (
 	"errors"
 	"strings"
 	"testing"
+	"unicode/utf8"
 
 	"csust-got/config"
 
@@ -227,4 +228,28 @@ func TestSummarizeImageCaptionTruncatesLongCaptions(t *testing.T) {
 	got := summarizeImageCaption(caption)
 	assert.Len(t, got, 80)
 	assert.True(t, strings.HasSuffix(got, "..."))
+
+	cjk := strings.Repeat("图", 90)
+	gotCJK := summarizeImageCaption(cjk)
+	assert.True(t, utf8.ValidString(gotCJK))
+	assert.Equal(t, 80, utf8.RuneCountInString(gotCJK))
+	assert.True(t, strings.HasSuffix(gotCJK, "..."))
+}
+
+func TestImageContextUsesEffectiveModel(t *testing.T) {
+	oldCfg := config.BotConfig
+	t.Cleanup(func() { config.BotConfig = oldCfg })
+	config.BotConfig = &config.Config{
+		AgentV3: &config.AgentV3Config{
+			Model: &config.Model{Features: config.ModelFeatures{Image: true, ImageBase64Raw: true}},
+		},
+	}
+	tc := &TurnContext{
+		Config: &config.AgentConfig{
+			Model:    &config.Model{Features: config.ModelFeatures{Image: false, ImageBase64Raw: false}},
+			Features: config.FeatureSetting{Image: true},
+		},
+	}
+	assert.True(t, multimodalImageContextEnabled(tc))
+	assert.True(t, imageBase64RawEnabled(tc))
 }

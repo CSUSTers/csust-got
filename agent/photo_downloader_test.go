@@ -284,6 +284,25 @@ func TestPhotoDownloaderPreservesSDKSentinelErrors(t *testing.T) {
 	}
 }
 
+func TestPhotoDownloaderLookupChecksNonOKStatus(t *testing.T) {
+	setupPhotoDownloaderConfig(t)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusBadGateway)
+		_, _ = w.Write([]byte("<html>502 Bad Gateway</html>"))
+	}))
+	defer server.Close()
+	bot, err := tb.NewBot(tb.Settings{Offline: true, Token: "photo-502-token", URL: server.URL})
+	require.NoError(t, err)
+	d, err := telegramPhotoDownloaders.acquire(bot)
+	require.NoError(t, err)
+	defer telegramPhotoDownloaders.release(d)
+	_, err = d.lookup(t.Context(), "file-1")
+	require.Error(t, err)
+	var statusErr telegramPhotoStatusError
+	require.ErrorAs(t, err, &statusErr)
+	require.Equal(t, http.StatusBadGateway, statusErr.code)
+}
+
 func setupPhotoDownloaderConfig(t *testing.T) {
 	t.Helper()
 	oldConfig := config.BotConfig

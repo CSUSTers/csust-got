@@ -7,9 +7,11 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"regexp"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -23,13 +25,16 @@ import (
 )
 
 type fakeStageRuntime struct {
-	mu           sync.Mutex
-	files        map[string][]byte
-	writeCalls   int
-	bashCalls    int
-	cleanupCalls int
-	failWrite    func(req runtimeWriteRequest) (int, runtimeTextResponse)
-	failBash     func(req runtimeBashRequest) (int, runtimeBashResponse)
+	mu               sync.Mutex
+	files            map[string][]byte
+	writeCalls       int
+	writeBytesCalls  int
+	bashCalls        int
+	cleanupCalls     int
+	enableWriteBytes bool
+	lastWriteHeaders http.Header
+	failWrite        func(req runtimeWriteRequest) (int, runtimeTextResponse)
+	failBash         func(req runtimeBashRequest) (int, runtimeBashResponse)
 }
 
 var (
@@ -42,6 +47,55 @@ func newFakeStageRuntime(t *testing.T, authToken string) (*fakeStageRuntime, *Re
 	rt := &fakeStageRuntime{files: make(map[string][]byte)}
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
+		case "/v1/write_bytes":
+			rt.mu.Lock()
+			enabled := rt.enableWriteBytes
+			if !enabled {
+				rt.mu.Unlock()
+				w.WriteHeader(http.StatusNotFound)
+				return
+			}
+			rt.writeBytesCalls++
+			rt.lastWriteHeaders = r.Header.Clone()
+			rt.mu.Unlock()
+
+			targetPath := r.Header.Get("X-Runtime-Path")
+			if targetPath == "" || r.Header.Get("X-Runtime-Namespace") == "" || r.Header.Get("X-Runtime-Run-Id") == "" {
+				w.WriteHeader(http.StatusBadRequest)
+				_, _ = w.Write([]byte(`{"error":"missing required runtime headers"}`))
+				return
+			}
+			maxBytes := int64(64 * 1024 * 1024)
+			if rawMax := r.Header.Get("X-Runtime-Max-Bytes"); rawMax != "" {
+				parsed, err := strconv.ParseInt(rawMax, 10, 64)
+				if err != nil || parsed <= 0 {
+					w.WriteHeader(http.StatusBadRequest)
+					_, _ = w.Write([]byte(`{"error":"invalid X-Runtime-Max-Bytes"}`))
+					return
+				}
+				maxBytes = parsed
+			}
+			data, err := io.ReadAll(io.LimitReader(r.Body, maxBytes+1))
+			if err != nil {
+				w.WriteHeader(http.StatusBadRequest)
+				_, _ = w.Write([]byte(`{"error":"failed to read body"}`))
+				return
+			}
+			if int64(len(data)) > maxBytes {
+				w.WriteHeader(http.StatusRequestEntityTooLarge)
+				_, _ = w.Write([]byte(`{"error":"payload exceeds max_bytes"}`))
+				return
+			}
+			sum := sha256.Sum256(data)
+			rt.mu.Lock()
+			rt.files[targetPath] = data
+			rt.mu.Unlock()
+			_ = json.NewEncoder(w).Encode(runtimeWriteBytesResponse{
+				OK:           true,
+				Path:         targetPath,
+				BytesWritten: int64(len(data)),
+				SHA256:       hex.EncodeToString(sum[:]),
+			})
 		case "/v1/write":
 			var req runtimeWriteRequest
 			require.NoError(t, json.NewDecoder(r.Body).Decode(&req))
@@ -421,6 +475,14 @@ func TestStageTelegramMediaEnforcesSizeLimitAndCleansUp(t *testing.T) {
 		require.ErrorIs(t, err, errStageMediaTooLarge)
 
 		rt.mu.Lock()
+		assert.Equal(t, 0, len(rt.files))
+		rt.mu.Unlock()
+
+		// Also verify legacy chunked staging cleans up runtime temp files when size limit is exceeded mid-stream.
+		_, _, err = streamMediaToRuntime(t.Context(), tc, bytes.NewReader(bytes.Repeat([]byte{'x'}, 25)), stageMediaDir+"/legacy_big.mp4", 20)
+		require.ErrorIs(t, err, errStageMediaTooLarge)
+
+		rt.mu.Lock()
 		remaining := len(rt.files)
 		cleanups := rt.cleanupCalls
 		rt.mu.Unlock()
@@ -587,4 +649,76 @@ func TestStageTelegramMediaEdgeCases(t *testing.T) {
 		assert.Equal(t, 1, rt.cleanupCalls)
 		rt.mu.Unlock()
 	})
+}
+
+func TestStageTelegramMediaStreamingWriteBytes(t *testing.T) {
+	payload := bytes.Repeat([]byte{0x00, 0x01, 0xfe, 0xff, 'Z'}, 100)
+	wantSHA := sha256.Sum256(payload)
+	wantSHAHex := hex.EncodeToString(wantSHA[:])
+
+	tgSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/bottok/getFile":
+			var body map[string]string
+			require.NoError(t, json.NewDecoder(r.Body).Decode(&body))
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"ok": true,
+				"result": map[string]any{
+					"file_id":   body["file_id"],
+					"file_path": "media/" + body["file_id"] + ".ogg",
+				},
+			})
+		case "/file/bottok/media/v-stream.ogg":
+			_, _ = w.Write(payload)
+		case "/file/bottok/media/v-empty.ogg":
+			w.WriteHeader(http.StatusOK)
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	t.Cleanup(tgSrv.Close)
+
+	bot, err := tb.NewBot(tb.Settings{Token: "tok", URL: tgSrv.URL, Offline: true})
+	require.NoError(t, err)
+	rt, client := newFakeStageRuntime(t, "rt-secret")
+	rt.enableWriteBytes = true
+
+	chat := &tb.Chat{ID: -306}
+	tc := &TurnContext{
+		Bot: bot, ChatID: chat.ID, RuntimeClient: client, Namespace: "bot:tg:-306", RunID: "run-wb",
+		Message: &tb.Message{ID: 10, Chat: chat, Voice: &tb.Voice{File: tb.File{FileID: "v-stream"}, MIME: "audio/ogg"}},
+	}
+
+	out, err := (&stageTelegramMediaTool{}).InvokableRun(WithTurnContext(t.Context(), tc), `{"file_id":"v-stream","filename":"clip.ogg"}`)
+	require.NoError(t, err)
+	var res stageTelegramMediaResult
+	require.NoError(t, json.Unmarshal([]byte(out), &res))
+	assert.Equal(t, stageMediaDir+"/clip.ogg", res.Path)
+	assert.Equal(t, int64(len(payload)), res.Bytes)
+	assert.Equal(t, wantSHAHex, res.SHA256)
+
+	rt.mu.Lock()
+	assert.Equal(t, payload, rt.files[res.Path])
+	assert.Equal(t, 1, rt.writeBytesCalls)
+	assert.Zero(t, rt.writeCalls)
+	assert.Zero(t, rt.bashCalls)
+	assert.Equal(t, "Bearer rt-secret", rt.lastWriteHeaders.Get("Authorization"))
+	assert.Equal(t, "application/octet-stream", rt.lastWriteHeaders.Get("Content-Type"))
+	assert.Equal(t, "bot:tg:-306", rt.lastWriteHeaders.Get("X-Runtime-Namespace"))
+	assert.Equal(t, "run-wb", rt.lastWriteHeaders.Get("X-Runtime-Run-Id"))
+	assert.Equal(t, "/workspace", rt.lastWriteHeaders.Get("X-Runtime-Cwd"))
+	assert.Equal(t, stageMediaDir+"/clip.ogg", rt.lastWriteHeaders.Get("X-Runtime-Path"))
+	assert.NotEmpty(t, rt.lastWriteHeaders.Get("X-Runtime-Max-Bytes"))
+	rt.mu.Unlock()
+
+	tcEmpty := &TurnContext{
+		Bot: bot, ChatID: chat.ID, RuntimeClient: client, Namespace: "bot:tg:-306", RunID: "run-wb-empty",
+		Message: &tb.Message{ID: 11, Chat: chat, Voice: &tb.Voice{File: tb.File{FileID: "v-empty"}, MIME: "audio/ogg"}},
+	}
+	outEmpty, err := (&stageTelegramMediaTool{}).InvokableRun(WithTurnContext(t.Context(), tcEmpty), `{"file_id":"v-empty","filename":"empty.ogg"}`)
+	require.NoError(t, err)
+	var emptyRes stageTelegramMediaResult
+	require.NoError(t, json.Unmarshal([]byte(outEmpty), &emptyRes))
+	assert.Zero(t, emptyRes.Bytes)
+	assert.Empty(t, rt.files[emptyRes.Path])
 }

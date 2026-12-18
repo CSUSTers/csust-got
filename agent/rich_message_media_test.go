@@ -12,6 +12,7 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"time"
 
 	"csust-got/config"
 
@@ -433,4 +434,45 @@ func TestStreamAndNonStreamDeliveryWithWorkspaceRichMedia(t *testing.T) {
 		assert.Contains(t, multipartRichFields[0], "tg://photo?id=kf_1")
 		assert.Contains(t, multipartRichFields[0], "attach://kf_1")
 	})
+}
+
+func TestSendTelegramMultipartStreamNoDeadlockOnEarlyDoError(t *testing.T) {
+	oldCfg := config.BotConfig
+	config.BotConfig = config.NewBotConfig()
+	t.Cleanup(func() { config.BotConfig = oldCfg })
+
+	// Closed server guarantees client.Do fails immediately before reading the body.
+	closedSrv := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {}))
+	closedURL := closedSrv.URL
+	closedSrv.Close()
+
+	bot, err := tb.NewBot(tb.Settings{Token: "123:TOK", URL: closedURL, Offline: true})
+	require.NoError(t, err)
+
+	pr, pw := io.Pipe()
+	defer func() { _ = pw.Close() }()
+
+	done := make(chan error, 1)
+	go func() {
+		_, sendErr := sendTelegramMultipartStreamHTTP(
+			t.Context(),
+			bot,
+			telegramSendDocumentMethod,
+			map[string]string{telegramFieldChatID: "-100"},
+			telegramMultipartStreamFile{
+				FieldName: contextMessageTypeDocument,
+				FileName:  "blocked.bin",
+				Reader:    pr,
+				MaxBytes:  sendFileHardMaxBytes,
+			},
+		)
+		done <- sendErr
+	}()
+
+	select {
+	case sendErr := <-done:
+		require.Error(t, sendErr)
+	case <-time.After(3 * time.Second):
+		t.Fatal("sendTelegramMultipartStreamHTTP deadlocked on early client.Do error")
+	}
 }

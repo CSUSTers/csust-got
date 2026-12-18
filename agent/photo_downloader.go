@@ -17,7 +17,60 @@ import (
 	tb "gopkg.in/telebot.v3"
 )
 
-const maxTelegramPhotoDownloaders = 8
+const (
+	maxTelegramPhotoDownloaders = 8
+	telegramGetFileMaxRespBytes = int64(1 * 1024 * 1024)
+)
+
+type cachedProxyTransport struct {
+	mu        sync.Mutex
+	proxy     string
+	transport *http.Transport
+}
+
+var botProxyTransport cachedProxyTransport
+
+func sharedBotHTTPTransport() (http.RoundTripper, error) {
+	proxyRaw := ""
+	if config.BotConfig != nil {
+		proxyRaw = config.BotConfig.Proxy
+	}
+	if proxyRaw == "" {
+		return http.DefaultTransport, nil
+	}
+	botProxyTransport.mu.Lock()
+	if botProxyTransport.transport != nil && botProxyTransport.proxy == proxyRaw {
+		tr := botProxyTransport.transport
+		botProxyTransport.mu.Unlock()
+		return tr, nil
+	}
+	proxyURL, err := url.Parse(proxyRaw)
+	if err != nil {
+		botProxyTransport.mu.Unlock()
+		return nil, err
+	}
+	tr := http.DefaultTransport.(*http.Transport).Clone()
+	tr.Proxy = http.ProxyURL(proxyURL)
+	old := botProxyTransport.transport
+	botProxyTransport.proxy = proxyRaw
+	botProxyTransport.transport = tr
+	botProxyTransport.mu.Unlock()
+	if old != nil {
+		old.CloseIdleConnections()
+	}
+	return tr, nil
+}
+
+func closeSharedBotHTTPTransport() {
+	botProxyTransport.mu.Lock()
+	old := botProxyTransport.transport
+	botProxyTransport.proxy = ""
+	botProxyTransport.transport = nil
+	botProxyTransport.mu.Unlock()
+	if old != nil {
+		old.CloseIdleConnections()
+	}
+}
 
 type telegramPhotoDownloaderKey struct {
 	bot      *tb.Bot
@@ -184,7 +237,7 @@ func (d *telegramPhotoDownloader) lookup(ctx context.Context, fileID string) (tb
 		return tb.File{}, err
 	}
 	defer func() { _ = resp.Body.Close() }()
-	data, err := io.ReadAll(photoContextReader{ctx: ctx, reader: resp.Body})
+	data, err := io.ReadAll(io.LimitReader(photoContextReader{ctx: ctx, reader: resp.Body}, telegramGetFileMaxRespBytes))
 	if ctx.Err() != nil {
 		return tb.File{}, ctx.Err()
 	}
@@ -197,16 +250,26 @@ func (d *telegramPhotoDownloader) lookup(ctx context.Context, fileID string) (tb
 		Description string  `json:"description"`
 		File        tb.File `json:"result"`
 	}
-	if err := json.Unmarshal(data, &result); err != nil {
-		return tb.File{}, err
-	}
-	if !result.OK {
-		if err := tb.Err(result.Description); err != nil {
-			return tb.File{}, err
+	unmarshalErr := json.Unmarshal(data, &result)
+	if unmarshalErr == nil {
+		if !result.OK {
+			if err := tb.Err(result.Description); err != nil {
+				return tb.File{}, err
+			}
+			code := result.Code
+			if code == 0 {
+				code = resp.StatusCode
+			}
+			return tb.File{}, tb.NewError(code, result.Description, result.Description)
 		}
-		return tb.File{}, tb.NewError(result.Code, result.Description, result.Description)
+		if resp.StatusCode == http.StatusOK {
+			return result.File, nil
+		}
 	}
-	return result.File, nil
+	if resp.StatusCode != http.StatusOK {
+		return tb.File{}, telegramPhotoStatusError{code: resp.StatusCode}
+	}
+	return tb.File{}, unmarshalErr
 }
 
 func (d *telegramPhotoDownloader) httpClient(ctx context.Context) *http.Client {

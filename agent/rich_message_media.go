@@ -1,7 +1,6 @@
 package agentv3
 
 import (
-	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
@@ -11,14 +10,11 @@ import (
 	"io"
 	"mime/multipart"
 	"net/http"
-	"net/url"
 	"regexp"
 	"sort"
 	"strconv"
 	"strings"
 	"time"
-
-	"csust-got/config"
 
 	"go.uber.org/zap"
 	tb "gopkg.in/telebot.v3"
@@ -427,8 +423,35 @@ func sendTelegramMultipartStreamHTTP(
 	pr, pw := io.Pipe()
 	writer := multipart.NewWriter(pw)
 	contentType := writer.FormDataContentType()
-	done := make(chan streamMultipartWriteOutcome, 1)
 
+	streamCtx, cancelStream := context.WithCancel(ctx)
+	defer cancelStream()
+
+	endpoint := strings.TrimRight(bot.URL, "/") + "/bot" + bot.Token + "/" + method
+	req, err := http.NewRequestWithContext(streamCtx, http.MethodPost, endpoint, pr)
+	if err != nil {
+		_ = pr.Close()
+		_ = pw.Close()
+		return telegramMultipartStreamResult{}, safeTelegramMediaError(err, bot)
+	}
+	req.Header.Set("Content-Type", contentType)
+
+	client, err := newTelegramMultipartHTTPClient(bot, telegramMultipartStreamTimeout)
+	if err != nil {
+		_ = pr.Close()
+		_ = pw.Close()
+		return telegramMultipartStreamResult{}, err
+	}
+
+	abortWriter := func(cause error) {
+		cancelStream()
+		_ = pr.CloseWithError(cause)
+		if closer, ok := file.Reader.(io.Closer); ok {
+			_ = closer.Close()
+		}
+	}
+
+	done := make(chan streamMultipartWriteOutcome, 1)
 	go func() {
 		var outcome streamMultipartWriteOutcome
 		defer func() {
@@ -447,7 +470,7 @@ func sendTelegramMultipartStreamHTTP(
 			outcome.err = err
 			return
 		}
-		src := file.Reader
+		var src io.Reader = photoContextReader{ctx: streamCtx, reader: file.Reader}
 		if file.MaxBytes > 0 {
 			src = io.LimitReader(src, file.MaxBytes+1)
 		}
@@ -473,26 +496,9 @@ func sendTelegramMultipartStreamHTTP(
 		outcome.sha256 = hex.EncodeToString(hasher.Sum(nil))
 	}()
 
-	endpoint := strings.TrimRight(bot.URL, "/") + "/bot" + bot.Token + "/" + method
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, pr)
-	if err != nil {
-		_ = pr.CloseWithError(err)
-		<-done
-		return telegramMultipartStreamResult{}, safeTelegramMediaError(err, bot)
-	}
-	req.Header.Set("Content-Type", contentType)
-
-	client, cleanup, err := newTelegramMultipartHTTPClient(bot, telegramMultipartStreamTimeout)
-	if err != nil {
-		_ = pr.CloseWithError(err)
-		<-done
-		return telegramMultipartStreamResult{}, err
-	}
-	defer cleanup()
-
 	resp, doErr := client.Do(req)
 	if doErr != nil {
-		_ = pr.CloseWithError(doErr)
+		abortWriter(doErr)
 		outcome := <-done
 		if errors.Is(outcome.err, errSendFileTooLarge) || errors.Is(outcome.err, errSendFileEmpty) {
 			return telegramMultipartStreamResult{}, outcome.err
@@ -502,7 +508,7 @@ func sendTelegramMultipartStreamHTTP(
 	defer func() { _ = resp.Body.Close() }()
 
 	respBody, readErr := io.ReadAll(io.LimitReader(resp.Body, telegramMultipartMaxRespSize))
-	_ = pr.Close()
+	abortWriter(io.ErrClosedPipe)
 	outcome := <-done
 	if errors.Is(outcome.err, errSendFileTooLarge) || errors.Is(outcome.err, errSendFileEmpty) {
 		return telegramMultipartStreamResult{}, outcome.err
@@ -525,19 +531,12 @@ func sendTelegramMultipartStreamHTTP(
 	}, nil
 }
 
-func newTelegramMultipartHTTPClient(bot *tb.Bot, timeout time.Duration) (*http.Client, func(), error) {
-	client := &http.Client{Timeout: timeout}
-	cleanup := func() {}
-	if config.BotConfig != nil && config.BotConfig.Proxy != "" {
-		proxyURL, proxyErr := url.Parse(config.BotConfig.Proxy)
-		if proxyErr != nil {
-			return nil, cleanup, safeTelegramMediaError(proxyErr, bot)
-		}
-		transport := &http.Transport{Proxy: http.ProxyURL(proxyURL)}
-		client.Transport = transport
-		cleanup = transport.CloseIdleConnections
+func newTelegramMultipartHTTPClient(bot *tb.Bot, timeout time.Duration) (*http.Client, error) {
+	transport, err := sharedBotHTTPTransport()
+	if err != nil {
+		return nil, safeTelegramMediaError(err, bot)
 	}
-	return client, cleanup, nil
+	return &http.Client{Timeout: timeout, Transport: transport}, nil
 }
 
 func parseTelegramMultipartResponse(bot *tb.Bot, resp *http.Response, respBody []byte) ([]byte, error) {
@@ -585,55 +584,81 @@ func sendTelegramMultipartHTTP(
 		ctx = context.Background()
 	}
 
-	var bodyBuf bytes.Buffer
-	writer := multipart.NewWriter(&bodyBuf)
 	keys := make([]string, 0, len(fields))
 	for k := range fields {
 		keys = append(keys, k)
 	}
 	sort.Strings(keys)
-	for _, k := range keys {
-		if err := writer.WriteField(k, fields[k]); err != nil {
-			return nil, err
-		}
-	}
-	for _, f := range files {
-		part, err := writer.CreateFormFile(f.FieldName, f.FileName)
-		if err != nil {
-			return nil, err
-		}
-		if _, err := part.Write(f.Data); err != nil {
-			return nil, err
-		}
-	}
-	if err := writer.Close(); err != nil {
-		return nil, err
-	}
+
+	pr, pw := io.Pipe()
+	writer := multipart.NewWriter(pw)
+	contentType := writer.FormDataContentType()
 
 	endpoint := strings.TrimRight(bot.URL, "/") + "/bot" + bot.Token + "/" + method
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, &bodyBuf)
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, pr)
 	if err != nil {
+		_ = pr.Close()
+		_ = pw.Close()
 		return nil, safeTelegramMediaError(err, bot)
 	}
-	req.Header.Set("Content-Type", writer.FormDataContentType())
+	req.Header.Set("Content-Type", contentType)
 
-	client, cleanup, err := newTelegramMultipartHTTPClient(bot, telegramMultipartTimeout)
+	client, err := newTelegramMultipartHTTPClient(bot, telegramMultipartTimeout)
 	if err != nil {
+		_ = pr.Close()
+		_ = pw.Close()
 		return nil, err
 	}
-	defer cleanup()
+
+	done := make(chan struct{ err error }, 1)
+	go func() {
+		var writeErr error
+		defer func() {
+			_ = pw.CloseWithError(writeErr)
+			done <- struct{ err error }{err: writeErr}
+		}()
+		for _, k := range keys {
+			if err := writer.WriteField(k, fields[k]); err != nil {
+				writeErr = err
+				return
+			}
+		}
+		for _, f := range files {
+			part, err := writer.CreateFormFile(f.FieldName, f.FileName)
+			if err != nil {
+				writeErr = err
+				return
+			}
+			if _, err := part.Write(f.Data); err != nil {
+				writeErr = err
+				return
+			}
+		}
+		writeErr = writer.Close()
+	}()
 
 	resp, err := client.Do(req)
 	if err != nil {
+		_ = pr.CloseWithError(err)
+		<-done
 		return nil, safeTelegramMediaError(err, bot)
 	}
 	defer func() { _ = resp.Body.Close() }()
 
-	respBody, err := io.ReadAll(io.LimitReader(resp.Body, telegramMultipartMaxRespSize))
-	if err != nil {
-		return nil, safeTelegramMediaError(err, bot)
+	respBody, readErr := io.ReadAll(io.LimitReader(resp.Body, telegramMultipartMaxRespSize))
+	_ = pr.Close()
+	writeRes := <-done
+	if readErr != nil {
+		return nil, safeTelegramMediaError(readErr, bot)
 	}
-	return parseTelegramMultipartResponse(bot, resp, respBody)
+	body, parseErr := parseTelegramMultipartResponse(bot, resp, respBody)
+	if parseErr != nil {
+		return nil, parseErr
+	}
+	if writeRes.err != nil {
+		return nil, safeTelegramMediaError(writeRes.err, bot)
+	}
+	return body, nil
 }
 
 func truncateRunes(s string, maxRunes int) string {

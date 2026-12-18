@@ -186,6 +186,9 @@ func (sp *streamProcessor) process(existingMsg *tb.Message) (string, string, *tb
 			return "", "", nil, err
 		}
 		sp.placeholderMsg = sent
+		if sp.tc != nil {
+			sp.tc.SetProgressMsg(sent)
+		}
 		RecordProcessMessage(sp.tbCtx.Bot(), sent, sp.tbCtx.Message())
 	}
 	// Start periodic update ticker
@@ -268,6 +271,9 @@ func (sp *streamProcessor) deletePlaceholderAfterClearedStreamError() {
 	sp.mu.Unlock()
 	if sp.placeholderMsg == nil || sp.placeholderMsg.Chat == nil {
 		sp.placeholderMsg = nil
+		if sp.tc != nil {
+			sp.tc.SetProgressMsg(nil)
+		}
 		return
 	}
 	if bot := sp.tbCtx.Bot(); bot != nil {
@@ -276,6 +282,9 @@ func (sp *streamProcessor) deletePlaceholderAfterClearedStreamError() {
 		}
 	}
 	sp.placeholderMsg = nil
+	if sp.tc != nil {
+		sp.tc.SetProgressMsg(nil)
+	}
 }
 
 // unquoteJSONString attempts to decode a JSON-encoded string value.

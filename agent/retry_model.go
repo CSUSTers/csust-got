@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	randv2 "math/rand/v2"
 	"net"
 	"net/http"
 	"regexp"
@@ -19,7 +20,7 @@ import (
 	einoopenai "github.com/cloudwego/eino-ext/components/model/openai"
 	"github.com/cloudwego/eino/components/model"
 	"github.com/cloudwego/eino/schema"
-	goopenai "github.com/sashabaranov/go-openai"
+	goopenai "github.com/meguminnnnnnnnn/go-openai"
 	"go.uber.org/zap"
 )
 
@@ -50,6 +51,11 @@ func newRetryingChatModel(inner model.ToolCallingChatModel, cfg *config.Model) m
 	}
 }
 
+const (
+	defaultRetryInitialDelay = 500 * time.Millisecond
+	maxRetryBackoffDelay     = 30 * time.Second
+)
+
 // streamAttempt is one upstream stream whose context can be cancelled by the idle watchdog.
 type streamAttempt struct {
 	reader   *schema.StreamReader[*schema.Message]
@@ -59,6 +65,7 @@ type streamAttempt struct {
 	idle     atomic.Bool
 	mu       sync.Mutex
 	deadline time.Time
+	closed   bool
 }
 
 func (a *streamAttempt) armWatchdog(timeout time.Duration) {
@@ -67,6 +74,9 @@ func (a *streamAttempt) armWatchdog(timeout time.Duration) {
 	}
 	a.mu.Lock()
 	defer a.mu.Unlock()
+	if a.closed {
+		return
+	}
 	a.timeout = timeout
 	a.deadline = time.Now().Add(timeout)
 	a.timer = time.AfterFunc(timeout, a.onIdleTimer)
@@ -75,6 +85,10 @@ func (a *streamAttempt) armWatchdog(timeout time.Duration) {
 // onIdleTimer re-arms instead of cancelling when a chunk moved the deadline after the timer was scheduled.
 func (a *streamAttempt) onIdleTimer() {
 	a.mu.Lock()
+	if a.closed {
+		a.mu.Unlock()
+		return
+	}
 	if remaining := time.Until(a.deadline); remaining > 0 {
 		a.timer.Reset(remaining)
 		a.mu.Unlock()
@@ -92,7 +106,7 @@ func (a *streamAttempt) touch() {
 	}
 	a.mu.Lock()
 	defer a.mu.Unlock()
-	if a.timer != nil && !a.idle.Load() {
+	if !a.closed && a.timer != nil && !a.idle.Load() {
 		a.deadline = time.Now().Add(a.timeout)
 	}
 }
@@ -102,14 +116,23 @@ func (a *streamAttempt) close() {
 		return
 	}
 	a.mu.Lock()
+	if a.closed {
+		a.mu.Unlock()
+		return
+	}
+	a.closed = true
 	if a.timer != nil {
 		a.timer.Stop()
 	}
+	reader := a.reader
+	cancel := a.cancel
 	a.mu.Unlock()
-	if a.reader != nil {
-		a.reader.Close()
+	if reader != nil {
+		reader.Close()
 	}
-	a.cancel()
+	if cancel != nil {
+		cancel()
+	}
 }
 
 func (a *streamAttempt) classify(err error) error {
@@ -127,39 +150,31 @@ func modelRequestHeaders(ctx context.Context) model.Option {
 	return einoopenai.WithExtraHeader(headers)
 }
 
-// Generate and Stream hold one process-wide model-call slot for the whole call, so every model built by
-// buildModel (main agents, subagents, vision and progress models) is bounded by max_model_calls.
+// Generate and Stream hold one process-wide model-call slot for each active upstream attempt
+// (released across retry backoff sleeps), so every model built by buildModel is bounded by max_model_calls.
 func (m *retryingChatModel) Generate(ctx context.Context, input []*schema.Message, opts ...model.Option) (*schema.Message, error) {
-	limiter, err := acquireModelCallSlot(ctx)
-	if err != nil {
-		return nil, err
-	}
-	defer limiter.release()
 	opts = append(opts, modelRequestHeaders(ctx))
 	return retryModelCall(ctx, m, "generate", func() (*schema.Message, error) {
+		limiter, err := acquireModelCallSlot(ctx)
+		if err != nil {
+			return nil, err
+		}
+		defer limiter.release()
 		return m.inner.Generate(ctx, input, opts...)
 	})
 }
 
-// Stream keeps the slot until the forwarding goroutine finishes: upstream EOF, a non-retryable error, or the
-// caller closing the returned reader (observed at the next upstream chunk or idle timeout).
+// Stream keeps the slot while an upstream stream attempt is active, releasing it across retry
+// backoff sleeps and when the forwarding goroutine finishes.
 func (m *retryingChatModel) Stream(ctx context.Context, input []*schema.Message, opts ...model.Option) (*schema.StreamReader[*schema.Message], error) {
-	limiter, err := acquireModelCallSlot(ctx)
-	if err != nil {
-		return nil, err
-	}
 	retriesUsed := 0
 	opts = append(opts, modelRequestHeaders(ctx))
-	attempt, err := m.openStreamWithRetry(ctx, input, opts, &retriesUsed)
+	attempt, limiter, err := m.openStreamWithRetry(ctx, input, opts, &retriesUsed)
 	if err != nil {
-		limiter.release()
 		return nil, err
 	}
 	out, writer := schema.Pipe[*schema.Message](32)
-	go func() {
-		defer limiter.release()
-		m.forwardStreamWithRetry(ctx, input, opts, attempt, retriesUsed, writer)
-	}()
+	go m.forwardStreamWithRetry(ctx, input, opts, attempt, limiter, retriesUsed, writer)
 	return out, nil
 }
 
@@ -202,17 +217,22 @@ func retryModelCall[T any](ctx context.Context, m *retryingChatModel, op string,
 	}
 }
 
-func (m *retryingChatModel) openStreamWithRetry(ctx context.Context, input []*schema.Message, opts []model.Option, retriesUsed *int) (*streamAttempt, error) {
+func (m *retryingChatModel) openStreamWithRetry(ctx context.Context, input []*schema.Message, opts []model.Option, retriesUsed *int) (*streamAttempt, *slotLimiter, error) {
 	for {
+		limiter, err := acquireModelCallSlot(ctx)
+		if err != nil {
+			return nil, nil, err
+		}
 		attempt, err := m.openStreamAttempt(ctx, input, opts)
 		if err == nil {
-			return attempt, nil
+			return attempt, limiter, nil
 		}
+		limiter.release()
 		if !m.canRetry(ctx, err, *retriesUsed) {
-			return nil, err
+			return nil, nil, err
 		}
 		if sleepErr := m.sleepBeforeRetry(ctx, "stream", *retriesUsed, err); sleepErr != nil {
-			return nil, sleepErr
+			return nil, nil, sleepErr
 		}
 		*retriesUsed++
 	}
@@ -231,9 +251,10 @@ func (m *retryingChatModel) openStreamAttempt(ctx context.Context, input []*sche
 	return attempt, nil
 }
 
-func (m *retryingChatModel) forwardStreamWithRetry(ctx context.Context, input []*schema.Message, opts []model.Option, attempt *streamAttempt, retriesUsed int, out *schema.StreamWriter[*schema.Message]) {
+func (m *retryingChatModel) forwardStreamWithRetry(ctx context.Context, input []*schema.Message, opts []model.Option, attempt *streamAttempt, limiter *slotLimiter, retriesUsed int, out *schema.StreamWriter[*schema.Message]) {
 	defer out.Close()
 	current := attempt
+	currentLimiter := limiter
 	streamSent := false
 	clearPartial := func() bool {
 		if !streamSent {
@@ -246,6 +267,10 @@ func (m *retryingChatModel) forwardStreamWithRetry(ctx context.Context, input []
 		if current != nil {
 			current.close()
 			current = nil
+		}
+		if currentLimiter != nil {
+			currentLimiter.release()
+			currentLimiter = nil
 		}
 	}
 	defer closeCurrent()
@@ -274,7 +299,7 @@ func (m *retryingChatModel) forwardStreamWithRetry(ctx context.Context, input []
 			}
 			retriesUsed++
 
-			next, openErr := m.openStreamWithRetry(ctx, input, opts, &retriesUsed)
+			next, nextLimiter, openErr := m.openStreamWithRetry(ctx, input, opts, &retriesUsed)
 			if openErr != nil {
 				if clearPartial() {
 					return
@@ -283,6 +308,7 @@ func (m *retryingChatModel) forwardStreamWithRetry(ctx context.Context, input []
 				return
 			}
 			current = next
+			currentLimiter = nextLimiter
 			if clearPartial() {
 				return
 			}
@@ -317,12 +343,25 @@ func (m *retryingChatModel) sleepBeforeRetry(ctx context.Context, op string, ret
 
 func retryBackoffDelay(initial time.Duration, retryIndex int) time.Duration {
 	if initial <= 0 {
-		initial = 500 * time.Millisecond
+		initial = defaultRetryInitialDelay
 	}
-	if retryIndex <= 0 {
-		return initial
+	base := initial
+	if retryIndex > 0 {
+		shift := min(retryIndex, 30)
+		if base > maxRetryBackoffDelay>>shift {
+			base = maxRetryBackoffDelay
+		} else {
+			base <<= shift
+		}
 	}
-	return initial * time.Duration(1<<min(retryIndex, 30))
+	base = min(base, maxRetryBackoffDelay)
+	quarter := base / 4
+	if quarter <= 0 {
+		return base
+	}
+	lo := base - quarter
+	hi := min(base+quarter, maxRetryBackoffDelay)
+	return lo + time.Duration(randv2.Int64N(int64(hi-lo)+1))
 }
 
 func sleepWithContext(ctx context.Context, d time.Duration) error {
@@ -381,6 +420,9 @@ func isRetryableModelError(err error) bool {
 }
 
 func modelErrorHTTPStatus(err error) (int, bool) {
+	if tgErr, ok := errors.AsType[telegramPhotoStatusError](err); ok && tgErr.code > 0 {
+		return tgErr.code, true
+	}
 	var einoErr *einoopenai.APIError
 	if errors.As(err, &einoErr) && einoErr.HTTPStatusCode > 0 {
 		return einoErr.HTTPStatusCode, true
@@ -396,18 +438,32 @@ func modelErrorHTTPStatus(err error) (int, bool) {
 	return statusFromErrorString(err)
 }
 
-var statusCodePattern = regexp.MustCompile(`(?i)(?:status(?:\s+code)?|http\s+status|returned)\D+(\d{3})`)
+var (
+	expectedGotStatusPattern = regexp.MustCompile(`(?i)expected\s+status\s+\d{3}\s+but\s+got\s+(\d{3})\b`)
+	statusCodePattern        = regexp.MustCompile(`(?i)(?:(?:http\s+)?status(?:\s+code)?(?:\s*[:=]\s*|\s+(?:is\s+)?)|returned\s+)(?:http\s+)?(\d{3})\b`)
+)
 
 func statusFromErrorString(err error) (int, bool) {
 	if err == nil {
 		return 0, false
 	}
-	matches := statusCodePattern.FindStringSubmatch(err.Error())
+	msg := err.Error()
+	if matches := expectedGotStatusPattern.FindStringSubmatch(msg); len(matches) >= 2 {
+		return parseHTTPStatusCode(matches[1])
+	}
+	if strings.Contains(strings.ToLower(msg), "expected status") {
+		return 0, false
+	}
+	matches := statusCodePattern.FindStringSubmatch(msg)
 	if len(matches) < 2 {
 		return 0, false
 	}
-	status, convErr := strconv.Atoi(matches[1])
-	if convErr != nil {
+	return parseHTTPStatusCode(matches[1])
+}
+
+func parseHTTPStatusCode(raw string) (int, bool) {
+	status, err := strconv.Atoi(raw)
+	if err != nil || status < 100 || status > 599 {
 		return 0, false
 	}
 	return status, true
