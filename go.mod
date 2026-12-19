@@ -11,7 +11,7 @@ require (
 	github.com/eino-contrib/jsonschema v1.0.3
 	github.com/go-viper/mapstructure/v2 v2.5.0
 	github.com/meguminnnnnnnnn/go-openai v0.1.6
-	github.com/meilisearch/meilisearch-go v0.36.3
+	github.com/meilisearch/meilisearch-go v0.37.0
 	github.com/redis/go-redis/v9 v9.24.1
 	github.com/samber/lo v1.53.0
 	github.com/spf13/viper v1.21.0
