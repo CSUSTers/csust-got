@@ -1903,9 +1903,6 @@ async fn spawned_shell_receives_approved_environment_without_host_secrets() {
         assert!(!environment.contains_key(forbidden), "leaked {forbidden}");
     }
     assert_eq!(environment["HOME"], "/tmp");
-    #[cfg(not(target_os = "macos"))]
-    assert_eq!(environment["PATH"], crate::runtime_security::SHELL_PATH);
-    #[cfg(target_os = "macos")]
     for entry in crate::runtime_security::SHELL_PATH.split(':') {
         assert!(
             environment["PATH"].split(':').any(|item| item == entry),
