@@ -65,7 +65,9 @@ func (q *DeleteMsgQueue) Cancel(m *Message) error {
 }
 
 func (q *DeleteMsgQueue) fetch(ctx context.Context) ([]deleteMsgItem, int, error) {
-	raws, err := orm.PopQueue(ctx, q.queueName, 0, time.Now().Unix(), deleteMsgBatchSize)
+	popCtx, cancelPop := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+	defer cancelPop()
+	raws, err := orm.PopQueue(popCtx, q.queueName, 0, time.Now().Unix(), deleteMsgBatchSize)
 	if err != nil {
 		return nil, 0, err
 	}

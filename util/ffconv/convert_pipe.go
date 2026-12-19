@@ -61,7 +61,9 @@ func (c *FFConv) ConvertPipe2Pipe(ctx context.Context, r io.Reader, inputStreamF
 		cmd.Env = compiled.Env
 		cmd.WaitDelay = 3 * time.Second
 
+		stopPipe := context.AfterFunc(ctx, func() { _ = pipeW.CloseWithError(ctx.Err()) })
 		err := cmd.Run()
+		stopPipe()
 		if err != nil {
 			_ = pipeW.CloseWithError(err)
 			resultCh <- err

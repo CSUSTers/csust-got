@@ -51,7 +51,7 @@ func NewLogger() (*zap.Logger, func() error) {
 	// create log dir if not exists
 	if config.BotConfig.LogFileDir != "" {
 		if err := os.MkdirAll(config.BotConfig.LogFileDir, 0755); err != nil {
-			newBootstrapLogger().Fatal("Create log dir failed", zap.Error(err))
+			newBootstrapLogger().WithOptions(zap.AddCallerSkip(-1)).Fatal("Create log dir failed", zap.Error(err))
 		}
 	}
 	if config.BotConfig.DebugMode {

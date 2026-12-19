@@ -415,6 +415,8 @@ func sendVideoSticker(ctx tb.Context, sticker *tb.Sticker, filename string, emoj
 
 	convCtx, cancel := context.WithTimeout(context.Background(), singleVideoTimeout)
 	defer cancel()
+	stopReader := context.AfterFunc(convCtx, func() { _ = reader.Close() })
+	defer stopReader()
 	r, errCh := ff.ConvertPipe2File(convCtx, reader, input, filename+ext, outputArgs...)
 	if r != nil {
 		defer func() {
@@ -440,18 +442,31 @@ func sendVideoSticker(ctx tb.Context, sticker *tb.Sticker, filename string, emoj
 	})
 }
 
-func sendVideoStickerAsGif(ctx tb.Context, ff *ffconv.FFConv, reader io.Reader, outName, emoji string) error {
+func sendVideoStickerAsGif(ctx tb.Context, ff *ffconv.FFConv, reader io.ReadCloser, outName, emoji string) error {
 	convCtx, cancel := context.WithTimeout(context.Background(), singleVideoTimeout)
 	defer cancel()
+	stopReader := context.AfterFunc(convCtx, func() { _ = reader.Close() })
+	defer stopReader()
 
 	r, errCh := ff.Convert2GifFromReader(convCtx, reader, "webm")
+	var drained bool
+	abort := func() {
+		cancel()
+		_ = r.Close()
+		if !drained {
+			if runErr := <-errCh; runErr != nil {
+				log.Debug("ffmpeg aborted after error", zap.Error(runErr))
+			}
+			drained = true
+		}
+	}
 	defer func() {
 		_ = r.Close()
 	}()
 
 	tempFile, err := os.CreateTemp("", "*.gif")
 	if err != nil {
-		cancel()
+		abort()
 		log.Error("failed to create temp file", zap.Error(err))
 		err1 := ctx.Reply("convert to gif failed")
 		return errors.Join(err, err1)
@@ -463,13 +478,15 @@ func sendVideoStickerAsGif(ctx tb.Context, ff *ffconv.FFConv, reader io.Reader, 
 	}()
 
 	if _, err := io.Copy(tempFile, r); err != nil {
-		cancel()
+		abort()
 		log.Error("failed to copy", zap.Error(err))
 		err1 := ctx.Reply("convert to gif failed")
 		return errors.Join(err, err1)
 	}
 
-	if err := <-errCh; err != nil {
+	err = <-errCh
+	drained = true
+	if err != nil {
 		log.Error("failed to convert", zap.Error(err))
 		err1 := ctx.Reply("convert to gif failed")
 		return errors.Join(err, err1)
@@ -524,20 +541,22 @@ func convertPackSticker(ctx context.Context, bot *tb.Bot, s *tb.Sticker, outPath
 		ff := ffconv.FFConv{LogCmd: true}
 		convCtx, cancel := context.WithTimeout(ctx, packVideoTimeout)
 		defer cancel()
+		stopReader := context.AfterFunc(convCtx, func() { _ = fileR.Close() })
+		defer stopReader()
 		_, errCh := ff.ConvertPipe2File(convCtx, fileR, input, outPath, outputArgs...)
-		select {
-		case err := <-errCh:
-			if err != nil {
-				log.Error("failed to convert", zap.Error(err))
-			}
-			return err
-		case <-convCtx.Done():
+		if err := <-errCh; err != nil {
 			if errors.Is(convCtx.Err(), context.DeadlineExceeded) {
 				log.Error("wait ffmpeg exec result timeout", zap.String("filename", filepath.Base(outPath)), zap.String("convert_format", f))
 				setReplyMsg("convert video sticker failed")
+				return convCtx.Err()
 			}
-			return convCtx.Err()
+			if convCtx.Err() != nil {
+				return convCtx.Err()
+			}
+			log.Error("failed to convert", zap.Error(err))
+			return err
 		}
+		return nil
 	}
 
 	f := opt.StickerFormat()

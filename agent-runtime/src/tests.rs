@@ -1627,7 +1627,10 @@ async fn read_and_grep_reject_final_and_parent_symlink_escapes() {
 #[tokio::test]
 async fn write_rejects_symlink_swap_race() {
     use rustix::fs::{RenameFlags, renameat_with};
-    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    };
 
     let state = test_state();
     let workspace = test_workspace(&state, "bot:tg:-1");
@@ -1690,7 +1693,10 @@ async fn write_rejects_symlink_swap_race() {
 #[tokio::test]
 async fn read_and_grep_reject_symlink_swap_race() {
     use rustix::fs::{RenameFlags, renameat_with};
-    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    };
 
     let state = test_state();
     let workspace = test_workspace(&state, "bot:tg:-1");

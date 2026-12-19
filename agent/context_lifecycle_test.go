@@ -51,9 +51,16 @@ func TestContextUsesDeliveredFinalInsteadOfLivePlaceholder(t *testing.T) {
 	require.NotNil(t, answer)
 	require.Equal(t, "reliable final", answer.Text)
 	require.Contains(t, contextMessageIDs(contextMessages), 9)
-	full := loadFullContextMessages(current, []*ContextMessage{answer})
-	require.Len(t, full, 1)
-	require.Equal(t, "reliable final", full[0].Text)
+	history, err := LoadHistory(t.Context(), d.bot, current, 10)
+	require.NoError(t, err)
+	var answerFull *tb.Message
+	for _, msg := range history.FullMessages {
+		if msg != nil && msg.ID == stale.ID {
+			answerFull = msg
+		}
+	}
+	require.NotNil(t, answerFull)
+	require.Equal(t, "reliable final", answerFull.Text)
 	require.Equal(t, "...", current.ReplyTo.Text)
 }
 
@@ -124,8 +131,16 @@ func TestContextLifecycleSurvivesActiveStreamAndRestart(t *testing.T) {
 			require.Equal(t, !final, excluded)
 			if final {
 				require.Equal(t, "persisted final", resolved.Text)
-				full := loadFullContextMessages(current, []*ContextMessage{{ID: process.ID}})
-				require.Equal(t, "persisted final", full[0].Text)
+				history, err := LoadHistory(t.Context(), d.bot, current, 10)
+				require.NoError(t, err)
+				var found *tb.Message
+				for _, msg := range history.FullMessages {
+					if msg != nil && msg.ID == process.ID {
+						found = msg
+					}
+				}
+				require.NotNil(t, found)
+				require.Equal(t, "persisted final", found.Text)
 			}
 			loaded, err := loadReplySession(t.Context(), current, 10)
 			require.NoError(t, err)

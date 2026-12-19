@@ -112,7 +112,9 @@ func (s *agentCronStore) Reports(ctx context.Context, request cronjob.ReportsReq
 		}
 
 		if len(orphans) > 0 {
-			_ = s.client.ZRem(ctx, reportsKey, orphans...).Err()
+			if err := s.client.ZRem(ctx, reportsKey, orphans...).Err(); err != nil {
+				return nil, agentCronPublicError(err)
+			}
 		}
 		if len(members) < batchSize {
 			break

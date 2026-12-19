@@ -281,7 +281,7 @@ func (t *getContextTool) InvokableRun(ctx context.Context, argsJSON string, _ ..
 		query.LimitFrom = limitFrom
 		result, err = getFilteredMessageContext(ctx, tc.Bot, tc.Message, query)
 	} else {
-		result.Messages, err = getMessageContext(ctx, tc.Bot, tc.Message, limit)
+		result.Messages, _, err = getMessageContextWithFull(ctx, tc.Bot, tc.Message, limit)
 	}
 	if err != nil {
 		return "", fmt.Errorf("get_context: failed to get message context: %w", err)
@@ -495,8 +495,8 @@ func downloadImage(ctx context.Context, tc *TurnContext, fileID, imageURL string
 		if err != nil {
 			return "", fmt.Errorf("failed to get file info: %w", safeTelegramPhotoError(err, tc.Bot))
 		}
-		if fileInfo.FilePath == "" {
-			return "", fmt.Errorf("failed to get file info: %w", errStageMediaInvalidFilePath)
+		if err := validateTelegramFilePath(fileInfo.FilePath); err != nil {
+			return "", fmt.Errorf("failed to get file info: %w", err)
 		}
 		reader, err := downloader.downloadPath(ctx, fileInfo.FilePath)
 		if err != nil {

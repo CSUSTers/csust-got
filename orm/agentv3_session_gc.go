@@ -365,6 +365,7 @@ func (r *AgentV3SessionRepository) deletions(ctx context.Context, scope session.
 				}
 			}
 			current = &manifest
+			t.verifyRead = true
 			return t.handoffDeleting(s, d)
 		})
 		if err != nil {

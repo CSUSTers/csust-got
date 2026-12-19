@@ -300,6 +300,7 @@ func (r *AgentV3SessionRepository) updateLease(ctx context.Context, scope sessio
 			t.write(sessionRedisSet, d.meta, sessionEncode(meta))
 		}
 		sessionID = meta.SessionID
+		t.verifyRead = true
 		return nil
 	})
 	return sessionID, err
@@ -411,6 +412,7 @@ func (r *AgentV3SessionRepository) Reserve(ctx context.Context, req session.Rese
 				return session.ErrFence
 			}
 			out = previous
+			t.verifyRead = true
 			return t.ensurePending(s, d)
 		}
 		var meta *sessionMeta
@@ -512,6 +514,7 @@ func (r *AgentV3SessionRepository) Publish(ctx context.Context, scope session.Sc
 			if !found || sessionValidateNode(out, scope, d.id, true) != nil || !sessionSamePublication(out, intent.Node, digest, size, receipt) {
 				return session.ErrCorrupt
 			}
+			t.verifyRead = true
 			return nil
 		}
 		if run.Status != sessionIntentPending {
@@ -901,6 +904,7 @@ func (r *AgentV3SessionRepository) AbortIntent(ctx context.Context, scope sessio
 			return session.ErrCorrupt
 		}
 		aborted = true
+		t.verifyRead = true
 		if stored.Status != sessionIntentAborted {
 			stored.Status = sessionIntentAborted
 			t.write("hset", d.intents, stored.Node.RunID, sessionEncode(stored))

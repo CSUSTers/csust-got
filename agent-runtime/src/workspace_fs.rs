@@ -1374,7 +1374,10 @@ fn make_owner_dirs_removable(root: &Path) {
         }
         let mode = metadata.mode();
         if metadata.uid() == euid && (mode & 0o700) != 0o700 {
-            let _ = std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(mode | 0o700));
+            let _ = std::fs::set_permissions(
+                &dir,
+                std::fs::Permissions::from_mode((mode & 0o7777) | 0o700),
+            );
         }
         let Ok(entries) = std::fs::read_dir(&dir) else {
             continue;

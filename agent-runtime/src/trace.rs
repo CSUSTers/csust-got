@@ -17,7 +17,55 @@ pub struct JsonlTraceSink {
 
 struct TraceSinkInner {
     path: PathBuf,
-    file: Mutex<Option<File>>,
+    file: Mutex<Option<CachedTraceFile>>,
+}
+
+struct CachedTraceFile {
+    file: File,
+    #[cfg(unix)]
+    dev: u64,
+    #[cfg(unix)]
+    ino: u64,
+}
+
+impl CachedTraceFile {
+    fn open(path: &PathBuf) -> io::Result<Self> {
+        if let Some(parent) = path.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            create_dir_all(parent)?;
+        }
+        let file = OpenOptions::new().create(true).append(true).open(path)?;
+        #[cfg(unix)]
+        let (dev, ino) = {
+            use std::os::unix::fs::MetadataExt as _;
+            let meta = file.metadata()?;
+            (meta.dev(), meta.ino())
+        };
+        Ok(Self {
+            file,
+            #[cfg(unix)]
+            dev,
+            #[cfg(unix)]
+            ino,
+        })
+    }
+
+    fn matches_path(&self, path: &PathBuf) -> bool {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt as _;
+            match std::fs::metadata(path) {
+                Ok(meta) => meta.dev() == self.dev && meta.ino() == self.ino,
+                Err(_) => false,
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = path;
+            true
+        }
+    }
 }
 
 impl JsonlTraceSink {
@@ -44,22 +92,18 @@ impl JsonlTraceSink {
                 .file
                 .lock()
                 .map_err(|_| io::Error::other("trace sink lock poisoned"))?;
-            if guard.is_none() {
-                if let Some(parent) = inner.path.parent()
-                    && !parent.as_os_str().is_empty()
-                {
-                    create_dir_all(parent)?;
-                }
-                let file = OpenOptions::new()
-                    .create(true)
-                    .append(true)
-                    .open(&inner.path)?;
-                *guard = Some(file);
+            let needs_reopen = match guard.as_ref() {
+                Some(cached) => !cached.matches_path(&inner.path),
+                None => true,
+            };
+            if needs_reopen {
+                *guard = Some(CachedTraceFile::open(&inner.path)?);
             }
-            let file = guard.as_mut().expect("trace file initialized");
-            if let Err(error) = file
+            let cached = guard.as_mut().expect("trace file initialized");
+            if let Err(error) = cached
+                .file
                 .write_all(&payload_with_newline)
-                .and_then(|()| file.flush())
+                .and_then(|()| cached.file.flush())
             {
                 *guard = None;
                 return Err(error);

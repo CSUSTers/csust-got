@@ -14,6 +14,7 @@ use crate::{
 use cap_fs_ext::DirExt as _;
 use std::{
     ffi::OsString,
+    io,
     path::{Path, PathBuf},
     time::{Duration, Instant},
 };
@@ -387,12 +388,36 @@ fn prepare_proot_target_blocking(
     }
     add_proot_bind_arg(&mut target, Path::new("/etc"), "/etc");
     add_proot_bind_arg(&mut target, workspace, "/workspace");
-    if let Some(skills_root) = skills_root {
+    if let Some(skills_root) = skills_root
+        && match std::fs::symlink_metadata(skills_root) {
+            Ok(_) => true,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => false,
+            Err(error) => {
+                return Err(RuntimeError::internal(format!(
+                    "inspect skills root failed: {error}"
+                )));
+            }
+        }
+    {
         add_proot_bind_arg(&mut target, skills_root, "/skills");
-        if Path::new("/dev/null").exists() {
-            for rel_env in discover_skills_dotenv_paths(skills_root) {
-                let guest_path = join_virtual_path("/skills", &rel_env);
-                let mountpoint = jail_root.join("skills").join(&rel_env);
+        let dotenv_masks = discover_skills_dotenv_paths(skills_root)?;
+        let empty_dir_mask = jail_root.join(".empty-dotenv-mask");
+        let mut created_empty_dir = false;
+        for mask in dotenv_masks {
+            let guest_path = join_virtual_path("/skills", &mask.rel);
+            let mountpoint = jail_root.join("skills").join(&mask.rel);
+            if mask.is_dir {
+                if !created_empty_dir {
+                    std::fs::create_dir_all(&empty_dir_mask).map_err(|e| {
+                        RuntimeError::internal(format!("create skill mask dir failed: {e}"))
+                    })?;
+                    created_empty_dir = true;
+                }
+                std::fs::create_dir_all(&mountpoint).map_err(|e| {
+                    RuntimeError::internal(format!("create skill mask mountpoint failed: {e}"))
+                })?;
+                add_proot_bind_arg(&mut target, &empty_dir_mask, &guest_path);
+            } else if Path::new("/dev/null").exists() {
                 if let Some(parent) = mountpoint.parent() {
                     std::fs::create_dir_all(parent).map_err(|e| {
                         RuntimeError::internal(format!("create skill mask parent failed: {e}"))
@@ -427,10 +452,14 @@ fn add_proot_bind_arg(target: &mut ExecTarget, host: &Path, guest: &str) {
         .extend(["-b".to_string(), format!("{}:{guest}", host.display())]);
 }
 
-fn discover_skills_dotenv_paths(skills_root: &Path) -> Vec<PathBuf> {
-    let Ok(root_dir) = open_skills_root_nofollow(skills_root) else {
-        return Vec::new();
-    };
+#[derive(Debug, PartialEq, Eq, PartialOrd, Ord)]
+struct SkillDotenvMask {
+    rel: PathBuf,
+    is_dir: bool,
+}
+
+fn discover_skills_dotenv_paths(skills_root: &Path) -> Result<Vec<SkillDotenvMask>, RuntimeError> {
+    let root_dir = open_skills_root_nofollow(skills_root)?;
     struct Frame {
         dir: cap_std::fs::Dir,
         rel: PathBuf,
@@ -439,8 +468,9 @@ fn discover_skills_dotenv_paths(skills_root: &Path) -> Vec<PathBuf> {
     }
     let mut found = Vec::new();
     let mut stack: Vec<Frame> = Vec::new();
-    let mut current = Some((root_dir, PathBuf::new(), 0_usize));
-    while let Some((dir, rel, depth)) = current.take().or_else(|| {
+    let mut current: Option<Result<(cap_std::fs::Dir, PathBuf, usize), RuntimeError>> =
+        Some(Ok((root_dir, PathBuf::new(), 0_usize)));
+    while let Some(next) = current.take().or_else(|| {
         while let Some(frame) = stack.last_mut() {
             let Some(name) = frame.subdirs.pop() else {
                 stack.pop();
@@ -452,26 +482,37 @@ fn discover_skills_dotenv_paths(skills_root: &Path) -> Vec<PathBuf> {
             if frame.subdirs.is_empty() {
                 stack.pop();
             }
-            if let Ok(child) = opened {
-                return Some((child, child_rel, child_depth));
+            match opened {
+                Ok(child) => return Some(Ok((child, child_rel, child_depth))),
+                Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+                Err(error) => {
+                    return Some(Err(RuntimeError::internal(format!(
+                        "scan skills directory failed: {error}"
+                    ))));
+                }
             }
         }
         None
     }) {
+        let (dir, rel, depth) = next?;
         let mut subdirs = Vec::new();
         {
-            let Ok(entries) = dir.entries() else {
-                continue;
-            };
-            for entry in entries.flatten() {
-                let Ok(file_type) = entry.file_type() else {
-                    continue;
-                };
+            let entries = dir.entries().map_err(|error| {
+                RuntimeError::internal(format!("read skills directory failed: {error}"))
+            })?;
+            for entry in entries {
+                let entry = entry.map_err(|error| {
+                    RuntimeError::internal(format!("read skills entry failed: {error}"))
+                })?;
+                let file_type = entry.file_type().map_err(|error| {
+                    RuntimeError::internal(format!("inspect skills entry failed: {error}"))
+                })?;
                 let name = entry.file_name();
                 if is_dotenv_component(&name) {
-                    if !file_type.is_dir() {
-                        found.push(rel.join(&name));
-                    }
+                    found.push(SkillDotenvMask {
+                        rel: rel.join(&name),
+                        is_dir: file_type.is_dir(),
+                    });
                     continue;
                 }
                 if file_type.is_symlink() {
@@ -493,7 +534,7 @@ fn discover_skills_dotenv_paths(skills_root: &Path) -> Vec<PathBuf> {
         }
     }
     found.sort();
-    found
+    Ok(found)
 }
 
 fn parse_timeout(raw: &str) -> Option<Duration> {

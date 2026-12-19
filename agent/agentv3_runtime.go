@@ -305,7 +305,7 @@ func (c *RemoteRuntimeClient) ReadFileStream(ctx context.Context, req runtimeRea
 
 	resp, err := streamClient.Do(httpReq)
 	if err != nil {
-		return runtimeFileStream{}, safeRuntimeMediaError(err, c)
+		return runtimeFileStream{}, safeRuntimeErrorWithCause(err, errWorkspaceImageReadFailed)
 	}
 	if resp.StatusCode == http.StatusOK {
 		return runtimeFileStream{
@@ -326,7 +326,7 @@ func (c *RemoteRuntimeClient) ReadFileStream(ctx context.Context, req runtimeRea
 		Error string `json:"error"`
 	}
 	if json.Unmarshal(errBody, &parsed) == nil && strings.TrimSpace(parsed.Error) != "" {
-		return runtimeFileStream{}, safeRuntimeMediaMessageError(parsed.Error, c)
+		return runtimeFileStream{}, safeRuntimeMessageErrorWithCause(parsed.Error, errWorkspaceImageReadFailed, c)
 	}
 	return runtimeFileStream{}, fmt.Errorf("%w: HTTP %d", errRuntimeReadBytesInvalidStatus, resp.StatusCode)
 }

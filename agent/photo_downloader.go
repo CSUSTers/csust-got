@@ -36,6 +36,7 @@ func sharedBotHTTPTransport() (http.RoundTripper, error) {
 		proxyRaw = config.BotConfig.Proxy
 	}
 	if proxyRaw == "" {
+		closeSharedBotHTTPTransport()
 		return http.DefaultTransport, nil
 	}
 	botProxyTransport.mu.Lock()

@@ -114,8 +114,19 @@ impl WorkspaceBudget {
             ));
         }
         let old_len = existing_file_len(&destination)?;
+        let target_namespace = destination
+            .strip_prefix(&self.inner.root)
+            .ok()
+            .and_then(|rel| rel.components().next())
+            .and_then(|component| match component {
+                Component::Normal(name) => Some(self.inner.root.join(name)),
+                _ => None,
+            });
         if state.destinations.is_empty() {
-            state.baseline_bytes = Some(workspace_size(&self.inner.root)?);
+            state.baseline_bytes = Some(workspace_size(
+                &self.inner.root,
+                target_namespace.as_deref(),
+            )?);
         }
         state.destinations.insert(destination.clone());
         Ok(ReplaceReservation {
@@ -358,7 +369,10 @@ fn available_space(_path: &Path) -> io::Result<u64> {
     ))
 }
 
-fn workspace_size(root: &Path) -> Result<u64, WorkspaceBudgetError> {
+fn workspace_size(
+    root: &Path,
+    target_namespace_root: Option<&Path>,
+) -> Result<u64, WorkspaceBudgetError> {
     let mut total = 0_u64;
     let walker = WalkDir::new(root)
         .follow_links(false)
@@ -367,13 +381,13 @@ fn workspace_size(root: &Path) -> Result<u64, WorkspaceBudgetError> {
     for entry in walker {
         let entry = match entry {
             Ok(entry) => entry,
-            Err(error) if is_tolerable_walk_error(&error) => continue,
+            Err(error) if is_tolerable_walk_error(&error, target_namespace_root) => continue,
             Err(_) => return Err(WorkspaceBudgetError::new(WorkspaceBudgetErrorKind::Inspect)),
         };
         if entry.file_type().is_file() {
             let metadata = match entry.metadata() {
                 Ok(metadata) => metadata,
-                Err(error) if is_tolerable_walk_error(&error) => continue,
+                Err(error) if is_tolerable_walk_error(&error, target_namespace_root) => continue,
                 Err(_) => {
                     return Err(WorkspaceBudgetError::new(WorkspaceBudgetErrorKind::Inspect));
                 }
@@ -386,17 +400,22 @@ fn workspace_size(root: &Path) -> Result<u64, WorkspaceBudgetError> {
     Ok(total)
 }
 
-fn is_tolerable_walk_error(error: &walkdir::Error) -> bool {
+fn is_tolerable_walk_error(error: &walkdir::Error, target_namespace_root: Option<&Path>) -> bool {
     if error.depth() == 0 {
         return false;
     }
     let Some(io_error) = error.io_error() else {
         return false;
     };
-    matches!(
-        io_error.kind(),
-        io::ErrorKind::NotFound | io::ErrorKind::PermissionDenied
-    )
+    match io_error.kind() {
+        io::ErrorKind::NotFound => true,
+        io::ErrorKind::PermissionDenied => match (target_namespace_root, error.path()) {
+            (Some(ns_root), Some(err_path)) => !err_path.starts_with(ns_root),
+            (Some(_), None) => false,
+            (None, _) => true,
+        },
+        _ => false,
+    }
 }
 
 fn existing_file_len(path: &Path) -> Result<u64, WorkspaceBudgetError> {

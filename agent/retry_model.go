@@ -219,15 +219,10 @@ func retryModelCall[T any](ctx context.Context, m *retryingChatModel, op string,
 
 func (m *retryingChatModel) openStreamWithRetry(ctx context.Context, input []*schema.Message, opts []model.Option, retriesUsed *int) (*streamAttempt, *slotLimiter, error) {
 	for {
-		limiter, err := acquireModelCallSlot(ctx)
-		if err != nil {
-			return nil, nil, err
-		}
-		attempt, err := m.openStreamAttempt(ctx, input, opts)
+		attempt, limiter, err := m.openStreamAttemptWithSlot(ctx, input, opts)
 		if err == nil {
 			return attempt, limiter, nil
 		}
-		limiter.release()
 		if !m.canRetry(ctx, err, *retriesUsed) {
 			return nil, nil, err
 		}
@@ -238,16 +233,42 @@ func (m *retryingChatModel) openStreamWithRetry(ctx context.Context, input []*sc
 	}
 }
 
+func (m *retryingChatModel) openStreamAttemptWithSlot(ctx context.Context, input []*schema.Message, opts []model.Option) (*streamAttempt, *slotLimiter, error) {
+	limiter, err := acquireModelCallSlot(ctx)
+	if err != nil {
+		return nil, nil, err
+	}
+	transferred := false
+	defer func() {
+		if !transferred {
+			limiter.release()
+		}
+	}()
+	attempt, err := m.openStreamAttempt(ctx, input, opts)
+	if err != nil {
+		return nil, nil, err
+	}
+	transferred = true
+	return attempt, limiter, nil
+}
+
 func (m *retryingChatModel) openStreamAttempt(ctx context.Context, input []*schema.Message, opts []model.Option) (*streamAttempt, error) {
 	attemptCtx, cancel := context.WithCancel(ctx)
 	attempt := &streamAttempt{cancel: cancel}
 	attempt.armWatchdog(m.idleTimeout)
+	succeeded := false
+	defer func() {
+		if !succeeded {
+			attempt.close()
+		}
+	}()
 	reader, err := m.inner.Stream(attemptCtx, input, opts...)
 	if err != nil {
 		attempt.close()
 		return nil, attempt.classify(err)
 	}
 	attempt.reader = reader
+	succeeded = true
 	return attempt, nil
 }
 
@@ -439,8 +460,8 @@ func modelErrorHTTPStatus(err error) (int, bool) {
 }
 
 var (
-	expectedGotStatusPattern = regexp.MustCompile(`(?i)expected\s+status\s+\d{3}\s+but\s+got\s+(\d{3})\b`)
-	statusCodePattern        = regexp.MustCompile(`(?i)(?:(?:http\s+)?status(?:\s+code)?(?:\s*[:=]\s*|\s+(?:is\s+)?)|returned\s+)(?:http\s+)?(\d{3})\b`)
+	expectedGotStatusPattern = regexp.MustCompile(`(?i)expected\s+status\s+\d{3}(?:,?\s*but\s+|,\s*|\s+)got\s+(\d{3})\b`)
+	statusCodePattern        = regexp.MustCompile(`(?i)(?:(?:http\s+)?status(?:\s+code)?(?:\s*[:=]\s*|\s+(?:is\s+)?)|returned\s+(?:http\s+)?(?:status\s+)?)(?:http\s+)?(\d{3})(?:\s*(?:[:;,)\]]|$)|(?:\s+[A-Za-z][^0-9\s]*\b))`)
 )
 
 func statusFromErrorString(err error) (int, bool) {

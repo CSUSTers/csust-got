@@ -298,12 +298,18 @@ func newMessageStoreSeq() *atomic.Uint64 {
 const maxMessageStoreConcurrency = 64
 
 var (
-	messageStoreWG    sync.WaitGroup
-	messageStoreSem   = make(chan struct{}, maxMessageStoreConcurrency)
-	messageStoreAsync *sync.WaitGroup
+	messageStoreMu     sync.RWMutex
+	messageStoreClosed bool
+	messageStoreWG     sync.WaitGroup
+	messageStoreSem    = make(chan struct{}, maxMessageStoreConcurrency)
+	messageStoreAsync  *sync.WaitGroup
 )
 
 func drainMessageStore(timeout time.Duration) {
+	messageStoreMu.Lock()
+	messageStoreClosed = true
+	messageStoreMu.Unlock()
+
 	done := make(chan struct{})
 	go func() {
 		messageStoreWG.Wait()
@@ -326,9 +332,15 @@ func messageStoreMiddleware(next HandlerFunc) HandlerFunc {
 			if seq == 0 {
 				seq = messageStoreSeq.Add(1)
 			}
+			messageStoreMu.RLock()
+			if messageStoreClosed {
+				messageStoreMu.RUnlock()
+				return next(ctx)
+			}
 			select {
 			case messageStoreSem <- struct{}{}:
 			default:
+				messageStoreMu.RUnlock()
 				log.Warn("message store concurrency limit reached, dropping message", zap.Int("msg_id", m.ID))
 				return next(ctx)
 			}
@@ -337,6 +349,7 @@ func messageStoreMiddleware(next HandlerFunc) HandlerFunc {
 			if pending != nil {
 				pending.Add(1)
 			}
+			messageStoreMu.RUnlock()
 			go func() {
 				defer func() {
 					<-messageStoreSem

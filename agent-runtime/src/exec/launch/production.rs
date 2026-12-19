@@ -11,6 +11,37 @@ pub(super) struct PreparedProductionCommand {
     pub(super) lifecycle: CommandLifecycleLease,
 }
 
+struct PrepareCleanupGuard<'a> {
+    supervisor: &'a CommandSupervisor,
+    group: Option<CommandCgroup>,
+    lifecycle: Option<CommandLifecycleLease>,
+    cleanup_dir: Option<PathBuf>,
+}
+
+impl Drop for PrepareCleanupGuard<'_> {
+    fn drop(&mut self) {
+        if self.group.is_none() && self.lifecycle.is_none() && self.cleanup_dir.is_none() {
+            return;
+        }
+        if let Some(lifecycle) = self.lifecycle.take() {
+            lifecycle.request_revoke();
+        }
+        let group = self.group.take();
+        let cleanup_dir = self.cleanup_dir.take();
+        if group.is_some() || cleanup_dir.is_some() {
+            self.supervisor
+                .inner
+                .deferred
+                .retain(DeferredCommandCleanup::new_unlaunched(
+                    group,
+                    cleanup_dir,
+                    None,
+                ));
+            self.supervisor.inner.health.latch_cleanup_failure();
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn prepare<F>(
     supervisor: &CommandSupervisor,
@@ -41,19 +72,36 @@ where
                 SupervisorError::Unavailable(supervisor.inner.health.reason())
             })?
     };
+    let mut guard = PrepareCleanupGuard {
+        supervisor,
+        group: Some(group),
+        lifecycle: None,
+        cleanup_dir,
+    };
     #[cfg(feature = "c7-test-support")]
     if spawn_controls.fixture_cpu_stat
-        && tokio::fs::write(group.path().join("cpu.stat"), "usage_usec 0\n")
-            .await
-            .is_err()
+        && tokio::fs::write(
+            guard
+                .group
+                .as_ref()
+                .expect("group set")
+                .path()
+                .join("cpu.stat"),
+            "usage_usec 0\n",
+        )
+        .await
+        .is_err()
     {
         supervisor.inner.health.latch_enforcement_failure();
-        let _ = group.kill_wait_remove().await;
+        if let Some(group) = guard.group.take() {
+            let _ = group.kill_wait_remove().await;
+        }
+        guard.cleanup_dir = None;
         return Err(SupervisorError::Unavailable(
             supervisor.inner.health.reason(),
         ));
     }
-    let cgroup_name = group.name().to_string();
+    let cgroup_name = guard.group.as_ref().expect("group set").name().to_string();
     let cpu_budget = cgroups.limits().cpu_budget.min(timeout);
     let launch = match launch_factory
         .take()
@@ -61,6 +109,8 @@ where
     {
         Ok(launch) => launch,
         Err(error) => {
+            let group = guard.group.take().expect("group set");
+            guard.cleanup_dir = None;
             let cleanup_error = group.kill_wait_remove().await.err();
             if cleanup_error.is_some() {
                 supervisor.inner.health.latch_cleanup_failure();
@@ -74,19 +124,17 @@ where
             return Err(SupervisorError::Spawn(message));
         }
     };
+    guard.lifecycle = Some(launch.lifecycle);
     if let Err(error) = validate_environment(&launch.environment) {
-        return reject_launch_before_spawn(
-            supervisor,
-            group,
-            &launch.lifecycle,
-            cleanup_dir,
-            error.to_string(),
-        )
-        .await;
+        return reject_launch_before_spawn(&mut guard, error.to_string()).await;
     }
-    let lifecycle = launch.lifecycle;
     let spec = ExecSpec {
-        cgroup_procs: group.procs_path().to_path_buf(),
+        cgroup_procs: guard
+            .group
+            .as_ref()
+            .expect("group set")
+            .procs_path()
+            .to_path_buf(),
         program: target.program,
         args: target.args,
         cwd: target.cwd,
@@ -94,14 +142,7 @@ where
         rlimits: rlimits.clone(),
     };
     if let Err(error) = serialize_exec_spec(&spec) {
-        return reject_launch_before_spawn(
-            supervisor,
-            group,
-            &lifecycle,
-            cleanup_dir,
-            error.to_string(),
-        )
-        .await;
+        return reject_launch_before_spawn(&mut guard, error.to_string()).await;
     }
     #[cfg(not(feature = "c7-test-support"))]
     let spawn_result =
@@ -115,18 +156,29 @@ where
     )
     .await;
     match spawn_result {
-        Ok(spawned) => Ok(PreparedProductionCommand {
-            child: spawned.child,
-            group,
-            cgroup_name,
-            cpu_budget,
-            startup_status: spawned.status,
-            lifecycle,
-        }),
+        Ok(spawned) => {
+            guard.cleanup_dir = None;
+            Ok(PreparedProductionCommand {
+                child: spawned.child,
+                group: guard.group.take().expect("group set"),
+                cgroup_name,
+                cpu_budget,
+                startup_status: spawned.status,
+                lifecycle: guard.lifecycle.take().expect("lifecycle set"),
+            })
+        }
         Err(_) => {
             supervisor.inner.health.latch_enforcement_failure();
-            match revoke_before_cgroup_cleanup(&lifecycle, &supervisor.inner.health).await {
+            let revoke_result = revoke_before_cgroup_cleanup(
+                guard.lifecycle.as_ref().expect("lifecycle set"),
+                &supervisor.inner.health,
+            )
+            .await;
+            guard.lifecycle = None;
+            match revoke_result {
                 Ok(()) => {
+                    let group = guard.group.take().expect("group set");
+                    guard.cleanup_dir = None;
                     let cleanup_error = group.kill_wait_remove().await.err();
                     if cleanup_error.is_some() {
                         supervisor.inner.health.latch_cleanup_failure();
@@ -136,11 +188,13 @@ where
                     ))
                 }
                 Err(revoke_error) => {
+                    let group = guard.group.take();
+                    let cleanup_dir = guard.cleanup_dir.take();
                     supervisor
                         .inner
                         .deferred
                         .retain(DeferredCommandCleanup::new_unlaunched(
-                            Some(group),
+                            group,
                             cleanup_dir,
                             None,
                         ));
@@ -155,14 +209,20 @@ where
 }
 
 async fn reject_launch_before_spawn(
-    supervisor: &CommandSupervisor,
-    group: CommandCgroup,
-    lifecycle: &CommandLifecycleLease,
-    cleanup_dir: Option<PathBuf>,
+    guard: &mut PrepareCleanupGuard<'_>,
     reason: String,
 ) -> Result<PreparedProductionCommand, SupervisorError> {
-    match revoke_before_cgroup_cleanup(lifecycle, &supervisor.inner.health).await {
+    let supervisor = guard.supervisor;
+    let revoke_result = revoke_before_cgroup_cleanup(
+        guard.lifecycle.as_ref().expect("lifecycle set"),
+        &supervisor.inner.health,
+    )
+    .await;
+    guard.lifecycle = None;
+    match revoke_result {
         Ok(()) => {
+            let group = guard.group.take().expect("group set");
+            guard.cleanup_dir = None;
             let cleanup_error = group.kill_wait_remove().await.err();
             if cleanup_error.is_some() {
                 supervisor.inner.health.latch_cleanup_failure();
@@ -174,11 +234,13 @@ async fn reject_launch_before_spawn(
             Err(SupervisorError::Spawn(failures.join("; ")))
         }
         Err(revoke_error) => {
+            let group = guard.group.take();
+            let cleanup_dir = guard.cleanup_dir.take();
             supervisor
                 .inner
                 .deferred
                 .retain(DeferredCommandCleanup::new_unlaunched(
-                    Some(group),
+                    group,
                     cleanup_dir,
                     None,
                 ));

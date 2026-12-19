@@ -41,7 +41,6 @@ var (
 	currentAlbumCompletionWait         = 500 * time.Millisecond
 	currentAlbumCompletionPollInterval = 100 * time.Millisecond
 	currentAlbumSiblingWindow          = 16
-	loadStoredTelegramMessage          = orm.GetMessage
 	newAlbumMessageReader              = func(ctx context.Context) albumMessageReader { return orm.NewMessageReader(ctx) }
 	encodeTelegramPhotoDataURL         = encodePhotoForLLM
 	errMissingTelegramPhotoContext     = errors.New("missing telegram photo context")
@@ -213,10 +212,7 @@ func currentAlbumMessagesForTurn(tc *TurnContext) []*tb.Message {
 	}
 	ctx := agentV3RenderContext(tc)
 	loaded := loadCurrentAlbumMessagesContext(ctx, msg)
-	if tc.V3 != nil && ctx.Err() == nil {
-		if tc.V3.albumCache == nil {
-			tc.V3.albumCache = &agentV3AlbumCache{}
-		}
+	if tc.V3 != nil && tc.V3.albumCache != nil && ctx.Err() == nil {
 		cache := tc.V3.albumCache
 		cache.mu.Lock()
 		cache.chatID = msg.Chat.ID

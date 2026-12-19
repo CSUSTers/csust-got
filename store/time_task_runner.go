@@ -98,11 +98,10 @@ func (t *TimeTask) Start(ctx context.Context) {
 // Stop stops the poller and waits for all in-flight task callbacks to finish.
 func (t *TimeTask) Stop() {
 	t.mu.Lock()
+	defer t.mu.Unlock()
 	cancel := t.cancel
 	t.cancel = nil
 	t.started = false
-	t.mu.Unlock()
-
 	if cancel != nil {
 		cancel()
 	}
@@ -160,7 +159,9 @@ func (t *TimeTask) pollOnce(ctx context.Context) (claimed int, err error) {
 		}
 	}()
 
-	tasks, claimed, err := orm.ClaimDueTasks(ctx, time.Now().UnixMilli(), timeTaskClaimBatch)
+	claimCtx, cancelClaim := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+	defer cancelClaim()
+	tasks, claimed, err := orm.ClaimDueTasks(claimCtx, time.Now().UnixMilli(), timeTaskClaimBatch)
 	if err != nil {
 		return 0, err
 	}

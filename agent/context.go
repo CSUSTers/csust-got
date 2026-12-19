@@ -125,11 +125,7 @@ func contextMessageFromTelegram(msg *tb.Message) *ContextMessage {
 // GetMessageContext 获取消息的上下文
 // 返回的消息数组按照时间顺序排列，最早的消息在前，最新的消息在后
 func GetMessageContext(bot *tb.Bot, msg *tb.Message, maxContext int) ([]*ContextMessage, error) {
-	return getMessageContext(context.Background(), bot, msg, maxContext)
-}
-
-func getMessageContext(ctx context.Context, bot *tb.Bot, msg *tb.Message, maxContext int) ([]*ContextMessage, error) {
-	messages, _, err := getMessageContextWithFull(ctx, bot, msg, maxContext)
+	messages, _, err := getMessageContextWithFull(context.Background(), bot, msg, maxContext)
 	return messages, err
 }
 
@@ -180,15 +176,6 @@ func getMessageContextWithFull(ctx context.Context, bot *tb.Bot, msg *tb.Message
 }
 
 // getReplyChain 获取回复链上的所有消息，按照时间顺序排列（最早的消息在前）
-func getReplyChain(bot *tb.Bot, msg *tb.Message, maxContext int) ([]*ContextMessage, error) {
-	return getReplyChainContext(context.Background(), bot, msg, maxContext)
-}
-
-func getReplyChainContext(ctx context.Context, bot *tb.Bot, msg *tb.Message, maxContext int) ([]*ContextMessage, error) {
-	chain, _, err := getReplyChainContextWithFull(ctx, bot, msg, maxContext)
-	return chain, err
-}
-
 func getReplyChainContextWithFull(ctx context.Context, bot *tb.Bot, msg *tb.Message, maxContext int) ([]*ContextMessage, []*tb.Message, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, nil, err

@@ -11,6 +11,7 @@ import (
 	"fmt"
 	"hash"
 	"io"
+	"net"
 	"net/url"
 	"path"
 	"regexp"
@@ -784,7 +785,7 @@ func safeTelegramMediaError(err error, bot *tb.Bot) error {
 	return &telegramPhotoError{message: msg, cause: safe}
 }
 
-func safeRuntimeMediaError(err error, runtime *RemoteRuntimeClient) error {
+func safeRuntimeErrorWithCause(err error, cause safeDomainError) error {
 	if err == nil {
 		return nil
 	}
@@ -794,19 +795,32 @@ func safeRuntimeMediaError(err error, runtime *RemoteRuntimeClient) error {
 	if errors.Is(err, context.DeadlineExceeded) {
 		return context.DeadlineExceeded
 	}
-	msg := truncateRunes(redactMediaSecrets(err.Error(), nil, runtime), 256)
-	if msg == "" {
-		return errStageMediaRuntimeFailed
+	if _, ok := errors.AsType[safeToolError](err); ok {
+		return err
 	}
-	return safeDetailError{cause: errStageMediaRuntimeFailed, msg: errStageMediaRuntimeFailed.Error() + ": " + msg}
+	if _, ok := errors.AsType[net.Error](err); ok {
+		return safeDetailError{cause: cause, msg: cause.Error() + ": network request failed"}
+	}
+	if _, ok := errors.AsType[*url.Error](err); ok {
+		return safeDetailError{cause: cause, msg: cause.Error() + ": network request failed"}
+	}
+	return cause
+}
+
+func safeRuntimeMessageErrorWithCause(raw string, cause safeDomainError, runtime *RemoteRuntimeClient) error {
+	msg := truncateRunes(redactMediaSecrets(strings.TrimSpace(raw), nil, runtime), 256)
+	if msg == "" {
+		return cause
+	}
+	return safeDetailError{cause: cause, msg: cause.Error() + ": " + msg}
+}
+
+func safeRuntimeMediaError(err error, _ *RemoteRuntimeClient) error {
+	return safeRuntimeErrorWithCause(err, errStageMediaRuntimeFailed)
 }
 
 func safeRuntimeMediaMessageError(raw string, runtime *RemoteRuntimeClient) error {
-	msg := truncateRunes(redactMediaSecrets(strings.TrimSpace(raw), nil, runtime), 256)
-	if msg == "" {
-		return errStageMediaRuntimeFailed
-	}
-	return safeDetailError{cause: errStageMediaRuntimeFailed, msg: errStageMediaRuntimeFailed.Error() + ": " + msg}
+	return safeRuntimeMessageErrorWithCause(raw, errStageMediaRuntimeFailed, runtime)
 }
 
 func redactMediaSecrets(message string, bot *tb.Bot, runtime *RemoteRuntimeClient) string {

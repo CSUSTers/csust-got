@@ -246,6 +246,8 @@ func getMessageReaderPool() *messageReaderPool {
 	opts := *base.Options()
 	opts.ContextTimeoutEnabled = true
 	opts.PushNotificationProcessor = nil
+	opts.MaintNotificationsConfig = nil
+	opts.ClientSideCacheConfig = nil
 	opts.PoolSize = 1
 	opts.MinIdleConns = 0
 	capSize := max(base.Options().PoolSize, 8)
@@ -626,14 +628,17 @@ func decodeStreamRecord(chatID int64, record redis.XMessage) (*Message, error) {
 	return message, nil
 }
 
-var cachedPollKeyMarker = []byte(`"poll"`)
+var (
+	cachedPollKeyMarker  = []byte(`"poll"`)
+	cachedPollNullMarker = []byte(`"poll":null`)
+)
 
 func decodeCachedMessage(data []byte) (*Message, error) {
 	trimmed := bytes.TrimSpace(data)
 	if len(trimmed) == 0 || trimmed[0] != '{' {
 		return nil, fmt.Errorf("%w: invalid_message_shape", ErrInvalidCachedMessage)
 	}
-	if !bytes.Contains(trimmed, cachedPollKeyMarker) {
+	if bytes.Count(trimmed, cachedPollKeyMarker) == bytes.Count(trimmed, cachedPollNullMarker) {
 		var message Message
 		if err := json.Unmarshal(trimmed, &message); err != nil {
 			return nil, fmt.Errorf("%w: invalid_json", ErrInvalidCachedMessage)

@@ -256,10 +256,11 @@ func openWorkspaceFileStreamFromRuntime(
 		return workspaceFileStream{}, fmt.Errorf("%w (max=%d)", errWorkspaceImageTooLarge, maxBytes)
 	}
 	if !errors.Is(err, errRuntimeReadBytesNotSupported) {
-		if strings.Contains(strings.ToLower(err.Error()), "file is empty") {
+		lower := strings.ToLower(err.Error())
+		if strings.Contains(lower, "file is empty") {
 			return workspaceFileStream{}, errWorkspaceImageEmpty
 		}
-		if strings.Contains(strings.ToLower(err.Error()), "escapes namespace") {
+		if strings.Contains(lower, "escapes namespace") || strings.Contains(lower, "symbolic link") {
 			return workspaceFileStream{}, errWorkspaceImageInvalidPath
 		}
 		return workspaceFileStream{}, err
@@ -390,17 +391,7 @@ func readWorkspaceImageFromRuntime(
 
 	data, err := io.ReadAll(io.LimitReader(photoContextReader{ctx: ctx, reader: stream.Body}, maxBytes+1))
 	if err != nil {
-		if errors.Is(err, context.Canceled) {
-			return workspaceImageFile{}, context.Canceled
-		}
-		if errors.Is(err, context.DeadlineExceeded) {
-			return workspaceImageFile{}, context.DeadlineExceeded
-		}
-		msg := truncateRunes(redactMediaSecrets(err.Error(), nil, tc.RuntimeClient), 256)
-		if msg == "" {
-			return workspaceImageFile{}, errWorkspaceImageReadFailed
-		}
-		return workspaceImageFile{}, safeDetailError{cause: errWorkspaceImageReadFailed, msg: errWorkspaceImageReadFailed.Error() + ": " + msg}
+		return workspaceImageFile{}, safeRuntimeErrorWithCause(err, errWorkspaceImageReadFailed)
 	}
 	if len(data) == 0 {
 		return workspaceImageFile{}, errWorkspaceImageEmpty

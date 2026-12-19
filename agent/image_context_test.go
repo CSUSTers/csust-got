@@ -8,6 +8,7 @@ import (
 	"unicode/utf8"
 
 	"csust-got/config"
+	"csust-got/orm"
 
 	"github.com/cloudwego/eino/schema"
 	"github.com/stretchr/testify/assert"
@@ -15,10 +16,7 @@ import (
 	tb "gopkg.in/telebot.v3"
 )
 
-var (
-	errTestImageContextBoom    = errors.New("boom")
-	errTestImageContextMissing = errors.New("missing")
-)
+var errTestImageContextBoom = errors.New("boom")
 
 func TestBuildUserMessageBuildsMultimodalImageContext(t *testing.T) {
 	oldEncoder := encodeTelegramPhotoDataURL
@@ -187,40 +185,42 @@ func (r *testAlbumMessageReader) GetMessages(chatID int64, ids []int) (map[int]*
 
 func (r *testAlbumMessageReader) Close() { r.closed = true }
 
-func TestLoadFullContextMessagesUsesReplyChainAndStoredMessages(t *testing.T) {
+func TestLoadHistoryUsesReplyChainAndStoredMessages(t *testing.T) {
 	setupReplySessionRedis(t)
-	oldLoader := loadStoredTelegramMessage
-	defer func() { loadStoredTelegramMessage = oldLoader }()
-
-	loadStoredTelegramMessage = func(chatID int64, messageID int) (*tb.Message, error) {
-		if messageID == 10 {
-			return &tb.Message{
-				ID:    10,
-				Chat:  &tb.Chat{ID: chatID},
-				Photo: &tb.Photo{File: tb.File{FileID: "stored"}},
-			}, nil
-		}
-		return nil, errTestImageContextMissing
+	stored := &tb.Message{
+		ID:       10,
+		Chat:     &tb.Chat{ID: 42},
+		Sender:   &tb.User{ID: 7, FirstName: "Alice"},
+		Unixtime: 100,
+		Caption:  "stored",
+		Photo:    &tb.Photo{File: tb.File{FileID: "stored"}},
 	}
+	require.NoError(t, orm.SetMessage(stored))
+	require.NoError(t, orm.PushMessageToStream(stored))
 
 	current := &tb.Message{
-		ID:   30,
-		Chat: &tb.Chat{ID: 42},
+		ID:       30,
+		Chat:     &tb.Chat{ID: 42},
+		Sender:   &tb.User{ID: 8, FirstName: "Bob"},
+		Unixtime: 300,
+		Text:     "ask",
 		ReplyTo: &tb.Message{
-			ID:    20,
-			Photo: &tb.Photo{File: tb.File{FileID: "reply"}},
+			ID:       20,
+			Chat:     &tb.Chat{ID: 42},
+			Sender:   &tb.User{ID: 7, FirstName: "Alice"},
+			Unixtime: 200,
+			Caption:  "reply",
+			Photo:    &tb.Photo{File: tb.File{FileID: "reply"}},
 		},
 	}
-	contextMsgs := []*ContextMessage{
-		{ID: 20, Text: "reply"},
-		{ID: 10, Text: "stored"},
-	}
 
-	result := loadFullContextMessages(current, contextMsgs)
-
-	require.Len(t, result, 2)
-	assert.Same(t, current.ReplyTo, result[0])
-	assert.Equal(t, 10, result[1].ID)
+	history, err := LoadHistory(t.Context(), nil, current, 10)
+	require.NoError(t, err)
+	require.Len(t, history.FullMessages, 2)
+	assert.Equal(t, 10, history.FullMessages[0].ID)
+	assert.Equal(t, "stored", history.FullMessages[0].Photo.FileID)
+	assert.Equal(t, 20, history.FullMessages[1].ID)
+	assert.Equal(t, "reply", history.FullMessages[1].Photo.FileID)
 }
 
 func TestSummarizeImageCaptionTruncatesLongCaptions(t *testing.T) {

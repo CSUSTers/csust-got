@@ -322,6 +322,7 @@ func shouldFallbackSendFileToDocument(err error) bool {
 		errSendFileEmpty,
 		errSendFileInvalidPath,
 		errRuntimeClientUnspecified,
+		errRuntimeReadBytesInvalidStatus,
 		errRuntimeReadBytesUpgradeRequired,
 		errStageMediaRuntimeFailed,
 		errWorkspaceImageReadFailed,

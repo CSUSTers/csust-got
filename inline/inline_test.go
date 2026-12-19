@@ -51,7 +51,6 @@ func Test_writeAll(t *testing.T) {
 		input          string
 		want           string
 		wantTranslated string
-		shouldErr      bool
 	}{
 		{
 			name:  "single URL",
@@ -133,15 +132,11 @@ func Test_writeAll(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			buf := bytes.NewBufferString("")
 			translatedBuf := bytes.NewBufferString("")
-			translated, err := writeAll(buf, translatedBuf, urlx.ExtractStr(tt.input))
-			if (err != nil) != tt.shouldErr {
-				t.Errorf("writeAll() error = %v, wantErr %v", err, tt.shouldErr)
-			} else if err == nil {
-				assert.Equal(t, tt.want, buf.String())
-				assert.Equal(t, tt.wantTranslated != "", translated)
-				if translated {
-					assert.Equal(t, tt.wantTranslated, translatedBuf.String())
-				}
+			translated := writeAll(buf, translatedBuf, urlx.ExtractStr(tt.input))
+			assert.Equal(t, tt.want, buf.String())
+			assert.Equal(t, tt.wantTranslated != "", translated)
+			if translated {
+				assert.Equal(t, tt.wantTranslated, translatedBuf.String())
 			}
 		})
 	}

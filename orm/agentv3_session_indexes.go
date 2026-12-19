@@ -170,7 +170,43 @@ func (r *AgentV3SessionRepository) deletingBatch(ctx context.Context, s sessionS
 				failures = append(failures, sessionDAGError(scope, entry.dag.id, session.ErrCorrupt))
 				continue
 			}
-			current, err := sessionBuildManifest(ctx, entry.dag, meta, entry.nodes.Val(), entry.leases.Val(), entry.rejected.Val(), entry.intents.Val(), false)
+			nodesMap, err := entry.nodes.Result()
+			if err != nil {
+				err = sessionRedisError(err)
+				if !session.IsPureError(err, session.ErrCorrupt) {
+					return err
+				}
+				failures = append(failures, sessionDAGError(scope, entry.dag.id, err))
+				continue
+			}
+			leasesMap, err := entry.leases.Result()
+			if err != nil {
+				err = sessionRedisError(err)
+				if !session.IsPureError(err, session.ErrCorrupt) {
+					return err
+				}
+				failures = append(failures, sessionDAGError(scope, entry.dag.id, err))
+				continue
+			}
+			rejectedMap, err := entry.rejected.Result()
+			if err != nil {
+				err = sessionRedisError(err)
+				if !session.IsPureError(err, session.ErrCorrupt) {
+					return err
+				}
+				failures = append(failures, sessionDAGError(scope, entry.dag.id, err))
+				continue
+			}
+			intentsMap, err := entry.intents.Result()
+			if err != nil {
+				err = sessionRedisError(err)
+				if !session.IsPureError(err, session.ErrCorrupt) {
+					return err
+				}
+				failures = append(failures, sessionDAGError(scope, entry.dag.id, err))
+				continue
+			}
+			current, err := sessionBuildManifest(ctx, entry.dag, meta, nodesMap, leasesMap, rejectedMap, intentsMap, false)
 			if err != nil {
 				if !session.IsPureError(err, session.ErrCorrupt) {
 					return err
