@@ -1903,7 +1903,7 @@ async fn spawned_shell_receives_approved_environment_without_host_secrets() {
         assert!(!environment.contains_key(forbidden), "leaked {forbidden}");
     }
     assert_eq!(environment["HOME"], "/tmp");
-    for entry in crate::runtime_security::SHELL_PATH.split(':') {
+    for entry in ["/usr/local/bin", "/usr/bin", "/bin"] {
         assert!(
             environment["PATH"].split(':').any(|item| item == entry),
             "missing PATH entry {entry}"

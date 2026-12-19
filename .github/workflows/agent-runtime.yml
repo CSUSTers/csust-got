@@ -41,7 +41,9 @@ jobs:
         run: cargo clippy --locked --all-targets -- -D warnings
 
       - name: Test
-        run: cargo test --locked
+        run: |
+          sudo install -d -o "$USER" /workspace
+          cargo test --locked --no-fail-fast
 
   build:
     name: Build and Push (${{ matrix.target }})
