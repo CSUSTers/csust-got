@@ -22,7 +22,10 @@ impl ExecStartupStatusReader {
     pub(super) fn from_descriptor(
         descriptor: std::os::fd::OwnedFd,
     ) -> Result<Self, std::io::Error> {
-        tokio::io::unix::AsyncFd::new(descriptor).map(Self::Descriptor)
+        // SAFETY: `descriptor` is an owned descriptor that remains open and unchanged
+        // for the lifetime of the `AsyncFd`.
+        let async_fd = unsafe { tokio::io::unix::AsyncFd::register(descriptor) }?;
+        Ok(Self::Descriptor(async_fd))
     }
 
     #[cfg(any(test, feature = "c7-test-support"))]

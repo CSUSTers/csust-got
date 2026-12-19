@@ -31,7 +31,6 @@ pub(super) struct BindingEntry {
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 pub(super) struct BindingContext {
     pub(super) phase: Arc<Mutex<CommandBindingPhase>>,
-    pub(super) namespace: String,
     pub(super) namespace_key: String,
     pub(super) workspace_budget: WorkspaceBudget,
     pub(super) health: BashHealth,

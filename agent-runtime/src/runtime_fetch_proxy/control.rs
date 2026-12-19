@@ -27,7 +27,9 @@ pub(super) async fn control_reader(
     cancel: CancellationToken,
     jobs: mpsc::Sender<SessionJob>,
 ) -> Result<ControlReport, RuntimeFetchProxyError> {
-    let mut endpoint = match tokio::io::unix::AsyncFd::new(endpoint) {
+    // SAFETY: `endpoint` is an owned descriptor that remains open and unchanged
+    // for the lifetime of the `AsyncFd`.
+    let mut endpoint = match unsafe { tokio::io::unix::AsyncFd::register(endpoint) } {
         Ok(endpoint) => Some(endpoint),
         Err(_) => {
             return Err(RuntimeFetchProxyError::new(
@@ -176,7 +178,7 @@ fn recv_control_packet(endpoint: &std::os::fd::OwnedFd) -> io::Result<RawControl
             }
             if (*header).cmsg_level == libc::SOL_SOCKET && (*header).cmsg_type == libc::SCM_RIGHTS {
                 let data_bytes = header_length - libc::CMSG_LEN(0) as usize;
-                if data_bytes % size_of::<i32>() != 0 {
+                if !data_bytes.is_multiple_of(size_of::<i32>()) {
                     unknown_ancillary = true;
                 } else {
                     let count = data_bytes / size_of::<i32>();

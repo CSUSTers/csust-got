@@ -14,16 +14,7 @@ import (
 // TimeTaskKeyBody is the redis key for time task.
 const TimeTaskKeyBody = "TIME_TASK_SET"
 
-const defaultTimeTaskClaimLimit = 100
-
-var claimDueTasksScript = redis.NewScript(`
-local res = redis.call('ZRANGEBYSCORE', KEYS[1], '-inf', ARGV[1], 'LIMIT', 0, tonumber(ARGV[2]))
-for i = 1, #res, 64 do
-	local last = math.min(i + 63, #res)
-	redis.call('ZREM', KEYS[1], unpack(res, i, last))
-end
-return res
-`)
+const defaultTimeTaskFetchLimit = 8
 
 // TimeTaskKey returns the redis key for time task.
 func TimeTaskKey() string {
@@ -88,30 +79,52 @@ func AddTasks(tasks ...*TaskNonced) error {
 	return rc.ZAdd(context.Background(), TimeTaskKey(), zs...).Err()
 }
 
-// ClaimDueTasks atomically claims up to limit due tasks (score <= maxScore) from Redis.
-// Corrupt JSON entries are removed atomically by the Lua script and skipped individually.
-func ClaimDueTasks(ctx context.Context, maxScore int64, limit int) (tasks []*RawTask, claimed int, err error) {
+// FetchDueTasks returns up to limit due tasks (score <= maxScore) without deleting valid entries.
+// Corrupt JSON entries are removed immediately so poison pills cannot stall the queue.
+func FetchDueTasks(ctx context.Context, maxScore int64, limit int) (tasks []*RawTask, fetched int, err error) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
 	if limit <= 0 {
-		limit = defaultTimeTaskClaimLimit
+		limit = defaultTimeTaskFetchLimit
 	}
-	raws, err := claimDueTasksScript.Run(ctx, rc, []string{TimeTaskKey()}, strconv.FormatInt(maxScore, 10), limit).StringSlice()
+	raws, err := rc.ZRangeArgs(ctx, redis.ZRangeArgs{
+		Key:     TimeTaskKey(),
+		Start:   "-inf",
+		Stop:    strconv.FormatInt(maxScore, 10),
+		ByScore: true,
+		Offset:  0,
+		Count:   int64(limit),
+	}).Result()
 	if err != nil {
 		return nil, 0, err
 	}
 	tasks = make([]*RawTask, 0, len(raws))
+	var corrupt []any
 	for _, raw := range raws {
 		var t RawTask
 		if err := json.Unmarshal([]byte(raw), &t.Task); err != nil {
 			log.Error("skip corrupt time task", zap.String("raw", raw), zap.Error(err))
+			corrupt = append(corrupt, raw)
 			continue
 		}
 		t.Raw = raw
 		tasks = append(tasks, &t)
 	}
+	if len(corrupt) > 0 {
+		if err := rc.ZRem(ctx, TimeTaskKey(), corrupt...).Err(); err != nil {
+			return nil, 0, err
+		}
+	}
 	return tasks, len(raws), nil
+}
+
+// DeleteTask removes a single serialized task from Redis after execution.
+func DeleteTask(ctx context.Context, raw string) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	return rc.ZRem(ctx, TimeTaskKey(), raw).Err()
 }
 
 // PruneExpiredTasks removes all tasks scheduled strictly before beforeMilli.

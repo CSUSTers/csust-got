@@ -76,7 +76,6 @@ impl RuntimeFetchProxy {
             };
             let context = Arc::new(BindingContext {
                 phase: Arc::new(Mutex::new(CommandBindingPhase::Active)),
-                namespace: namespace.to_string(),
                 namespace_key: namespace_storage_key(namespace),
                 workspace_budget: self.inner.workspace_budget.clone(),
                 health,

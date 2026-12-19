@@ -80,6 +80,72 @@ func TestTimeTaskPrunesExpiredSkipsCorruptAndRecoversPanic(t *testing.T) {
 	}, 2*time.Second, 10*time.Millisecond)
 }
 
+func TestTimeTaskKeepsTasksInRedisUntilExecutionCompletes(t *testing.T) {
+	mr := setupStoreRedis(t)
+	now := time.Now().Add(-time.Second).UnixMilli()
+	const totalTasks = 12
+	for i := range totalTasks {
+		require.NoError(t, orm.AddTasks(orm.NewTaskNonced(&Task{
+			ChatId:   -100,
+			UserId:   int64(i + 1),
+			Info:     "reminder",
+			ExecTime: now + int64(i),
+		})))
+	}
+
+	started := make(chan int64, totalTasks)
+	release := make(chan struct{})
+	var mu sync.Mutex
+	counts := make(map[int64]int, totalTasks)
+
+	runner := NewTimeTask(func(task *Task) {
+		mu.Lock()
+		counts[task.UserId]++
+		mu.Unlock()
+		started <- task.UserId
+		<-release
+	})
+	runner.pollInterval = 20 * time.Millisecond
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	runner.Start(ctx)
+	defer runner.Stop()
+
+	for range timeTaskMaxWorkers {
+		select {
+		case <-started:
+		case <-time.After(2 * time.Second):
+			t.Fatal("timed out waiting for workers to start")
+		}
+	}
+
+	// Wait across a couple of poll intervals while all workers are blocked in-flight.
+	time.Sleep(60 * time.Millisecond)
+
+	members, err := mr.ZMembers(orm.TimeTaskKey())
+	require.NoError(t, err)
+	require.Len(t, members, totalTasks)
+
+	mu.Lock()
+	require.Len(t, counts, timeTaskMaxWorkers)
+	for _, n := range counts {
+		require.Equal(t, 1, n)
+	}
+	mu.Unlock()
+
+	close(release)
+	require.Eventually(t, func() bool {
+		return !mr.Exists(orm.TimeTaskKey())
+	}, 2*time.Second, 10*time.Millisecond)
+
+	mu.Lock()
+	defer mu.Unlock()
+	require.Len(t, counts, totalTasks)
+	for _, n := range counts {
+		require.Equal(t, 1, n)
+	}
+}
+
 func TestDeleteMsgQueueDecodesMinimalAndLegacyPayloads(t *testing.T) {
 	minimalRaw, err := json.Marshal(deleteMsgPayload{ChatID: -100, MsgID: 42, Retry: 2})
 	require.NoError(t, err)

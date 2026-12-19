@@ -139,12 +139,12 @@ fn close_inherited_fds_with_loop<S: CloseRangeSyscalls>(
         if retained.binary_search(&fd).is_ok() {
             continue;
         }
-        if let Err(error) = syscalls.close(fd) {
-            if error.raw_os_error() != Some(libc::EBADF) {
-                return Err(anyhow::anyhow!(
-                    "close inherited file descriptor {fd}: {error}"
-                ));
-            }
+        if let Err(error) = syscalls.close(fd)
+            && error.raw_os_error() != Some(libc::EBADF)
+        {
+            return Err(anyhow::anyhow!(
+                "close inherited file descriptor {fd}: {error}"
+            ));
         }
     }
     Ok(())
@@ -263,10 +263,10 @@ fn untrusted_seccomp_rules() -> anyhow::Result<BTreeMap<i64, Vec<seccompiler::Se
     tgkill_rules.extend(nonpositive_pid_rules(1)?);
 
     let mut rules = BTreeMap::new();
-    insert_syscall(&mut rules, libc::SYS_socket as i64, vec![socket_rule]);
-    insert_syscall(&mut rules, libc::SYS_clone as i64, clone_rules);
-    insert_syscall(&mut rules, libc::SYS_kill as i64, kill_rules);
-    insert_syscall(&mut rules, libc::SYS_tgkill as i64, tgkill_rules);
+    insert_syscall(&mut rules, libc::SYS_socket, vec![socket_rule]);
+    insert_syscall(&mut rules, libc::SYS_clone, clone_rules);
+    insert_syscall(&mut rules, libc::SYS_kill, kill_rules);
+    insert_syscall(&mut rules, libc::SYS_tgkill, tgkill_rules);
     for syscall in [
         libc::SYS_setsid,
         libc::SYS_setpgid,

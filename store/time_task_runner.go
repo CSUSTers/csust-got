@@ -15,7 +15,6 @@ const TaskDeadTime = time.Hour * 6
 
 const (
 	timeTaskPollInterval = time.Second
-	timeTaskClaimBatch   = 100
 	timeTaskMaxBackoff   = 30 * time.Second
 	timeTaskMaxWorkers   = 8
 )
@@ -29,17 +28,17 @@ type RawTask = orm.RawTask
 // TaskNonced is an alias of orm.TaskNonced.
 type TaskNonced = orm.TaskNonced
 
-// TimeTask polls due tasks durably from Redis and executes callbacks with bounded concurrency.
+// TimeTask polls due tasks durably from Redis and deletes each task only after execution finishes.
 type TimeTask struct {
 	fn           func(task *Task)
 	pollInterval time.Duration
 	wake         chan struct{}
-	sem          chan struct{}
 
-	mu      sync.Mutex
-	started bool
-	cancel  context.CancelFunc
-	wg      sync.WaitGroup
+	mu       sync.Mutex
+	inFlight map[string]struct{}
+	started  bool
+	cancel   context.CancelFunc
+	wg       sync.WaitGroup
 }
 
 // NewTimeTask creates a new time task runner.
@@ -48,7 +47,14 @@ func NewTimeTask(fn func(task *Task)) *TimeTask {
 		fn:           fn,
 		pollInterval: timeTaskPollInterval,
 		wake:         make(chan struct{}, 1),
-		sem:          make(chan struct{}, timeTaskMaxWorkers),
+		inFlight:     make(map[string]struct{}, timeTaskMaxWorkers),
+	}
+}
+
+func (t *TimeTask) nudge() {
+	select {
+	case t.wake <- struct{}{}:
+	default:
 	}
 }
 
@@ -61,10 +67,7 @@ func (t *TimeTask) AddTask(task *Task) error {
 		return err
 	}
 	if task.ExecTime <= time.Now().UnixMilli() {
-		select {
-		case t.wake <- struct{}{}:
-		default:
-		}
+		t.nudge()
 	}
 	return nil
 }
@@ -98,10 +101,10 @@ func (t *TimeTask) Start(ctx context.Context) {
 // Stop stops the poller and waits for all in-flight task callbacks to finish.
 func (t *TimeTask) Stop() {
 	t.mu.Lock()
-	defer t.mu.Unlock()
 	cancel := t.cancel
 	t.cancel = nil
 	t.started = false
+	t.mu.Unlock()
 	if cancel != nil {
 		cancel()
 	}
@@ -133,18 +136,18 @@ func (t *TimeTask) pollLoop(ctx context.Context) {
 			if ctx.Err() != nil {
 				return
 			}
-			claimed, err := t.pollOnce(ctx)
+			more, err := t.pollOnce(ctx)
 			if err != nil {
 				if ctx.Err() != nil {
 					return
 				}
-				log.Error("claim due time tasks failed", zap.Error(err))
+				log.Error("fetch due time tasks failed", zap.Error(err))
 				timer.Reset(backoff)
 				backoff = min(backoff*2, timeTaskMaxBackoff)
 				break
 			}
 			backoff = t.pollInterval
-			if claimed < timeTaskClaimBatch {
+			if !more {
 				timer.Reset(t.pollInterval)
 				break
 			}
@@ -152,39 +155,87 @@ func (t *TimeTask) pollLoop(ctx context.Context) {
 	}
 }
 
-func (t *TimeTask) pollOnce(ctx context.Context) (claimed int, err error) {
+func (t *TimeTask) pollOnce(ctx context.Context) (more bool, err error) {
 	defer func() {
 		if r := recover(); r != nil {
 			log.Error("time task poll panicked", zap.Any("panic", r))
 		}
 	}()
 
-	claimCtx, cancelClaim := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
-	defer cancelClaim()
-	tasks, claimed, err := orm.ClaimDueTasks(claimCtx, time.Now().UnixMilli(), timeTaskClaimBatch)
+	t.mu.Lock()
+	if len(t.inFlight) >= timeTaskMaxWorkers {
+		t.mu.Unlock()
+		return false, nil
+	}
+	skip := make(map[string]struct{}, len(t.inFlight))
+	for raw := range t.inFlight {
+		skip[raw] = struct{}{}
+	}
+	t.mu.Unlock()
+
+	fetchCtx, cancelFetch := context.WithTimeout(ctx, 5*time.Second)
+	defer cancelFetch()
+	tasks, fetched, err := orm.FetchDueTasks(fetchCtx, time.Now().UnixMilli(), timeTaskMaxWorkers)
 	if err != nil {
-		return 0, err
+		return false, err
 	}
+
 	for _, rawTask := range tasks {
-		task := rawTask.Task
-		t.dispatch(&task)
+		if ctx.Err() != nil {
+			return false, nil
+		}
+		if _, exists := skip[rawTask.Raw]; exists {
+			continue
+		}
+		t.mu.Lock()
+		if len(t.inFlight) >= timeTaskMaxWorkers {
+			t.mu.Unlock()
+			return false, nil
+		}
+		t.inFlight[rawTask.Raw] = struct{}{}
+		t.mu.Unlock()
+
+		t.dispatch(rawTask)
 	}
-	return claimed, nil
+
+	t.mu.Lock()
+	hasFree := len(t.inFlight) < timeTaskMaxWorkers
+	t.mu.Unlock()
+	return hasFree && fetched >= timeTaskMaxWorkers, nil
 }
 
-func (t *TimeTask) dispatch(task *Task) {
-	t.sem <- struct{}{}
+func (t *TimeTask) dispatch(rawTask *RawTask) {
 	t.wg.Add(1)
 	go func() {
+		deleted := false
 		defer func() {
-			if r := recover(); r != nil {
-				log.Error("time task callback panicked", zap.Any("panic", r), zap.Any("task", task))
+			t.mu.Lock()
+			delete(t.inFlight, rawTask.Raw)
+			t.mu.Unlock()
+			if deleted {
+				t.nudge()
 			}
-			<-t.sem
 			t.wg.Done()
 		}()
-		if t.fn != nil {
-			t.fn(task)
+
+		func() {
+			defer func() {
+				if r := recover(); r != nil {
+					log.Error("time task callback panicked", zap.Any("panic", r), zap.Any("task", &rawTask.Task))
+				}
+			}()
+			if t.fn != nil {
+				task := rawTask.Task
+				t.fn(&task)
+			}
+		}()
+
+		deleteCtx, cancelDelete := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancelDelete()
+		if err := orm.DeleteTask(deleteCtx, rawTask.Raw); err != nil {
+			log.Error("delete completed time task failed", zap.Error(err), zap.Any("task", &rawTask.Task))
+			return
 		}
+		deleted = true
 	}()
 }
