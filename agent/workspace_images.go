@@ -322,10 +322,10 @@ func readWorkspaceFileFromRuntime(
 			Timeout:              workspaceImageBashTimeout,
 		})
 		if bashErr != nil {
-			return workspaceFile{}, safeRuntimeMediaError(bashErr, tc.RuntimeClient)
+			return workspaceFile{}, safeRuntimeError(bashErr, errWorkspaceImageReadFailed)
 		}
 		if resp.Error != "" {
-			return workspaceFile{}, safeRuntimeMediaMessageError(resp.Error, tc.RuntimeClient)
+			return workspaceFile{}, safeRuntimeMessage(resp.Error, errWorkspaceImageReadFailed, tc.RuntimeClient)
 		}
 		if resp.ExitCode != 0 {
 			return workspaceFile{}, workspaceFileExitError(resp, tc.RuntimeClient)
@@ -391,7 +391,7 @@ func readWorkspaceImageFromRuntime(
 
 	data, err := io.ReadAll(io.LimitReader(photoContextReader{ctx: ctx, reader: stream.Body}, maxBytes+1))
 	if err != nil {
-		return workspaceImageFile{}, safeRuntimeErrorWithCause(err, errWorkspaceImageReadFailed)
+		return workspaceImageFile{}, safeRuntimeError(err, errWorkspaceImageReadFailed)
 	}
 	if len(data) == 0 {
 		return workspaceImageFile{}, errWorkspaceImageEmpty
@@ -422,10 +422,10 @@ func probeWorkspaceFileInRuntime(ctx context.Context, tc *TurnContext, cleanPath
 		Timeout:              workspaceImageBashTimeout,
 	})
 	if err != nil {
-		return 0, "", safeRuntimeMediaError(err, tc.RuntimeClient)
+		return 0, "", safeRuntimeError(err, errWorkspaceImageReadFailed)
 	}
 	if resp.Error != "" {
-		return 0, "", safeRuntimeMediaMessageError(resp.Error, tc.RuntimeClient)
+		return 0, "", safeRuntimeMessage(resp.Error, errWorkspaceImageReadFailed, tc.RuntimeClient)
 	}
 	if resp.ExitCode != 0 {
 		return 0, "", workspaceFileExitError(resp, tc.RuntimeClient)
@@ -461,5 +461,5 @@ func workspaceFileExitError(resp runtimeBashResponse, runtime *RemoteRuntimeClie
 	if detail == "" {
 		detail = "exit_code=" + strconv.Itoa(resp.ExitCode)
 	}
-	return fmt.Errorf("%w: %s", errWorkspaceImageReadFailed, safeRuntimeMediaMessageError(detail, runtime).Error())
+	return safeRuntimeMessage(detail, errWorkspaceImageReadFailed, runtime)
 }

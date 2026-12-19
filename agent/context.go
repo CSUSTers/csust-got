@@ -125,11 +125,11 @@ func contextMessageFromTelegram(msg *tb.Message) *ContextMessage {
 // GetMessageContext 获取消息的上下文
 // 返回的消息数组按照时间顺序排列，最早的消息在前，最新的消息在后
 func GetMessageContext(bot *tb.Bot, msg *tb.Message, maxContext int) ([]*ContextMessage, error) {
-	messages, _, err := getMessageContextWithFull(context.Background(), bot, msg, maxContext)
+	messages, _, err := loadMessageContext(context.Background(), bot, msg, maxContext)
 	return messages, err
 }
 
-func getMessageContextWithFull(ctx context.Context, bot *tb.Bot, msg *tb.Message, maxContext int) ([]*ContextMessage, []*tb.Message, error) {
+func loadMessageContext(ctx context.Context, bot *tb.Bot, msg *tb.Message, maxContext int) ([]*ContextMessage, []*tb.Message, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, nil, err
 	}
@@ -141,7 +141,7 @@ func getMessageContextWithFull(ctx context.Context, bot *tb.Bot, msg *tb.Message
 	// 如果存在回复链，收集回复链上的消息
 	if msg.ReplyTo != nil {
 		parent, _ := replySessionEmbeddedParent(msg.ReplyTo, msg.Chat)
-		replyChain, replyFull, err := getReplyChainContextWithFull(ctx, bot, parent, maxContext+1)
+		replyChain, replyFull, err := loadReplyChain(ctx, bot, parent, maxContext+1)
 		if err != nil {
 			log.Error("[MessageContext] Failed to get reply chain", zap.Error(err))
 		} else {
@@ -156,7 +156,7 @@ func getMessageContextWithFull(ctx context.Context, bot *tb.Bot, msg *tb.Message
 		curMsgID = messages[0].ID
 	}
 	if len(messages) < maxContext {
-		additionalMessages, additionalFull, err := getPreviousMessagesContext(ctx, msg.Chat.ID, curMsgID, maxContext-len(messages))
+		additionalMessages, additionalFull, err := loadPreviousMessages(ctx, msg.Chat.ID, curMsgID, maxContext-len(messages))
 		if err != nil {
 			log.Error("[MessageContext] Failed to get previous messages", zap.Error(err))
 		} else {
@@ -175,8 +175,8 @@ func getMessageContextWithFull(ctx context.Context, bot *tb.Bot, msg *tb.Message
 	return messages, fullMessages, ctx.Err()
 }
 
-// getReplyChain 获取回复链上的所有消息，按照时间顺序排列（最早的消息在前）
-func getReplyChainContextWithFull(ctx context.Context, bot *tb.Bot, msg *tb.Message, maxContext int) ([]*ContextMessage, []*tb.Message, error) {
+// loadReplyChain 获取回复链上的所有消息，按照时间顺序排列（最早的消息在前）
+func loadReplyChain(ctx context.Context, bot *tb.Bot, msg *tb.Message, maxContext int) ([]*ContextMessage, []*tb.Message, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, nil, err
 	}
@@ -225,8 +225,8 @@ func getReplyChainContextWithFull(ctx context.Context, bot *tb.Bot, msg *tb.Mess
 	return chain, full, nil
 }
 
-// getPreviousMessagesContext 通过消息ID获取之前的消息及其完整结构体
-func getPreviousMessagesContext(ctx context.Context, chatID int64, messageID int, count int) ([]*ContextMessage, []*tb.Message, error) {
+// loadPreviousMessages 通过消息ID获取之前的消息及其完整结构体
+func loadPreviousMessages(ctx context.Context, chatID int64, messageID int, count int) ([]*ContextMessage, []*tb.Message, error) {
 	ctx, done := withContextMessageResolver(ctx)
 	defer done()
 	var messages []*ContextMessage

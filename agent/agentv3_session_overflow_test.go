@@ -165,7 +165,7 @@ func TestAgentV3SessionOverflowOriginalModeAndSaveSwitch(t *testing.T) {
 				require.NoError(t, orm.AgentV3UpdateSummary(t.Context(), scope, 80, time.Hour, func([]orm.AgentV3Turn, *orm.AgentV3Summary) (*orm.AgentV3Summary, error) {
 					return &orm.AgentV3Summary{Content: "ORIGINAL_SUMMARY"}, nil
 				}))
-				require.NoError(t, orm.AgentV3AppendTurnPair(t.Context(), scope, orm.AgentV3Turn{Role: "user", Content: "ORIGINAL_RAW"}, orm.AgentV3Turn{Role: "assistant", Content: "ORIGINAL_ASSISTANT"}, 12, time.Hour))
+				require.NoError(t, orm.AgentV3AppendTurnPair(t.Context(), scope, orm.AgentV3Turn{Role: "user", Content: "ORIGINAL_RAW"}, orm.AgentV3Turn{Role: "assistant", Content: "ORIGINAL_ASSISTANT"}, time.Hour))
 				repo := installAgentSessionGate(t, f, session.Options{})
 				current := sessionMessage(1100, 8, 60, "CURRENT")
 				current.ReplyTo = sessionMessage(50, 7, 0, "DIRECT_TARGET")

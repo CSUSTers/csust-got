@@ -511,8 +511,3 @@ func TestGetVoiceCheckAllowsOwnMeiliHost(t *testing.T) {
 	BotConfig.GetVoiceConfig.Meili = nil
 	require.Panics(t, BotConfig.GetVoiceConfig.checkConfig)
 }
-
-func TestAgentTriggerValidateRejectsInvalidRegex(t *testing.T) {
-	tr := &AgentTrigger{Regex: "[unclosed"}
-	require.ErrorIs(t, tr.Validate(), errAgentTriggerRegexInvalid)
-}

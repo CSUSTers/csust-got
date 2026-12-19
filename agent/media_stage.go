@@ -591,7 +591,7 @@ func stageMediaStreamToRuntime(
 
 	if writeErr == nil {
 		if resp.BytesWritten != written || resp.SHA256 != expectedSHA {
-			return 0, "", safeRuntimeMediaMessageError("staged file integrity mismatch", tc.RuntimeClient)
+			return 0, "", safeRuntimeMessage("staged file integrity mismatch", errStageMediaRuntimeFailed, tc.RuntimeClient)
 		}
 		return resp.BytesWritten, resp.SHA256, nil
 	}
@@ -674,10 +674,10 @@ func streamMediaToRuntime(ctx context.Context, tc *TurnContext, reader io.Reader
 				Content:              "",
 			})
 			if writeErr != nil {
-				return 0, "", safeRuntimeMediaError(writeErr, tc.RuntimeClient)
+				return 0, "", safeRuntimeError(writeErr, errStageMediaRuntimeFailed)
 			}
 			if resp.Error != "" {
-				return 0, "", safeRuntimeMediaMessageError(resp.Error, tc.RuntimeClient)
+				return 0, "", safeRuntimeMessage(resp.Error, errStageMediaRuntimeFailed, tc.RuntimeClient)
 			}
 			return 0, hex.EncodeToString(hasher.Sum(nil)), nil
 		}
@@ -714,10 +714,10 @@ func stageMediaChunkToRuntime(ctx context.Context, tc *TurnContext, chunk []byte
 		Content:              encoded,
 	})
 	if writeErr != nil {
-		return safeRuntimeMediaError(writeErr, tc.RuntimeClient)
+		return safeRuntimeError(writeErr, errStageMediaRuntimeFailed)
 	}
 	if writeResp.Error != "" {
-		return safeRuntimeMediaMessageError(writeResp.Error, tc.RuntimeClient)
+		return safeRuntimeMessage(writeResp.Error, errStageMediaRuntimeFailed, tc.RuntimeClient)
 	}
 
 	cmd := buildStageMediaDecodeCommand(chunkPath, partPath, finalPath, isFirst, isLast)
@@ -727,10 +727,10 @@ func stageMediaChunkToRuntime(ctx context.Context, tc *TurnContext, chunk []byte
 		Timeout:              stageMediaBashTimeout,
 	})
 	if bashErr != nil {
-		return safeRuntimeMediaError(bashErr, tc.RuntimeClient)
+		return safeRuntimeError(bashErr, errStageMediaRuntimeFailed)
 	}
 	if bashResp.Error != "" {
-		return safeRuntimeMediaMessageError(bashResp.Error, tc.RuntimeClient)
+		return safeRuntimeMessage(bashResp.Error, errStageMediaRuntimeFailed, tc.RuntimeClient)
 	}
 	if bashResp.ExitCode == 0 {
 		return nil
@@ -742,7 +742,7 @@ func stageMediaChunkToRuntime(ctx context.Context, tc *TurnContext, chunk []byte
 	if detail == "" {
 		detail = "exit_code=" + strconv.Itoa(bashResp.ExitCode)
 	}
-	return safeRuntimeMediaMessageError(detail, tc.RuntimeClient)
+	return safeRuntimeMessage(detail, errStageMediaRuntimeFailed, tc.RuntimeClient)
 }
 
 func buildStageMediaDecodeCommand(chunkPath, partPath, finalPath string, isFirst, isLast bool) string {
@@ -785,7 +785,7 @@ func safeTelegramMediaError(err error, bot *tb.Bot) error {
 	return &telegramPhotoError{message: msg, cause: safe}
 }
 
-func safeRuntimeErrorWithCause(err error, cause safeDomainError) error {
+func safeRuntimeError(err error, fallback safeDomainError) error {
 	if err == nil {
 		return nil
 	}
@@ -799,28 +799,20 @@ func safeRuntimeErrorWithCause(err error, cause safeDomainError) error {
 		return err
 	}
 	if _, ok := errors.AsType[net.Error](err); ok {
-		return safeDetailError{cause: cause, msg: cause.Error() + ": network request failed"}
+		return safeDetailError{cause: fallback, msg: fallback.Error() + ": network request failed"}
 	}
 	if _, ok := errors.AsType[*url.Error](err); ok {
-		return safeDetailError{cause: cause, msg: cause.Error() + ": network request failed"}
+		return safeDetailError{cause: fallback, msg: fallback.Error() + ": network request failed"}
 	}
-	return cause
+	return fallback
 }
 
-func safeRuntimeMessageErrorWithCause(raw string, cause safeDomainError, runtime *RemoteRuntimeClient) error {
+func safeRuntimeMessage(raw string, fallback safeDomainError, runtime *RemoteRuntimeClient) error {
 	msg := truncateRunes(redactMediaSecrets(strings.TrimSpace(raw), nil, runtime), 256)
 	if msg == "" {
-		return cause
+		return fallback
 	}
-	return safeDetailError{cause: cause, msg: cause.Error() + ": " + msg}
-}
-
-func safeRuntimeMediaError(err error, _ *RemoteRuntimeClient) error {
-	return safeRuntimeErrorWithCause(err, errStageMediaRuntimeFailed)
-}
-
-func safeRuntimeMediaMessageError(raw string, runtime *RemoteRuntimeClient) error {
-	return safeRuntimeMessageErrorWithCause(raw, errStageMediaRuntimeFailed, runtime)
+	return safeDetailError{cause: fallback, msg: fallback.Error() + ": " + msg}
 }
 
 func redactMediaSecrets(message string, bot *tb.Bot, runtime *RemoteRuntimeClient) string {

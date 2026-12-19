@@ -281,7 +281,7 @@ func (t *getContextTool) InvokableRun(ctx context.Context, argsJSON string, _ ..
 		query.LimitFrom = limitFrom
 		result, err = getFilteredMessageContext(ctx, tc.Bot, tc.Message, query)
 	} else {
-		result.Messages, _, err = getMessageContextWithFull(ctx, tc.Bot, tc.Message, limit)
+		result.Messages, _, err = loadMessageContext(ctx, tc.Bot, tc.Message, limit)
 	}
 	if err != nil {
 		return "", fmt.Errorf("get_context: failed to get message context: %w", err)
@@ -911,7 +911,7 @@ func (t *getMessageTool) InvokableRun(ctx context.Context, argsJSON string, _ ..
 	}
 
 	// Fallback: search recent context for the message
-	contextMsgs, err := GetMessageContext(tc.Bot, tc.Message, 50)
+	contextMsgs, _, err := loadMessageContext(ctx, tc.Bot, tc.Message, 50)
 	if err != nil {
 		zap.L().Warn("get_message: failed to get context", zap.Error(err))
 		return fmt.Sprintf("Could not retrieve message %d.", args.MessageID), nil

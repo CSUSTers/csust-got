@@ -12,7 +12,6 @@ import (
 	"os"
 	"strconv"
 	"strings"
-	"sync"
 	"sync/atomic"
 	"time"
 	"unicode/utf8"
@@ -179,21 +178,8 @@ type runtimeResetResponse struct {
 	Error         string `json:"error,omitempty"`
 }
 
-type remoteRuntimeClientKey struct {
-	endpoint       string
-	authToken      string
-	commandTimeout time.Duration
-	requestTimeout time.Duration
-	maxOutputChars int
-}
-
-var sharedRuntimeClient struct {
-	mu     sync.Mutex
-	key    remoteRuntimeClientKey
-	client *RemoteRuntimeClient
-}
-
-func resolveRemoteRuntimeClientKey(cfg *config.AgentV3RuntimeConfig, commandTimeout, requestTimeout time.Duration) remoteRuntimeClientKey {
+// NewRemoteRuntimeClient builds an agent-v3 remote runtime client.
+func NewRemoteRuntimeClient(cfg *config.AgentV3RuntimeConfig, commandTimeout, requestTimeout time.Duration) *RemoteRuntimeClient {
 	endpoint := "http://agent-runtime:8080"
 	authEnv := ""
 	maxOutput := 12000
@@ -216,50 +202,12 @@ func resolveRemoteRuntimeClientKey(cfg *config.AgentV3RuntimeConfig, commandTime
 	if authEnv != "" {
 		token = os.Getenv(authEnv)
 	}
-	return remoteRuntimeClientKey{
-		endpoint:       strings.TrimRight(endpoint, "/"),
-		authToken:      token,
-		commandTimeout: commandTimeout,
-		requestTimeout: requestTimeout,
-		maxOutputChars: maxOutput,
-	}
-}
-
-func sharedRemoteRuntimeClient(cfg *config.AgentV3RuntimeConfig, commandTimeout, requestTimeout time.Duration) *RemoteRuntimeClient {
-	key := resolveRemoteRuntimeClientKey(cfg, commandTimeout, requestTimeout)
-	sharedRuntimeClient.mu.Lock()
-	defer sharedRuntimeClient.mu.Unlock()
-	if sharedRuntimeClient.client != nil && sharedRuntimeClient.key == key {
-		return sharedRuntimeClient.client
-	}
-	client := &RemoteRuntimeClient{
-		Endpoint:       key.endpoint,
-		AuthToken:      key.authToken,
-		HTTPClient:     &http.Client{Timeout: key.requestTimeout},
-		CommandTimeout: key.commandTimeout,
-		MaxOutputChars: key.maxOutputChars,
-	}
-	sharedRuntimeClient.key = key
-	sharedRuntimeClient.client = client
-	return client
-}
-
-func resetSharedRemoteRuntimeClient() {
-	sharedRuntimeClient.mu.Lock()
-	sharedRuntimeClient.key = remoteRuntimeClientKey{}
-	sharedRuntimeClient.client = nil
-	sharedRuntimeClient.mu.Unlock()
-}
-
-// NewRemoteRuntimeClient builds an agent-v3 remote runtime client.
-func NewRemoteRuntimeClient(cfg *config.AgentV3RuntimeConfig, commandTimeout, requestTimeout time.Duration) *RemoteRuntimeClient {
-	key := resolveRemoteRuntimeClientKey(cfg, commandTimeout, requestTimeout)
 	return &RemoteRuntimeClient{
-		Endpoint:       key.endpoint,
-		AuthToken:      key.authToken,
-		HTTPClient:     &http.Client{Timeout: key.requestTimeout},
-		CommandTimeout: key.commandTimeout,
-		MaxOutputChars: key.maxOutputChars,
+		Endpoint:       strings.TrimRight(endpoint, "/"),
+		AuthToken:      token,
+		HTTPClient:     &http.Client{Timeout: requestTimeout},
+		CommandTimeout: commandTimeout,
+		MaxOutputChars: maxOutput,
 	}
 }
 
@@ -305,7 +253,7 @@ func (c *RemoteRuntimeClient) ReadFileStream(ctx context.Context, req runtimeRea
 
 	resp, err := streamClient.Do(httpReq)
 	if err != nil {
-		return runtimeFileStream{}, safeRuntimeErrorWithCause(err, errWorkspaceImageReadFailed)
+		return runtimeFileStream{}, safeRuntimeError(err, errWorkspaceImageReadFailed)
 	}
 	if resp.StatusCode == http.StatusOK {
 		return runtimeFileStream{
@@ -326,7 +274,7 @@ func (c *RemoteRuntimeClient) ReadFileStream(ctx context.Context, req runtimeRea
 		Error string `json:"error"`
 	}
 	if json.Unmarshal(errBody, &parsed) == nil && strings.TrimSpace(parsed.Error) != "" {
-		return runtimeFileStream{}, safeRuntimeMessageErrorWithCause(parsed.Error, errWorkspaceImageReadFailed, c)
+		return runtimeFileStream{}, safeRuntimeMessage(parsed.Error, errWorkspaceImageReadFailed, c)
 	}
 	return runtimeFileStream{}, fmt.Errorf("%w: HTTP %d", errRuntimeReadBytesInvalidStatus, resp.StatusCode)
 }
@@ -373,29 +321,29 @@ func (c *RemoteRuntimeClient) WriteFileStream(ctx context.Context, req runtimeWr
 
 	resp, err := streamClient.Do(httpReq)
 	if err != nil {
-		return runtimeWriteBytesResponse{}, safeRuntimeMediaError(err, c)
+		return runtimeWriteBytesResponse{}, safeRuntimeError(err, errStageMediaRuntimeFailed)
 	}
 	defer func() { _ = resp.Body.Close() }()
 
 	respBody, readErr := io.ReadAll(io.LimitReader(resp.Body, agentV3RuntimeReadBytesErrMaxBytes))
 	if readErr != nil {
-		return runtimeWriteBytesResponse{}, safeRuntimeMediaError(readErr, c)
+		return runtimeWriteBytesResponse{}, safeRuntimeError(readErr, errStageMediaRuntimeFailed)
 	}
 	switch resp.StatusCode {
 	case http.StatusOK:
 		var out runtimeWriteBytesResponse
 		if err := json.Unmarshal(respBody, &out); err != nil {
-			return runtimeWriteBytesResponse{}, safeRuntimeMediaMessageError("invalid write_bytes response", c)
+			return runtimeWriteBytesResponse{}, safeRuntimeMessage("invalid write_bytes response", errStageMediaRuntimeFailed, c)
 		}
 		if !out.OK {
 			if strings.TrimSpace(out.Error) != "" {
-				return runtimeWriteBytesResponse{}, safeRuntimeMediaMessageError(out.Error, c)
+				return runtimeWriteBytesResponse{}, safeRuntimeMessage(out.Error, errStageMediaRuntimeFailed, c)
 			}
-			return runtimeWriteBytesResponse{}, safeRuntimeMediaMessageError("write_bytes returned ok=false", c)
+			return runtimeWriteBytesResponse{}, safeRuntimeMessage("write_bytes returned ok=false", errStageMediaRuntimeFailed, c)
 		}
 		out.SHA256 = strings.ToLower(strings.TrimSpace(out.SHA256))
 		if !workspaceImageSHA256Pattern.MatchString(out.SHA256) || out.BytesWritten < 0 {
-			return runtimeWriteBytesResponse{}, safeRuntimeMediaMessageError("invalid write_bytes metadata", c)
+			return runtimeWriteBytesResponse{}, safeRuntimeMessage("invalid write_bytes metadata", errStageMediaRuntimeFailed, c)
 		}
 		return out, nil
 	case http.StatusNotFound:
@@ -407,7 +355,7 @@ func (c *RemoteRuntimeClient) WriteFileStream(ctx context.Context, req runtimeWr
 		Error string `json:"error"`
 	}
 	if json.Unmarshal(respBody, &parsed) == nil && strings.TrimSpace(parsed.Error) != "" {
-		return runtimeWriteBytesResponse{}, safeRuntimeMediaMessageError(parsed.Error, c)
+		return runtimeWriteBytesResponse{}, safeRuntimeMessage(parsed.Error, errStageMediaRuntimeFailed, c)
 	}
 	return runtimeWriteBytesResponse{}, fmt.Errorf("%w: HTTP %d", errRuntimeWriteBytesInvalidStatus, resp.StatusCode)
 }

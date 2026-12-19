@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"fmt"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -260,10 +261,7 @@ func mcMiddleware(next HandlerFunc) HandlerFunc {
 }
 
 func isAllowedMcDeadCommand(commandName string, isShutdown bool) bool {
-	if isAllowedCommandName(commandName, "reburn", "info") {
-		return true
-	}
-	return commandName == "boot" && isShutdown
+	return commandName == "reburn" || commandName == "info" || (commandName == "boot" && isShutdown)
 }
 
 func isAllowedMessageCommand(m *Message, allowed ...string) bool {
@@ -271,19 +269,7 @@ func isAllowedMessageCommand(m *Message, allowed ...string) bool {
 		return false
 	}
 	cmd := entities.FromMessage(m)
-	if cmd == nil {
-		return false
-	}
-	return isAllowedCommandName(cmd.Name(), allowed...)
-}
-
-func isAllowedCommandName(commandName string, allowed ...string) bool {
-	for _, name := range allowed {
-		if commandName == name {
-			return true
-		}
-	}
-	return false
+	return cmd != nil && slices.Contains(allowed, cmd.Name())
 }
 
 var messageStoreSeq = newMessageStoreSeq()

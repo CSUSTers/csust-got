@@ -406,7 +406,7 @@ func TestAgentV3SessionFallbackRootIncludesLegacyBaselineAndFreshMemory(t *testi
 	require.NoError(t, orm.AgentV3UpdateSummary(t.Context(), scope, 80, time.Hour, func([]orm.AgentV3Turn, *orm.AgentV3Summary) (*orm.AgentV3Summary, error) {
 		return &orm.AgentV3Summary{Content: "LEGACY_SUMMARY"}, nil
 	}))
-	require.NoError(t, orm.AgentV3AppendTurnPair(t.Context(), scope, orm.AgentV3Turn{Role: "user", Content: "LEGACY_USER"}, orm.AgentV3Turn{Role: "assistant", Content: "LEGACY_ASSISTANT"}, 12, time.Hour))
+	require.NoError(t, orm.AgentV3AppendTurnPair(t.Context(), scope, orm.AgentV3Turn{Role: "user", Content: "LEGACY_USER"}, orm.AgentV3Turn{Role: "assistant", Content: "LEGACY_ASSISTANT"}, time.Hour))
 	first := f.chat(t, cfg, sessionMessage(10, 7, 0, "REAL_USER"), nil)
 	root := f.node(t, first)
 	capture := f.archive(t, root)

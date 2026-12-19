@@ -93,7 +93,7 @@ func prepareAgentV3Turn(ctx context.Context, cc *CompiledAgent, tc *TurnContext,
 		ChatID:   tc.ChatID,
 	}
 	tc.Namespace = agentV3NamespaceFromScope(scope)
-	tc.RuntimeClient = sharedRemoteRuntimeClient(&cfg.Runtime, cfg.RuntimeCommandTimeout(), cfg.RuntimeRequestTimeout())
+	tc.RuntimeClient = NewRemoteRuntimeClient(&cfg.Runtime, cfg.RuntimeCommandTimeout(), cfg.RuntimeRequestTimeout())
 
 	trace := NewAgentV3Trace(tc.RunID, tc.ChatID, tc.Message.ID)
 	trace.SetContentRedacted(tc.Background)
@@ -590,7 +590,6 @@ func saveAgentV3TurnPair(ctx context.Context, tc *TurnContext, userInput, assist
 		return nil
 	}
 	ttl := config.BotConfig.AgentV3.ContextCacheTTL()
-	maxTurns := config.BotConfig.AgentV3.ContextCache.RawTurns
 	hasUserInput := strings.TrimSpace(userInput) != ""
 	hasAssistantOutput := strings.TrimSpace(assistantOutput) != ""
 	switch {
@@ -612,7 +611,7 @@ func saveAgentV3TurnPair(ctx context.Context, tc *TurnContext, userInput, assist
 			Content:   assistantOutput,
 			MessageID: assistantMsgID,
 			CreatedAt: now,
-		}, maxTurns, ttl); err != nil {
+		}, ttl); err != nil {
 			err = fmt.Errorf("agent v3 append turn pair: %w", err)
 			if finishSpan != nil {
 				finishSpan(err, nil)
@@ -631,7 +630,7 @@ func saveAgentV3TurnPair(ctx context.Context, tc *TurnContext, userInput, assist
 			Sender:    agentV3TurnSender(tc),
 			ImageRefs: agentV3TurnImageRefs(tc),
 			CreatedAt: time.Now(),
-		}, maxTurns, ttl); err != nil {
+		}, ttl); err != nil {
 			err = fmt.Errorf("agent v3 append user turn: %w", err)
 			if finishSpan != nil {
 				finishSpan(err, nil)
@@ -644,7 +643,7 @@ func saveAgentV3TurnPair(ctx context.Context, tc *TurnContext, userInput, assist
 			Content:   assistantOutput,
 			MessageID: assistantMsgID,
 			CreatedAt: time.Now(),
-		}, maxTurns, ttl); err != nil {
+		}, ttl); err != nil {
 			err = fmt.Errorf("agent v3 append assistant turn: %w", err)
 			if finishSpan != nil {
 				finishSpan(err, nil)

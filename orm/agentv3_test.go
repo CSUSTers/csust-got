@@ -54,9 +54,9 @@ func TestAgentV3PrefixTurnsSummaryAndTrace(t *testing.T) {
 	require.NotNil(t, got)
 	assert.Equal(t, "prefix-hash", got.Hash)
 
-	require.NoError(t, AgentV3AppendTurn(ctx, scope, AgentV3Turn{Role: "user", Content: "one"}, 2, ttl))
-	require.NoError(t, AgentV3AppendTurn(ctx, scope, AgentV3Turn{Role: "assistant", Content: "two"}, 2, ttl))
-	require.NoError(t, AgentV3AppendTurn(ctx, scope, AgentV3Turn{Role: "user", Content: "three"}, 2, ttl))
+	require.NoError(t, AgentV3AppendTurn(ctx, scope, AgentV3Turn{Role: "user", Content: "one"}, ttl))
+	require.NoError(t, AgentV3AppendTurn(ctx, scope, AgentV3Turn{Role: "assistant", Content: "two"}, ttl))
+	require.NoError(t, AgentV3AppendTurn(ctx, scope, AgentV3Turn{Role: "user", Content: "three"}, ttl))
 	turns, err := AgentV3LoadTurns(ctx, scope, 2)
 	require.NoError(t, err)
 	require.Len(t, turns, 2)
@@ -121,7 +121,7 @@ func TestAgentV3AppendTurnPairConcurrentKeepsPairsAdjacent(t *testing.T) {
 			errs <- AgentV3AppendTurnPair(ctx, scope,
 				AgentV3Turn{Role: "user", Content: fmt.Sprintf("user-%d", id), MessageID: id},
 				AgentV3Turn{Role: "assistant", Content: fmt.Sprintf("assistant-%d", id), MessageID: id},
-				pairs*2, ttl)
+				ttl)
 		}()
 	}
 	close(start)
@@ -166,7 +166,7 @@ func TestAgentV3TurnImageRefsRoundTripAndLegacyJSON(t *testing.T) {
 		Content:   "inspect this image",
 		MessageID: 42,
 		ImageRefs: refs,
-	}, 12, time.Hour))
+	}, time.Hour))
 	turns, err := AgentV3LoadTurns(ctx, scope, 12)
 	require.NoError(t, err)
 	require.Len(t, turns, 1)
@@ -186,7 +186,7 @@ func TestAgentV3UpdateSummaryRetriesWholeReadComputeCAS(t *testing.T) {
 	require.NoError(t, AgentV3UpdateSummary(ctx, scope, 80, ttl, func(_ []AgentV3Turn, _ *AgentV3Summary) (*AgentV3Summary, error) {
 		return &AgentV3Summary{Version: 1, Content: "v1"}, nil
 	}))
-	require.NoError(t, AgentV3AppendTurn(ctx, scope, AgentV3Turn{Role: "user", Content: "first"}, 12, ttl))
+	require.NoError(t, AgentV3AppendTurn(ctx, scope, AgentV3Turn{Role: "user", Content: "first"}, ttl))
 
 	firstBuilderEntered := make(chan int64, 1)
 	releaseFirstBuilder := make(chan struct{})
@@ -216,7 +216,7 @@ func TestAgentV3UpdateSummaryRetriesWholeReadComputeCAS(t *testing.T) {
 			concurrentUpdate <- err
 			return
 		}
-		concurrentUpdate <- AgentV3AppendTurn(ctx, scope, AgentV3Turn{Role: "assistant", Content: "second"}, 12, ttl)
+		concurrentUpdate <- AgentV3AppendTurn(ctx, scope, AgentV3Turn{Role: "assistant", Content: "second"}, ttl)
 	}()
 	require.NoError(t, <-concurrentUpdate)
 	close(releaseFirstBuilder)

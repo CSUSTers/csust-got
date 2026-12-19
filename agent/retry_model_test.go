@@ -509,7 +509,7 @@ func TestSafeAgentErrorAndHTTPStatusClassification(t *testing.T) {
 	assert.Equal(t, errStageMediaNotInChat.Error(), safeAgentError(fmt.Errorf("stage_telegram_media: %w", errStageMediaNotInChat)))
 	assert.Equal(t, errSendFileExtNotAllowed.Error(), safeAgentError(fmt.Errorf("send_telegram_file: %w", errSendFileExtNotAllowed)))
 	assert.Equal(t, errRuntimeReadBytesUpgradeRequired.Error(), safeAgentError(fmt.Errorf("send_telegram_file: %w (file_size=3000000)", errRuntimeReadBytesUpgradeRequired)))
-	rtErr := safeRuntimeMediaMessageError("disk full for token-xyz", &RemoteRuntimeClient{AuthToken: "token-xyz"})
+	rtErr := safeRuntimeMessage("disk full for token-xyz", errStageMediaRuntimeFailed, &RemoteRuntimeClient{AuthToken: "token-xyz"})
 	assert.Contains(t, safeAgentError(rtErr), "disk full")
 	assert.NotContains(t, safeAgentError(rtErr), "token-xyz")
 }

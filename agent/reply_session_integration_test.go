@@ -62,7 +62,7 @@ func TestReplySessionPrepareExcludesChatSources(t *testing.T) {
 	scope := orm.AgentV3Scope{Bot: "bot", Platform: agentV3Platform, ChatID: -100}
 	require.NoError(t, orm.AgentV3AppendTurn(t.Context(), scope, orm.AgentV3Turn{
 		Role: string(schema.User), Content: "RAW_SENTINEL", CreatedAt: time.Now(),
-	}, 12, time.Hour))
+	}, time.Hour))
 	require.NoError(t, orm.AgentV3UpdateSummary(t.Context(), scope, 80, time.Hour, func([]orm.AgentV3Turn, *orm.AgentV3Summary) (*orm.AgentV3Summary, error) {
 		return &orm.AgentV3Summary{Version: 1, Content: "SUMMARY_SENTINEL"}, nil
 	}))
@@ -121,7 +121,7 @@ func TestReplySessionPrepareSkipsInvalidChatHistoryKeys(t *testing.T) {
 			miniRedis := setupReplySessionRedis(t)
 			config.BotConfig.AgentV3 = setupReplySessionTurnConfig()
 			scope := orm.AgentV3Scope{Bot: "bot", Platform: agentV3Platform, ChatID: -100}
-			require.NoError(t, orm.AgentV3AppendTurn(t.Context(), scope, orm.AgentV3Turn{Role: string(schema.User), Content: "old"}, 12, time.Hour))
+			require.NoError(t, orm.AgentV3AppendTurn(t.Context(), scope, orm.AgentV3Turn{Role: string(schema.User), Content: "old"}, time.Hour))
 			require.NoError(t, orm.AgentV3UpdateSummary(t.Context(), scope, 80, time.Hour, func([]orm.AgentV3Turn, *orm.AgentV3Summary) (*orm.AgentV3Summary, error) {
 				return &orm.AgentV3Summary{Content: "old"}, nil
 			}))

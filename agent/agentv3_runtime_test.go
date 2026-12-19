@@ -662,27 +662,3 @@ func TestBuildAgentV3StablePrefixHashIncludesRuntimeRules(t *testing.T) {
 	assert.NotEqual(t, withoutRich, withoutFetch)
 	assert.Equal(t, withoutRich, hashString(buildAgentV3StablePrefix("soul", "", true)))
 }
-
-func TestSharedRemoteRuntimeClientReusesAndGuardsNilHTTPClient(t *testing.T) {
-	t.Cleanup(resetSharedRemoteRuntimeClient)
-	resetSharedRemoteRuntimeClient()
-
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		assert.Equal(t, "/v1/status", r.URL.Path)
-		_, _ = w.Write([]byte(`{"ok":true}`))
-	}))
-	defer srv.Close()
-
-	cfg := &config.AgentV3RuntimeConfig{Endpoint: srv.URL}
-	c1 := sharedRemoteRuntimeClient(cfg, 10*time.Second, 20*time.Second)
-	c2 := sharedRemoteRuntimeClient(cfg, 10*time.Second, 20*time.Second)
-	assert.Same(t, c1, c2)
-
-	c3 := sharedRemoteRuntimeClient(cfg, 10*time.Second, 30*time.Second)
-	assert.NotSame(t, c1, c3)
-
-	nilClient := &RemoteRuntimeClient{Endpoint: srv.URL}
-	status, err := nilClient.Status(t.Context())
-	require.NoError(t, err)
-	assert.True(t, status.OK)
-}

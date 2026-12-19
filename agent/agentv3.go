@@ -153,7 +153,6 @@ func Close() {
 	closeAgentV3SessionService()
 	closeTelegramPhotoDownloaders()
 	closeSharedBotHTTPTransport()
-	resetSharedRemoteRuntimeClient()
 }
 
 // Chat is the main handler function for agent v3.

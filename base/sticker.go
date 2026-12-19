@@ -60,24 +60,8 @@ var (
 	errInvalidStickerPath     = errors.New("invalid sticker output path")
 )
 
-func replaceIllegalFilenameChars(s string, replacer func(in string) string) string {
-	if illegalFilenameCharsPatt.FindStringIndex(s) == nil {
-		log.Debug("no illegal filename chars found in string", zap.String("s", s))
-		return s
-	}
-	r := illegalFilenameCharsPatt.ReplaceAllStringFunc(s, replacer)
-	log.Debug("replace illegal filename chars", zap.String("s", s), zap.String("ret", r))
-	return r
-}
-
-func replaceIllegalFilenameCharsWithString(s string, r string) string {
-	return replaceIllegalFilenameChars(s, func(string) string {
-		return r
-	})
-}
-
 func sanitizeFilenameStem(name, fallback string) string {
-	stem := strings.TrimSpace(replaceIllegalFilenameCharsWithString(name, "_"))
+	stem := strings.TrimSpace(illegalFilenameCharsPatt.ReplaceAllString(name, "_"))
 	stem = strings.Trim(stem, ". ")
 	if stem == "" {
 		return fallback
@@ -93,20 +77,7 @@ func safeJoinTempDir(tempDir, name string) (string, error) {
 	if base != name || base == "." || base == ".." {
 		return "", errInvalidStickerPath
 	}
-	joined := filepath.Join(tempDir, base)
-	rel, err := filepath.Rel(tempDir, joined)
-	if err != nil || rel == "." || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) || filepath.IsAbs(rel) {
-		return "", errInvalidStickerPath
-	}
-	return joined, nil
-}
-
-func isAllowedVideoFormat(format string) bool {
-	return slices.Contains(allowedVideoFormats, strings.ToLower(format))
-}
-
-func isAllowedStickerFormat(format string) bool {
-	return slices.Contains(allowedStickerFormats, strings.ToLower(format))
+	return filepath.Join(tempDir, base), nil
 }
 
 type stickerOpts struct {
@@ -195,7 +166,7 @@ func (o stickerOpts) StickerFormat() string {
 func (o stickerOpts) FileExt(video bool) (string, error) {
 	if video {
 		f := o.VideoFormat()
-		if !isAllowedVideoFormat(f) {
+		if !slices.Contains(allowedVideoFormats, f) {
 			return "", fmt.Errorf("%w: %s", errUnsupportedVideoFormat, f)
 		}
 		if f == "" {
@@ -204,7 +175,7 @@ func (o stickerOpts) FileExt(video bool) (string, error) {
 		return "." + f, nil
 	}
 	f := o.StickerFormat()
-	if !isAllowedStickerFormat(f) {
+	if !slices.Contains(allowedStickerFormats, f) {
 		return "", fmt.Errorf("%w: %s", errUnknownStickerFormat, f)
 	}
 	switch f {
@@ -560,7 +531,7 @@ func convertPackSticker(ctx context.Context, bot *tb.Bot, s *tb.Sticker, outPath
 	}
 
 	f := opt.StickerFormat()
-	if !isAllowedStickerFormat(f) {
+	if !slices.Contains(allowedStickerFormats, f) {
 		setReplyMsg("unknown target image format: " + f)
 		return fmt.Errorf("%w: %s", errUnknownStickerFormat, f)
 	}

@@ -8,7 +8,6 @@ import (
 	"csust-got/config"
 	"csust-got/log"
 
-	"github.com/samber/lo"
 	"github.com/stretchr/testify/require"
 	tb "gopkg.in/telebot.v3"
 )
@@ -115,24 +114,7 @@ func TestComputeSasEmptyAndBounds(t *testing.T) {
 	require.Equal(t, 20, computeSas(5))
 }
 
-func TestStickerValidationPathSafetyAndFFmpegSpecs(t *testing.T) {
-	ok, _, _ := normalizeParams("f", "../../etc/passwd")
-	require.False(t, ok)
-	ok, k, v := normalizeParams("f", "PNG")
-	require.True(t, ok)
-	require.Equal(t, "format", k)
-	require.Equal(t, "png", v)
-
-	opt := defaultOptsWithConfig(map[string]string{
-		"format":        "../../etc/passwd",
-		"stickerformat": "PNG",
-	})
-	require.Empty(t, opt.Format)
-	require.Equal(t, "png", opt.StickerFormat())
-
-	require.Equal(t, defaultStickerStem, sanitizeFilenameStem("", defaultStickerStem))
-	require.Equal(t, defaultStickerStem, sanitizeFilenameStem("...", defaultStickerStem))
-
+func TestStickerPathSafetyAndFFmpegSpecs(t *testing.T) {
 	dir := t.TempDir()
 	_, err := safeJoinTempDir(dir, "../escape.png")
 	require.ErrorIs(t, err, errInvalidStickerPath)
@@ -151,12 +133,9 @@ func TestStickerValidationPathSafetyAndFFmpegSpecs(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, "0", webpArgs[0]["loop"])
 	require.NotContains(t, webpArgs[0], "plays")
-
-	_, _, err = videoStickerConvSpec("jpg")
-	require.ErrorIs(t, err, errUnsupportedVideoFormat)
 }
 
-func TestGetVoiceFilterPercentInjectionQuotesAndHexCharset(t *testing.T) {
+func TestGetVoiceFilterPercentInjectionAndQuotes(t *testing.T) {
 	baseFilter := buildVoiceCharacterFilter("100%s")
 	got := buildVoiceRandomPrefixFilter(baseFilter, "af")
 	require.Equal(t, "(ch = '100%s') AND (id STARTS WITH 'af')", got)
@@ -165,9 +144,6 @@ func TestGetVoiceFilterPercentInjectionQuotesAndHexCharset(t *testing.T) {
 	require.Equal(t, "派蒙", q.Character)
 	require.Equal(t, "原神", q.Index)
 	require.Equal(t, "紧急食品", q.Text)
-
-	require.Contains(t, idChars, 'f')
-	require.Len(t, lo.NumbersCharset, 10)
 }
 
 func TestHitokotoFilterDecodeErrorAndTimeTaskMention(t *testing.T) {

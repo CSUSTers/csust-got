@@ -142,7 +142,7 @@ func AgentV3TouchPrefixCache(ctx context.Context, scope AgentV3Scope, agent, mod
 }
 
 // AgentV3AppendTurn atomically appends a raw turn to agent-v3 history.
-func AgentV3AppendTurn(ctx context.Context, scope AgentV3Scope, turn AgentV3Turn, _ int, ttl time.Duration) error {
+func AgentV3AppendTurn(ctx context.Context, scope AgentV3Scope, turn AgentV3Turn, ttl time.Duration) error {
 	data, err := marshalAgentV3Turn(turn)
 	if err != nil {
 		return err
@@ -157,7 +157,7 @@ func AgentV3AppendTurn(ctx context.Context, scope AgentV3Scope, turn AgentV3Turn
 }
 
 // AgentV3AppendTurnPair atomically appends a user and assistant turn to agent-v3 history.
-func AgentV3AppendTurnPair(ctx context.Context, scope AgentV3Scope, userTurn, assistantTurn AgentV3Turn, _ int, ttl time.Duration) error {
+func AgentV3AppendTurnPair(ctx context.Context, scope AgentV3Scope, userTurn, assistantTurn AgentV3Turn, ttl time.Duration) error {
 	userData, err := marshalAgentV3Turn(userTurn)
 	if err != nil {
 		return err

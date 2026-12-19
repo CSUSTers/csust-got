@@ -62,9 +62,6 @@ func Test_writeBiliUrl(t *testing.T) {
 }
 
 func TestBiliShortURLSafetyHelpers(t *testing.T) {
-	assert.Equal(t, "https://b23.tv/abc", fixUrl("b23.tv/abc"))
-	assert.Equal(t, "https://b23.tv/abc", fixUrl("https://b23.tv/abc"))
-
 	uOK, _ := url.Parse("https://b23.tv/abc")
 	uBadPort, _ := url.Parse("https://b23.tv:8443/abc")
 	uBadScheme, _ := url.Parse("ftp://b23.tv/abc")

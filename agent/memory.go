@@ -21,7 +21,7 @@ func LoadHistory(ctx context.Context, bot *tb.Bot, msg *tb.Message, maxContext i
 		maxContext = defaultHistoryContext
 	}
 
-	contextMsgs, fullMsgs, err := getMessageContextWithFull(ctx, bot, msg, maxContext)
+	contextMsgs, fullMsgs, err := loadMessageContext(ctx, bot, msg, maxContext)
 	if err != nil {
 		return nil, err
 	}

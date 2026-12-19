@@ -219,7 +219,7 @@ func retryModelCall[T any](ctx context.Context, m *retryingChatModel, op string,
 
 func (m *retryingChatModel) openStreamWithRetry(ctx context.Context, input []*schema.Message, opts []model.Option, retriesUsed *int) (*streamAttempt, *slotLimiter, error) {
 	for {
-		attempt, limiter, err := m.openStreamAttemptWithSlot(ctx, input, opts)
+		attempt, limiter, err := m.openStreamAttempt(ctx, input, opts)
 		if err == nil {
 			return attempt, limiter, nil
 		}
@@ -233,26 +233,11 @@ func (m *retryingChatModel) openStreamWithRetry(ctx context.Context, input []*sc
 	}
 }
 
-func (m *retryingChatModel) openStreamAttemptWithSlot(ctx context.Context, input []*schema.Message, opts []model.Option) (*streamAttempt, *slotLimiter, error) {
+func (m *retryingChatModel) openStreamAttempt(ctx context.Context, input []*schema.Message, opts []model.Option) (*streamAttempt, *slotLimiter, error) {
 	limiter, err := acquireModelCallSlot(ctx)
 	if err != nil {
 		return nil, nil, err
 	}
-	transferred := false
-	defer func() {
-		if !transferred {
-			limiter.release()
-		}
-	}()
-	attempt, err := m.openStreamAttempt(ctx, input, opts)
-	if err != nil {
-		return nil, nil, err
-	}
-	transferred = true
-	return attempt, limiter, nil
-}
-
-func (m *retryingChatModel) openStreamAttempt(ctx context.Context, input []*schema.Message, opts []model.Option) (*streamAttempt, error) {
 	attemptCtx, cancel := context.WithCancel(ctx)
 	attempt := &streamAttempt{cancel: cancel}
 	attempt.armWatchdog(m.idleTimeout)
@@ -260,16 +245,17 @@ func (m *retryingChatModel) openStreamAttempt(ctx context.Context, input []*sche
 	defer func() {
 		if !succeeded {
 			attempt.close()
+			limiter.release()
 		}
 	}()
 	reader, err := m.inner.Stream(attemptCtx, input, opts...)
 	if err != nil {
 		attempt.close()
-		return nil, attempt.classify(err)
+		return nil, nil, attempt.classify(err)
 	}
 	attempt.reader = reader
 	succeeded = true
-	return attempt, nil
+	return attempt, limiter, nil
 }
 
 func (m *retryingChatModel) forwardStreamWithRetry(ctx context.Context, input []*schema.Message, opts []model.Option, attempt *streamAttempt, limiter *slotLimiter, retriesUsed int, out *schema.StreamWriter[*schema.Message]) {
