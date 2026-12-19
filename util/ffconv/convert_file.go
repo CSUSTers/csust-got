@@ -3,15 +3,18 @@ package ffconv
 import (
 	"context"
 	"csust-got/log"
+	"errors"
 	"io"
 	"os"
 	"os/exec"
-	"path"
-	"strings"
+	"path/filepath"
+	"time"
 
 	ff "github.com/u2takey/ffmpeg-go"
 	"go.uber.org/zap"
 )
+
+var errInvalidOutputFilename = errors.New("ffconv: invalid output filename")
 
 // ConvertPipe2File read media file from reader `r` and convert it to file with default/provided options
 // return the converted data readcloser and a channel of run error, and delete the temp work dir when readcloser closed
@@ -22,7 +25,7 @@ func (c *FFConv) ConvertPipe2File(ctx context.Context, r io.Reader, intputStream
 	stderr := io.Discard
 	var stderrCloser io.Closer
 	if c.DebugFile != "" {
-		f, err := os.OpenFile(c.DebugFile, os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o644)
+		f, err := os.OpenFile(c.DebugFile, os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o600)
 		if err == nil {
 			stderr = f
 			stderrCloser = f
@@ -33,15 +36,26 @@ func (c *FFConv) ConvertPipe2File(ctx context.Context, r io.Reader, intputStream
 
 	outputFile := outputFilename
 	var workdir string
-	if (!path.IsAbs(outputFilename)) && (!strings.HasPrefix(outputFilename, ".") && path.Dir(outputFilename) == ".") {
+	if !filepath.IsAbs(outputFilename) {
+		base := filepath.Base(outputFilename)
+		if base == "" || base == "." || base == ".." || base == string(filepath.Separator) {
+			if stderrCloser != nil {
+				_ = stderrCloser.Close()
+			}
+			resultCh <- errInvalidOutputFilename
+			return nil, resultCh
+		}
 		var err error
 		workdir, err = os.MkdirTemp(c.TempDir, "ffconv-")
 		if err != nil {
+			if stderrCloser != nil {
+				_ = stderrCloser.Close()
+			}
 			log.Error("ffconv: failed to create temp dir", zap.Error(err))
 			resultCh <- err
 			return nil, resultCh
 		}
-		outputFile = path.Join(workdir, path.Base(outputFilename))
+		outputFile = filepath.Join(workdir, base)
 	}
 
 	runner := input.Output(outputFile, outputArgs...).Silent(true).WithInput(r).WithErrorOutput(stderr)
@@ -70,6 +84,7 @@ func (c *FFConv) ConvertPipe2File(ctx context.Context, r io.Reader, intputStream
 		cmd.Stderr = compiled.Stderr
 		cmd.Dir = compiled.Dir
 		cmd.Env = compiled.Env
+		cmd.WaitDelay = 3 * time.Second
 		resultCh <- cmd.Run()
 	}()
 

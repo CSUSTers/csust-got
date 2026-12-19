@@ -24,6 +24,7 @@ struct BudgetInner {
 struct BudgetState {
     baseline_bytes: Option<u64>,
     pending_growth: u64,
+    pending_temp_bytes: u64,
     destinations: BTreeSet<PathBuf>,
 }
 
@@ -33,6 +34,7 @@ pub struct ReplaceReservation {
     old_len: u64,
     new_len: u64,
     growth: u64,
+    reserved_temp: u64,
     active: bool,
 }
 
@@ -55,7 +57,7 @@ enum WorkspaceBudgetErrorKind {
 
 impl WorkspaceBudget {
     pub fn new(root: impl AsRef<Path>, max_bytes: u64) -> Result<Self, WorkspaceBudgetError> {
-        Self::with_capacity_probe(root, max_bytes, Arc::new(|path| fs2::available_space(path)))
+        Self::with_capacity_probe(root, max_bytes, Arc::new(available_space))
     }
 
     pub fn with_capacity_probe(
@@ -112,8 +114,19 @@ impl WorkspaceBudget {
             ));
         }
         let old_len = existing_file_len(&destination)?;
+        let target_namespace = destination
+            .strip_prefix(&self.inner.root)
+            .ok()
+            .and_then(|rel| rel.components().next())
+            .and_then(|component| match component {
+                Component::Normal(name) => Some(self.inner.root.join(name)),
+                _ => None,
+            });
         if state.destinations.is_empty() {
-            state.baseline_bytes = Some(workspace_size(&self.inner.root)?);
+            state.baseline_bytes = Some(workspace_size(
+                &self.inner.root,
+                target_namespace.as_deref(),
+            )?);
         }
         state.destinations.insert(destination.clone());
         Ok(ReplaceReservation {
@@ -122,6 +135,7 @@ impl WorkspaceBudget {
             old_len,
             new_len: old_len,
             growth: 0,
+            reserved_temp: 0,
             active: true,
         })
     }
@@ -194,12 +208,13 @@ impl ReplaceReservation {
         if !self.active {
             return Err(WorkspaceBudgetError::new(WorkspaceBudgetErrorKind::Inspect));
         }
-        self.new_len = new_len;
         let wanted_growth = new_len.saturating_sub(self.old_len);
-        if wanted_growth <= self.growth {
+        let additional_growth = wanted_growth.saturating_sub(self.growth);
+        let additional_temp = new_len.saturating_sub(self.reserved_temp);
+        if additional_growth == 0 && additional_temp == 0 {
+            self.new_len = new_len;
             return Ok(());
         }
-        let additional = wanted_growth - self.growth;
         let mut state = self
             .inner
             .state
@@ -208,30 +223,40 @@ impl ReplaceReservation {
         let baseline = state
             .baseline_bytes
             .ok_or_else(|| WorkspaceBudgetError::new(WorkspaceBudgetErrorKind::Inspect))?;
-        let reserved_total = baseline
-            .checked_add(state.pending_growth)
-            .and_then(|value| value.checked_add(additional))
-            .ok_or_else(|| WorkspaceBudgetError::new(WorkspaceBudgetErrorKind::LogicalCapacity))?;
-        if reserved_total > self.inner.max_bytes {
-            return Err(WorkspaceBudgetError::new(
-                WorkspaceBudgetErrorKind::LogicalCapacity,
-            ));
-        }
-        let available = (self.inner.capacity_probe)(&self.inner.root)
-            .map_err(|_| WorkspaceBudgetError::new(WorkspaceBudgetErrorKind::Inspect))?;
-        let required_free = state
+        let next_pending_growth = state
             .pending_growth
-            .checked_add(additional)
+            .checked_add(additional_growth)
+            .ok_or_else(|| WorkspaceBudgetError::new(WorkspaceBudgetErrorKind::LogicalCapacity))?;
+        if additional_growth > 0 {
+            let reserved_total = baseline.checked_add(next_pending_growth).ok_or_else(|| {
+                WorkspaceBudgetError::new(WorkspaceBudgetErrorKind::LogicalCapacity)
+            })?;
+            if reserved_total > self.inner.max_bytes {
+                return Err(WorkspaceBudgetError::new(
+                    WorkspaceBudgetErrorKind::LogicalCapacity,
+                ));
+            }
+        }
+        let next_pending_temp = state
+            .pending_temp_bytes
+            .checked_add(additional_temp)
             .ok_or_else(|| {
                 WorkspaceBudgetError::new(WorkspaceBudgetErrorKind::FilesystemCapacity)
             })?;
-        if required_free > available {
-            return Err(WorkspaceBudgetError::new(
-                WorkspaceBudgetErrorKind::FilesystemCapacity,
-            ));
+        if additional_temp > 0 {
+            let available = (self.inner.capacity_probe)(&self.inner.root)
+                .map_err(|_| WorkspaceBudgetError::new(WorkspaceBudgetErrorKind::Inspect))?;
+            if next_pending_temp > available {
+                return Err(WorkspaceBudgetError::new(
+                    WorkspaceBudgetErrorKind::FilesystemCapacity,
+                ));
+            }
         }
-        state.pending_growth = required_free;
-        self.growth = wanted_growth;
+        state.pending_growth = next_pending_growth;
+        state.pending_temp_bytes = next_pending_temp;
+        self.growth = self.growth.saturating_add(additional_growth);
+        self.reserved_temp = self.reserved_temp.saturating_add(additional_temp);
+        self.new_len = new_len;
         Ok(())
     }
 
@@ -254,6 +279,7 @@ impl ReplaceReservation {
                     .saturating_add(self.new_len);
             }
             state.pending_growth = state.pending_growth.saturating_sub(self.growth);
+            state.pending_temp_bytes = state.pending_temp_bytes.saturating_sub(self.reserved_temp);
             state.destinations.remove(&self.destination);
             if state.destinations.is_empty() {
                 state.baseline_bytes = None;
@@ -323,25 +349,73 @@ impl fmt::Display for WorkspaceBudgetError {
 
 impl std::error::Error for WorkspaceBudgetError {}
 
-fn workspace_size(root: &Path) -> Result<u64, WorkspaceBudgetError> {
+#[cfg(unix)]
+#[allow(clippy::unnecessary_cast)]
+fn available_space(path: &Path) -> io::Result<u64> {
+    let stat = rustix::fs::statvfs(path).map_err(io::Error::from)?;
+    let unit = if stat.f_frsize > 0 {
+        stat.f_frsize as u64
+    } else {
+        stat.f_bsize as u64
+    };
+    Ok((stat.f_bavail as u64).saturating_mul(unit))
+}
+
+#[cfg(not(unix))]
+fn available_space(_path: &Path) -> io::Result<u64> {
+    Err(io::Error::new(
+        io::ErrorKind::Unsupported,
+        "available_space requires Unix",
+    ))
+}
+
+fn workspace_size(
+    root: &Path,
+    target_namespace_root: Option<&Path>,
+) -> Result<u64, WorkspaceBudgetError> {
     let mut total = 0_u64;
-    for entry in WalkDir::new(root).follow_links(false) {
-        let entry =
-            entry.map_err(|_| WorkspaceBudgetError::new(WorkspaceBudgetErrorKind::Inspect))?;
+    let walker = WalkDir::new(root)
+        .follow_links(false)
+        .into_iter()
+        .filter_entry(|entry| !(entry.depth() == 1 && entry.file_name() == ".runtime-jails"));
+    for entry in walker {
+        let entry = match entry {
+            Ok(entry) => entry,
+            Err(error) if is_tolerable_walk_error(&error, target_namespace_root) => continue,
+            Err(_) => return Err(WorkspaceBudgetError::new(WorkspaceBudgetErrorKind::Inspect)),
+        };
         if entry.file_type().is_file() {
-            total = total
-                .checked_add(
-                    entry
-                        .metadata()
-                        .map_err(|_| WorkspaceBudgetError::new(WorkspaceBudgetErrorKind::Inspect))?
-                        .len(),
-                )
-                .ok_or_else(|| {
-                    WorkspaceBudgetError::new(WorkspaceBudgetErrorKind::LogicalCapacity)
-                })?;
+            let metadata = match entry.metadata() {
+                Ok(metadata) => metadata,
+                Err(error) if is_tolerable_walk_error(&error, target_namespace_root) => continue,
+                Err(_) => {
+                    return Err(WorkspaceBudgetError::new(WorkspaceBudgetErrorKind::Inspect));
+                }
+            };
+            total = total.checked_add(metadata.len()).ok_or_else(|| {
+                WorkspaceBudgetError::new(WorkspaceBudgetErrorKind::LogicalCapacity)
+            })?;
         }
     }
     Ok(total)
+}
+
+fn is_tolerable_walk_error(error: &walkdir::Error, target_namespace_root: Option<&Path>) -> bool {
+    if error.depth() == 0 {
+        return false;
+    }
+    let Some(io_error) = error.io_error() else {
+        return false;
+    };
+    match io_error.kind() {
+        io::ErrorKind::NotFound => true,
+        io::ErrorKind::PermissionDenied => match (target_namespace_root, error.path()) {
+            (Some(ns_root), Some(err_path)) => !err_path.starts_with(ns_root),
+            (Some(_), None) => false,
+            (None, _) => true,
+        },
+        _ => false,
+    }
 }
 
 fn existing_file_len(path: &Path) -> Result<u64, WorkspaceBudgetError> {

@@ -11,7 +11,6 @@ var missMsg = "[this message has eat by bot]"
 
 type messageConfig struct {
 	RestrictBot      string
-	FakeBanInCD      string
 	HitokotoNotFound string
 	NoSleep          string
 	BootFailed       string
@@ -20,7 +19,6 @@ type messageConfig struct {
 
 func (c *messageConfig) readConfig() {
 	c.RestrictBot = viper.GetString("message.restrict_bot")
-	c.FakeBanInCD = viper.GetString("message.fake_ban_in_cd")
 	c.HitokotoNotFound = viper.GetString("message.hitokoto_not_found")
 	c.NoSleep = viper.GetString("message.no_sleep")
 	c.BootFailed = viper.GetString("message.boot_failed")

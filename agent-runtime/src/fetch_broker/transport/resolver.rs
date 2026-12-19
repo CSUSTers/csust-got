@@ -1,5 +1,4 @@
 use super::{ResolveError, Resolver};
-use async_trait::async_trait;
 use hickory_resolver::{
     TokioResolver,
     config::{LookupIpStrategy, NameServerConfig, ResolveHosts, ResolverConfig},
@@ -48,7 +47,6 @@ impl fmt::Debug for DedicatedResolver {
     }
 }
 
-#[async_trait]
 impl Resolver for DedicatedResolver {
     async fn resolve_all(&self, host: &str) -> Result<Vec<IpAddr>, ResolveError> {
         if let Ok(address) = host.parse() {

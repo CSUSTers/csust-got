@@ -127,7 +127,11 @@ func TestAgentV3SessionProductionFactoryUsesPrivateClientAndPrefix(t *testing.T)
 	rc = f.repo.client
 	config.BotConfig = config.NewBotConfig()
 	config.BotConfig.RedisConfig.KeyPrefix = "production-factory:"
-	svc, err := NewProductionAgentV3SessionService(f.dir, session.Options{TTL: time.Hour})
+	repo, err := NewProductionAgentV3SessionRepository()
+	require.NoError(t, err)
+	files, err := session.NewFileStore(f.dir)
+	require.NoError(t, err)
+	svc, err := session.NewService(repo, files, session.Options{TTL: time.Hour})
 	require.NoError(t, err)
 	t.Cleanup(func() { require.NoError(t, svc.Close()) })
 	scope := session.Scope{Bot: "bot", Platform: "telegram", ChatID: -100}
@@ -140,10 +144,12 @@ func TestAgentV3SessionProductionFactoryUsesPrivateClientAndPrefix(t *testing.T)
 	require.NoError(t, loaded.Parent.Close())
 	cfg := config.AgentV3SessionConfig{TTL: "1ns"}
 	require.NoError(t, cfg.Validate())
-	tinySvc, err := NewProductionAgentV3SessionService(t.TempDir(), session.Options{TTL: cfg.IdleTTL()})
+	tinyFiles, err := session.NewFileStore(t.TempDir())
+	require.NoError(t, err)
+	tinySvc, err := session.NewService(repo, tinyFiles, session.Options{TTL: cfg.IdleTTL()})
 	require.NoError(t, err)
 	require.NoError(t, tinySvc.Close())
-	_, err = NewProductionAgentV3SessionService(f.dir, session.Options{TTL: -time.Second})
+	_, err = session.NewService(repo, files, session.Options{TTL: -time.Second})
 	require.Error(t, err)
 	rc = nil
 	_, err = NewProductionAgentV3SessionRepository()
@@ -460,4 +466,39 @@ func TestAgentV3SessionContextRejectionIsCandidateAndModelScoped(t *testing.T) {
 	f.mr.SetTime(f.now.Add(2 * time.Hour))
 	require.NoError(t, f.service.Collect(t.Context()))
 	require.Equal(t, sessionRedisNone, f.repo.client.Type(t.Context(), d.rejectedContexts).Val())
+}
+
+func TestAgentV3SessionGCHandlesCrashedCompactedRootPublishedIntent(t *testing.T) {
+	f := newSessionFixture(t, session.Options{TTL: time.Hour})
+	source, err := f.service.Commit(t.Context(), sessionRequest(t, f.scope, "A", nil, 201, "source"))
+	require.NoError(t, err)
+	files, err := session.NewFileStore(f.dir)
+	require.NoError(t, err)
+	defer files.Close()
+	var compacted session.Node
+	require.NoError(t, files.WithScopeLock(t.Context(), f.scope, func(fs *session.ScopeFiles) error {
+		req := sessionCompactedRequest(t, f.scope, source)
+		intent, err := f.repo.Reserve(t.Context(), session.Reservation{Scope: f.scope, Agent: req.Agent, RunID: req.RunID}, time.Minute)
+		require.NoError(t, err)
+		digest, size, err := fs.WriteAtomic(intent.Node, req.Capture)
+		require.NoError(t, err)
+		compacted, err = f.repo.Publish(t.Context(), f.scope, intent, digest, size, req.Receipt)
+		return err
+	}))
+	f.mr.SetTime(f.now.Add(2 * time.Hour))
+	deletions, err := f.repo.ClaimDeleting(t.Context(), f.scope, time.Hour)
+	require.NoError(t, err)
+	var found bool
+	for _, d := range deletions {
+		if d.DAGID == compacted.Ref.DAGID {
+			found = true
+			require.Len(t, d.Intents, 1)
+			require.Equal(t, &source.Ref, d.Intents[0].Node.RedirectedFrom)
+		}
+	}
+	require.True(t, found)
+	require.NoError(t, f.service.Collect(t.Context()))
+	require.NotContains(t, sessionReadState(t, f).DAGs, compacted.Ref.DAGID)
+	_, err = os.Stat(sessionArchivePath(f.dir, compacted))
+	require.ErrorIs(t, err, os.ErrNotExist)
 }

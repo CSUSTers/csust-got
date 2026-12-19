@@ -98,10 +98,10 @@ where
     #[cfg(not(target_os = "linux"))]
     {
         let _ = (&cli, &mut stdin, &mut stdout, &mut stderr);
-        return Err(FetchError::new(
+        Err(FetchError::new(
             FetchErrorKind::NetworkProtocol,
             "fetch requires Linux Unix-domain descriptor passing and is unavailable on this platform",
-        ));
+        ))
     }
     #[cfg(target_os = "linux")]
     {

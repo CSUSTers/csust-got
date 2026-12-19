@@ -58,7 +58,7 @@ async fn main() -> anyhow::Result<()> {
         workspace_root: workspace_budget.root().to_path_buf(),
         skills_root: config.skills_root.clone(),
         skill_snapshot,
-        auth_token: Some(config.auth_token.expose_secret().to_owned()),
+        auth_token: Some(config.auth_token),
         max_output_chars: config.max_output_chars,
         command_timeout: config.command_timeout,
         trace_sink: JsonlTraceSink::new(config.trace_jsonl_path.clone()),

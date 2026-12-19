@@ -13,7 +13,7 @@ mod production;
 use production::revoke_before_cgroup_cleanup;
 
 impl CommandSupervisor {
-    pub fn start_command_with_launch<F>(
+    pub async fn start_command_with_launch<F>(
         &self,
         identity: CommandIdentity,
         target: ExecTarget,
@@ -35,9 +35,9 @@ impl CommandSupervisor {
                 max_output_chars,
                 cleanup_dir,
             );
-            return Err(SupervisorError::Unavailable(
+            Err(SupervisorError::Unavailable(
                 "agent runtime production execution requires Linux".to_string(),
-            ));
+            ))
         }
         #[cfg(any(target_os = "linux", test, feature = "c7-test-support"))]
         {
@@ -81,7 +81,8 @@ impl CommandSupervisor {
                         cleanup_dir.clone(),
                         #[cfg(feature = "c7-test-support")]
                         spawn_controls,
-                    )?;
+                    )
+                    .await?;
                     cgroup_name = prepared.cgroup_name;
                     cgroup = Some(prepared.group);
                     cpu_budget = Some(prepared.cpu_budget);
@@ -153,6 +154,7 @@ impl CommandSupervisor {
                         #[cfg(target_os = "linux")]
                         if let Err(revoke_error) =
                             revoke_before_cgroup_cleanup(&launch.lifecycle, &self.inner.health)
+                                .await
                         {
                             self.inner.health.latch_cleanup_failure();
                             return Err(SupervisorError::Spawn(format!(
@@ -167,7 +169,7 @@ impl CommandSupervisor {
                         self.inner.health.latch_enforcement_failure();
                         #[cfg(target_os = "linux")]
                         if let Err(revoke_error) =
-                            revoke_before_cgroup_cleanup(&lifecycle, &self.inner.health)
+                            revoke_before_cgroup_cleanup(&lifecycle, &self.inner.health).await
                         {
                             self.inner.health.latch_cleanup_failure();
                             return Err(SupervisorError::CleanupDeferred(format!(
@@ -181,7 +183,7 @@ impl CommandSupervisor {
                         Err(error) => {
                             #[cfg(target_os = "linux")]
                             if let Err(revoke_error) =
-                                revoke_before_cgroup_cleanup(&lifecycle, &self.inner.health)
+                                revoke_before_cgroup_cleanup(&lifecycle, &self.inner.health).await
                             {
                                 self.inner.health.latch_cleanup_failure();
                                 return Err(SupervisorError::Spawn(format!(

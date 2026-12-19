@@ -1,6 +1,7 @@
 package base
 
 import (
+	"path/filepath"
 	"slices"
 	"testing"
 
@@ -8,6 +9,7 @@ import (
 	"csust-got/log"
 
 	"github.com/stretchr/testify/require"
+	tb "gopkg.in/telebot.v3"
 )
 
 func TestDecodeTextUTF16BEAndCodeBlockEscaping(t *testing.T) {
@@ -110,4 +112,49 @@ func TestComputeSasEmptyAndBounds(t *testing.T) {
 	require.Equal(t, 10, computeSas(-1))
 	require.Equal(t, 10, computeSas(0))
 	require.Equal(t, 20, computeSas(5))
+}
+
+func TestStickerPathSafetyAndFFmpegSpecs(t *testing.T) {
+	dir := t.TempDir()
+	_, err := safeJoinTempDir(dir, "../escape.png")
+	require.ErrorIs(t, err, errInvalidStickerPath)
+	_, err = safeJoinTempDir(dir, "sub/file.png")
+	require.ErrorIs(t, err, errInvalidStickerPath)
+	joined, err := safeJoinTempDir(dir, "ok_001.png")
+	require.NoError(t, err)
+	require.Equal(t, filepath.Join(dir, "ok_001.png"), joined)
+
+	_, apngArgs, err := videoStickerConvSpec("apng")
+	require.NoError(t, err)
+	require.Equal(t, "0", apngArgs[0]["plays"])
+	require.NotContains(t, apngArgs[0], "loop")
+
+	_, webpArgs, err := videoStickerConvSpec("webp")
+	require.NoError(t, err)
+	require.Equal(t, "0", webpArgs[0]["loop"])
+	require.NotContains(t, webpArgs[0], "plays")
+}
+
+func TestGetVoiceFilterPercentInjectionAndQuotes(t *testing.T) {
+	baseFilter := buildVoiceCharacterFilter("100%s")
+	got := buildVoiceRandomPrefixFilter(baseFilter, "af")
+	require.Equal(t, "(ch = '100%s') AND (id STARTS WITH 'af')", got)
+
+	q := parseQueryText(`ch="派蒙" i="原神" 紧急食品`)
+	require.Equal(t, "派蒙", q.Character)
+	require.Equal(t, "原神", q.Index)
+	require.Equal(t, "紧急食品", q.Text)
+}
+
+func TestHitokotoFilterDecodeErrorAndTimeTaskMention(t *testing.T) {
+	u := HitokotoArg("-iA z!l").toURL()
+	require.Equal(t, []string{"i", "a", "l"}, u.Query()["c"])
+
+	_, err := decodeText("gbk", "utf8", "hello😀")
+	require.Error(t, err)
+
+	require.Equal(t, "@alice", formatTimeTaskMention(&tb.Chat{Username: "alice"}, 123, ""))
+	require.Equal(t, `<a href="tg://user?id=123">A &lt;B&gt;</a>`,
+		formatTimeTaskMention(&tb.Chat{FirstName: "A", LastName: "<B>"}, 123, ""))
+	require.Equal(t, `<a href="tg://user?id=123">123</a>`, formatTimeTaskMention(nil, 123, ""))
 }

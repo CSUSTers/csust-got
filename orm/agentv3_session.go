@@ -165,6 +165,8 @@ func (r *AgentV3SessionRepository) ResolveAndPin(ctx context.Context, sel sessio
 		}
 		if !found || previous != out.Lease {
 			t.write("hset", d.leases, token, sessionEncode(out.Lease))
+		} else {
+			t.verifyRead = true
 		}
 		return nil
 	})
@@ -215,17 +217,28 @@ func (r *AgentV3SessionRepository) Chain(ctx context.Context, scope session.Scop
 	var out []session.Node
 	err = r.atomic(ctx, func(t *sessionTxn) error {
 		out = nil
+		t.verifyRead = true
 		if err := t.check(map[string]string{d.meta: "string", d.nodes: sessionRedisHash}); err != nil {
 			return err
 		}
-		meta, err := t.meta(d, scope)
+		var metaCmd *redis.StringCmd
+		var nodesCmd *redis.MapStringStringCmd
+		_, err := t.tx.Pipelined(ctx, func(p redis.Pipeliner) error {
+			metaCmd = p.Get(ctx, d.meta)
+			nodesCmd = p.HGetAll(ctx, d.nodes)
+			return nil
+		})
+		if err != nil && !errors.Is(err, redis.Nil) {
+			return err
+		}
+		meta, err := sessionReadMeta(ctx, metaCmd, d, scope)
 		if err != nil {
 			return err
 		}
 		if meta == nil || meta.State != sessionDAGActive {
 			return session.ErrMiss
 		}
-		raw, err := t.tx.HGetAll(ctx, d.nodes).Result()
+		raw, err := nodesCmd.Result()
 		if err != nil {
 			return err
 		}
@@ -287,6 +300,7 @@ func (r *AgentV3SessionRepository) updateLease(ctx context.Context, scope sessio
 			t.write(sessionRedisSet, d.meta, sessionEncode(meta))
 		}
 		sessionID = meta.SessionID
+		t.verifyRead = true
 		return nil
 	})
 	return sessionID, err
@@ -398,6 +412,7 @@ func (r *AgentV3SessionRepository) Reserve(ctx context.Context, req session.Rese
 				return session.ErrFence
 			}
 			out = previous
+			t.verifyRead = true
 			return t.ensurePending(s, d)
 		}
 		var meta *sessionMeta
@@ -453,14 +468,38 @@ func (r *AgentV3SessionRepository) Publish(ctx context.Context, scope session.Sc
 		if err := t.check(map[string]string{s.runs: sessionRedisHash, s.pending: sessionRedisSet, d.meta: "string", d.nodes: sessionRedisHash, d.leases: sessionRedisHash, d.intents: sessionRedisHash, s.sequence: "string", s.messages: sessionRedisHash, s.latest(intent.Node.Agent): sessionRedisZSet}); err != nil {
 			return err
 		}
-		run, err := t.run(s, intent.Node.RunID)
+		var runCmd, metaCmd, leaseCmd, intentCmd, nodeCmd, parentCmd, seqCmd *redis.StringCmd
+		var clockCmd *redis.TimeCmd
+		var pendingCmd *redis.BoolCmd
+		_, err := t.tx.Pipelined(ctx, func(p redis.Pipeliner) error {
+			runCmd = p.HGet(ctx, s.runs, intent.Node.RunID)
+			metaCmd = p.Get(ctx, d.meta)
+			leaseCmd = p.HGet(ctx, d.leases, intent.Lease.Token)
+			clockCmd = p.Time(ctx)
+			intentCmd = p.HGet(ctx, d.intents, intent.Node.RunID)
+			nodeCmd = p.HGet(ctx, d.nodes, intent.Node.Ref.NodeID)
+			if intent.Node.Parent != nil {
+				parentCmd = p.HGet(ctx, d.nodes, intent.Node.Parent.NodeID)
+			}
+			seqCmd = p.Get(ctx, s.sequence)
+			pendingCmd = p.SIsMember(ctx, s.pending, d.id)
+			return nil
+		})
+		if err != nil && !errors.Is(err, redis.Nil) {
+			return err
+		}
+		var run sessionRunIndex
+		runFound, err := sessionReadJSON(ctx, runCmd, &run)
 		if err != nil {
 			return err
 		}
-		if run == nil || run.Ref != intent.Node.Ref {
+		if runFound && (run.Ref.Validate() != nil || !sessionStatus(run.Status)) {
+			return session.ErrCorrupt
+		}
+		if !runFound || run.Ref != intent.Node.Ref {
 			return session.ErrFence
 		}
-		meta, err := t.meta(d, scope)
+		meta, err := sessionReadMeta(ctx, metaCmd, d, scope)
 		if err != nil {
 			return err
 		}
@@ -468,23 +507,34 @@ func (r *AgentV3SessionRepository) Publish(ctx context.Context, scope session.Sc
 			return session.ErrCorrupt
 		}
 		if run.Status == sessionIntentPublished {
-			found, err := sessionReadJSON(ctx, t.tx.HGet(ctx, d.nodes, run.Ref.NodeID), &out)
+			found, err := sessionReadJSON(ctx, nodeCmd, &out)
 			if err != nil {
 				return err
 			}
 			if !found || sessionValidateNode(out, scope, d.id, true) != nil || !sessionSamePublication(out, intent.Node, digest, size, receipt) {
 				return session.ErrCorrupt
 			}
+			t.verifyRead = true
 			return nil
 		}
 		if run.Status != sessionIntentPending {
 			return session.ErrFence
 		}
-		storedLease, err := t.validLease(d, meta, intent.Lease)
+		if meta.State != sessionDAGActive || intent.Lease.DAGID != meta.ID || intent.Lease.Generation != meta.Generation {
+			return session.ErrFence
+		}
+		var storedLease session.Lease
+		leaseFound, err := sessionReadJSON(ctx, leaseCmd, &storedLease)
 		if err != nil {
 			return err
 		}
-		now, err := t.tx.Time(ctx).Result()
+		if !leaseFound {
+			return session.ErrFence
+		}
+		if sessionValidateLease(storedLease, meta) != nil || storedLease.Token != intent.Lease.Token {
+			return session.ErrCorrupt
+		}
+		now, err := clockCmd.Result()
 		if err != nil {
 			return err
 		}
@@ -492,7 +542,7 @@ func (r *AgentV3SessionRepository) Publish(ctx context.Context, scope session.Sc
 			return session.ErrFence
 		}
 		var stored session.Intent
-		found, err := sessionReadJSON(ctx, t.tx.HGet(ctx, d.intents, intent.Node.RunID), &stored)
+		found, err := sessionReadJSON(ctx, intentCmd, &stored)
 		if err != nil {
 			return err
 		}
@@ -502,22 +552,39 @@ func (r *AgentV3SessionRepository) Publish(ctx context.Context, scope session.Sc
 		if stored.Status != sessionIntentPending || stored.Node.Ref != intent.Node.Ref || stored.Lease != intent.Lease || stored.Node.Scope != intent.Node.Scope || stored.Node.Version != intent.Node.Version || stored.Node.FileName != intent.Node.FileName || stored.Node.Agent != intent.Node.Agent || !sameSessionParent(stored.Node.Parent, intent.Node.Parent) {
 			return session.ErrFence
 		}
+		var parentNode *session.Node
 		if stored.Node.Parent != nil {
-			if err := t.parent(d, scope, *stored.Node.Parent); err != nil {
+			var pNode session.Node
+			pFound, err := sessionReadJSON(ctx, parentCmd, &pNode)
+			if err != nil {
 				return err
 			}
+			if !pFound {
+				return session.ErrFence
+			}
+			if sessionValidateNode(pNode, scope, d.id, true) != nil || pNode.Ref != *stored.Node.Parent {
+				return session.ErrCorrupt
+			}
+			parentNode = &pNode
 		}
 		var existing session.Node
-		found, err = sessionReadJSON(ctx, t.tx.HGet(ctx, d.nodes, stored.Node.Ref.NodeID), &existing)
+		found, err = sessionReadJSON(ctx, nodeCmd, &existing)
 		if err != nil {
 			return err
 		}
 		if found {
 			return session.ErrCorrupt
 		}
-		sequence, err := t.sequence(s)
+		seqVal, err := seqCmd.Result()
+		if errors.Is(err, redis.Nil) {
+			return fmt.Errorf("%w: missing commit sequence", session.ErrCorrupt)
+		}
 		if err != nil {
 			return err
+		}
+		sequence, err := strconv.ParseInt(seqVal, 10, 64)
+		if err != nil || sequence < 0 || strconv.FormatInt(sequence, 10) != seqVal {
+			return session.ErrCorrupt
 		}
 		if sequence == math.MaxInt64 {
 			return fmt.Errorf("%w: commit sequence exhausted", session.ErrConflict)
@@ -546,12 +613,22 @@ func (r *AgentV3SessionRepository) Publish(ctx context.Context, scope session.Sc
 		t.write("hset", d.intents, out.RunID, sessionEncode(stored))
 		t.write(sessionRedisSet, d.meta, sessionEncode(meta))
 		if supersedesLatest {
+			if parentNode != nil && parentNode.Agent == out.Agent {
+				t.write("zrem", s.latest(out.Agent), sessionLatestMember(*parentNode))
+			}
 			t.write("zadd", s.latest(out.Agent), 0, sessionLatestMember(out))
 		}
 		for _, id := range out.ReplyMessageIDs {
 			t.write("hset", s.messages, strconv.Itoa(id), sessionEncode(out.Ref))
 		}
-		return t.ensurePending(s, d)
+		pendingMember, err := pendingCmd.Result()
+		if err != nil {
+			return err
+		}
+		if !pendingMember {
+			t.write("sadd", s.pending, d.id)
+		}
+		return nil
 	})
 	if err != nil {
 		return session.Node{}, err
@@ -619,35 +696,44 @@ func (r *AgentV3SessionRepository) DropLatest(ctx context.Context, scope session
 			return err
 		}
 		t.write("zremrangebylex", key, "-", "["+member)
-		for _, candidate := range newer {
-			redirected, err := t.redirectedFrom(s, candidate, ref)
+		if len(newer) == 0 {
+			return nil
+		}
+		parsed := make([]session.NodeRef, len(newer))
+		nodeKeys := make(map[string]string, len(newer))
+		for i, candidate := range newer {
+			candRef, _, parseErr := sessionParseLatest(candidate)
+			if parseErr != nil {
+				return parseErr
+			}
+			parsed[i] = candRef
+			nodeKeys[s.dag(candRef.DAGID).nodes] = sessionRedisHash
+		}
+		if err := t.check(nodeKeys); err != nil {
+			return err
+		}
+		cmds := make([]*redis.StringCmd, len(newer))
+		_, err = t.tx.Pipelined(ctx, func(p redis.Pipeliner) error {
+			for i, candRef := range parsed {
+				cmds[i] = p.HGet(ctx, s.dag(candRef.DAGID).nodes, candRef.NodeID)
+			}
+			return nil
+		})
+		if err != nil && !errors.Is(err, redis.Nil) {
+			return err
+		}
+		for i, cmd := range cmds {
+			var candNode session.Node
+			found, err := sessionReadJSON(ctx, cmd, &candNode)
 			if err != nil {
 				return err
 			}
-			if redirected {
-				t.write("zrem", key, candidate)
+			if found && candNode.RedirectedFrom != nil && *candNode.RedirectedFrom == ref {
+				t.write("zrem", key, newer[i])
 			}
 		}
 		return nil
 	})
-}
-
-// redirectedFrom reports whether the latest member is a compacted root published from ref.
-func (t *sessionTxn) redirectedFrom(s sessionScopeKeys, member string, ref session.NodeRef) (bool, error) {
-	candidate, _, err := sessionParseLatest(member)
-	if err != nil {
-		return false, err
-	}
-	d := s.dag(candidate.DAGID)
-	if err := t.check(map[string]string{d.nodes: sessionRedisHash}); err != nil {
-		return false, err
-	}
-	var node session.Node
-	found, err := sessionReadJSON(t.ctx, t.tx.HGet(t.ctx, d.nodes, candidate.NodeID), &node)
-	if err != nil || !found {
-		return false, err
-	}
-	return node.RedirectedFrom != nil && *node.RedirectedFrom == ref, nil
 }
 
 func (t *sessionTxn) latestIs(key string, ref session.NodeRef) (bool, error) {
@@ -697,6 +783,7 @@ func (r *AgentV3SessionRepository) GetPublication(ctx context.Context, scope ses
 	var out *session.Node
 	err = r.atomic(ctx, func(t *sessionTxn) error {
 		out = nil
+		t.verifyRead = true
 		if err := t.check(map[string]string{s.runs: sessionRedisHash}); err != nil {
 			return err
 		}
@@ -708,7 +795,17 @@ func (r *AgentV3SessionRepository) GetPublication(ctx context.Context, scope ses
 		if err := t.check(map[string]string{d.meta: "string", d.nodes: sessionRedisHash, d.intents: sessionRedisHash}); err != nil {
 			return err
 		}
-		meta, err := t.meta(d, scope)
+		var metaCmd, nodeCmd, intentCmd *redis.StringCmd
+		_, err = t.tx.Pipelined(ctx, func(p redis.Pipeliner) error {
+			metaCmd = p.Get(ctx, d.meta)
+			nodeCmd = p.HGet(ctx, d.nodes, run.Ref.NodeID)
+			intentCmd = p.HGet(ctx, d.intents, runID)
+			return nil
+		})
+		if err != nil && !errors.Is(err, redis.Nil) {
+			return err
+		}
+		meta, err := sessionReadMeta(ctx, metaCmd, d, scope)
 		if err != nil {
 			return err
 		}
@@ -716,7 +813,7 @@ func (r *AgentV3SessionRepository) GetPublication(ctx context.Context, scope ses
 			return session.ErrCorrupt
 		}
 		var node session.Node
-		found, err := sessionReadJSON(ctx, t.tx.HGet(ctx, d.nodes, run.Ref.NodeID), &node)
+		found, err := sessionReadJSON(ctx, nodeCmd, &node)
 		if err != nil {
 			return err
 		}
@@ -731,7 +828,7 @@ func (r *AgentV3SessionRepository) GetPublication(ctx context.Context, scope ses
 			return session.ErrCorrupt
 		}
 		var intent session.Intent
-		found, err = sessionReadJSON(ctx, t.tx.HGet(ctx, d.intents, runID), &intent)
+		found, err = sessionReadJSON(ctx, intentCmd, &intent)
 		if err != nil {
 			return err
 		}
@@ -807,6 +904,7 @@ func (r *AgentV3SessionRepository) AbortIntent(ctx context.Context, scope sessio
 			return session.ErrCorrupt
 		}
 		aborted = true
+		t.verifyRead = true
 		if stored.Status != sessionIntentAborted {
 			stored.Status = sessionIntentAborted
 			t.write("hset", d.intents, stored.Node.RunID, sessionEncode(stored))

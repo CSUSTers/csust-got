@@ -75,17 +75,19 @@ var (
 		".jpeg":           {},
 		stageMediaWebPExt: {},
 	}
+)
 
-	errSendFileNoChat          = errors.New("current chat_id is unavailable")
-	errSendFileInvalidPath     = errors.New("invalid workspace file path: must be a non-hidden ASCII path under /workspace/ with an allowed extension")
-	errSendFileExtNotAllowed   = errors.New("file extension is not allowed for Telegram file sending")
-	errSendFileInvalidFilename = errors.New("invalid display filename: must not contain path separators, '..', quotes, control characters, or disallowed extension")
-	errSendFileInvalidSendAs   = errors.New("invalid send_as: must be one of auto, document, audio, or video")
-	errSendFileSendAsMismatch  = errors.New("send_as mode does not match the file extension")
-	errSendFileCaptionTooLong  = errors.New("caption exceeds Telegram 1024-character limit")
-	errSendFileTurnLimit       = errors.New("per-turn file send limit exceeded")
-	errSendFileTooLarge        = errors.New("workspace file exceeds maximum allowed Telegram send size")
-	errSendFileEmpty           = errors.New("workspace file is empty")
+const (
+	errSendFileNoChat          safeDomainError = "current chat_id is unavailable"
+	errSendFileInvalidPath     safeDomainError = "invalid workspace file path: must be a non-hidden ASCII path under /workspace/ with an allowed extension"
+	errSendFileExtNotAllowed   safeDomainError = "file extension is not allowed for Telegram file sending"
+	errSendFileInvalidFilename safeDomainError = "invalid display filename: must not contain path separators, '..', quotes, control characters, or disallowed extension"
+	errSendFileInvalidSendAs   safeDomainError = "invalid send_as: must be one of auto, document, audio, or video"
+	errSendFileSendAsMismatch  safeDomainError = "send_as mode does not match the file extension"
+	errSendFileCaptionTooLong  safeDomainError = "caption exceeds Telegram 1024-character limit"
+	errSendFileTurnLimit       safeDomainError = "per-turn file send limit exceeded"
+	errSendFileTooLarge        safeDomainError = "workspace file exceeds maximum allowed Telegram send size"
+	errSendFileEmpty           safeDomainError = "workspace file is empty"
 )
 
 type sendTelegramFileTool struct{}
@@ -320,6 +322,7 @@ func shouldFallbackSendFileToDocument(err error) bool {
 		errSendFileEmpty,
 		errSendFileInvalidPath,
 		errRuntimeClientUnspecified,
+		errRuntimeReadBytesInvalidStatus,
 		errRuntimeReadBytesUpgradeRequired,
 		errStageMediaRuntimeFailed,
 		errWorkspaceImageReadFailed,

@@ -29,42 +29,97 @@ func (s *agentCronStore) Reports(ctx context.Context, request cronjob.ReportsReq
 	if err := s.recoverExpiredReportLeases(ctx, request.Coordinator, request.Now, limit); err != nil {
 		return nil, err
 	}
-	members, err := s.client.ZRangeArgs(ctx, redis.ZRangeArgs{
-		Key: s.reportsKey(request.Coordinator), Start: agentCronNegativeInfinity,
-		Stop: strconv.FormatInt(request.Now.UnixMilli(), 10), ByScore: true,
-	}).Result()
-	if err != nil {
-		return nil, agentCronPublicError(err)
-	}
+	reportsKey := s.reportsKey(request.Coordinator)
+	stopScore := strconv.FormatInt(request.Now.UnixMilli(), 10)
+	batchSize := max(limit, 50)
 	candidates := make([]cronjob.ReportCandidate, 0, limit)
-	for _, member := range members {
-		if len(candidates) == limit {
+	var offset int64
+
+	type parsedReportMember struct {
+		member string
+		scope  cronjob.Scope
+		taskID string
+	}
+
+	for len(candidates) < limit {
+		members, err := s.client.ZRangeArgs(ctx, redis.ZRangeArgs{
+			Key:     reportsKey,
+			Start:   agentCronNegativeInfinity,
+			Stop:    stopScore,
+			ByScore: true,
+			Offset:  offset,
+			Count:   int64(batchSize),
+		}).Result()
+		if err != nil {
+			return nil, agentCronPublicError(err)
+		}
+		if len(members) == 0 {
 			break
 		}
-		scope, taskID, decodeErr := decodeAgentCronTaskMember(member, request.Coordinator)
-		if decodeErr != nil {
-			continue
-		}
-		stored, loadErr := loadAgentCronTask(ctx, s.client, s.taskKey(scope, taskID))
-		if loadErr != nil {
-			return nil, agentCronPublicError(loadErr)
-		}
-		if stored == nil || stored.Task.Report == nil {
-			continue
-		}
-		if agentCronReportExpired(stored.Task, request.Now) {
-			if expireErr := s.expirePendingReport(ctx, scope, taskID, request.Now); expireErr != nil {
-				return nil, expireErr
+
+		var orphans []any
+		valid := make([]parsedReportMember, 0, len(members))
+		keys := make([]string, 0, len(members))
+		for _, member := range members {
+			scope, taskID, decodeErr := decodeAgentCronTaskMember(member, request.Coordinator)
+			if decodeErr != nil {
+				orphans = append(orphans, member)
+				continue
 			}
-			continue
+			valid = append(valid, parsedReportMember{member: member, scope: scope, taskID: taskID})
+			keys = append(keys, s.taskKey(scope, taskID))
 		}
-		if stored.Task.Report.State != cronjob.DeliveryPending || stored.Task.Report.NextAttemptAt.After(request.Now) {
-			continue
+
+		var values []any
+		if len(keys) > 0 {
+			values, err = s.client.MGet(ctx, keys...).Result()
+			if err != nil {
+				return nil, agentCronPublicError(err)
+			}
 		}
-		candidates = append(candidates, cronjob.ReportCandidate{
-			Scope: scope, TaskID: taskID, TaskVersion: stored.Task.Version,
-			RunID: stored.Task.Report.RunID, Attempt: stored.Task.Report.Attempt, DueAt: stored.Task.Report.NextAttemptAt,
-		})
+
+		keptInBatch := 0
+		for i, item := range valid {
+			if len(candidates) == limit {
+				break
+			}
+			stored, decodeErr := decodeAgentCronTaskValue(values[i])
+			if decodeErr != nil {
+				return nil, agentCronPublicError(decodeErr)
+			}
+			if stored == nil || stored.Task.Report == nil {
+				orphans = append(orphans, item.member)
+				continue
+			}
+			if agentCronReportExpired(stored.Task, request.Now) {
+				removed, expireErr := s.expirePendingReport(ctx, item.scope, item.taskID, request.Now)
+				if expireErr != nil {
+					return nil, expireErr
+				}
+				if !removed {
+					keptInBatch++
+				}
+				continue
+			}
+			keptInBatch++
+			if stored.Task.Report.State != cronjob.DeliveryPending || stored.Task.Report.NextAttemptAt.After(request.Now) {
+				continue
+			}
+			candidates = append(candidates, cronjob.ReportCandidate{
+				Scope: item.scope, TaskID: item.taskID, TaskVersion: stored.Task.Version,
+				RunID: stored.Task.Report.RunID, Attempt: stored.Task.Report.Attempt, DueAt: stored.Task.Report.NextAttemptAt,
+			})
+		}
+
+		if len(orphans) > 0 {
+			if err := s.client.ZRem(ctx, reportsKey, orphans...).Err(); err != nil {
+				return nil, agentCronPublicError(err)
+			}
+		}
+		if len(members) < batchSize {
+			break
+		}
+		offset += int64(keptInBatch)
 	}
 	return candidates, nil
 }
@@ -315,8 +370,10 @@ func (s *agentCronStore) recoverExpiredReportLeases(ctx context.Context, coordin
 	return nil
 }
 
-func (s *agentCronStore) expirePendingReport(ctx context.Context, scope cronjob.Scope, taskID string, now time.Time) error {
-	return s.watchCoordinator(ctx, scope.Coordinator(), func(tx *redis.Tx, pipe redis.Pipeliner) error {
+func (s *agentCronStore) expirePendingReport(ctx context.Context, scope cronjob.Scope, taskID string, now time.Time) (bool, error) {
+	removed := false
+	err := s.watchCoordinator(ctx, scope.Coordinator(), func(tx *redis.Tx, pipe redis.Pipeliner) error {
+		removed = false
 		stored, err := loadAgentCronTask(ctx, tx, s.taskKey(scope, taskID))
 		if err != nil || stored == nil {
 			return err
@@ -327,6 +384,7 @@ func (s *agentCronStore) expirePendingReport(ctx context.Context, scope cronjob.
 		if stored.Task.Report.State != cronjob.DeliveryPending {
 			if agentCronScheduleExhausted(stored.Task) && agentCronReportTerminal(stored.Task.Report.State) {
 				s.deleteTask(ctx, pipe, stored)
+				removed = true
 			}
 			return nil
 		}
@@ -334,8 +392,10 @@ func (s *agentCronStore) expirePendingReport(ctx context.Context, scope cronjob.
 		stored.Task.Report.NextAttemptAt = time.Time{}
 		stored.Task.Report.LastError = agentCronReportWindowError
 		stored.Task.UpdatedAt = now
+		removed = true
 		return s.saveReportState(ctx, pipe, stored, now)
 	})
+	return removed, err
 }
 
 // saveReportState is called within the coordinator transaction after lease fencing.

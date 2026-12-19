@@ -1,2 +1,11 @@
+# Keep .git in build context so local `docker build` can resolve VERSION/BRANCH via `make deploy`
+# when build-args are not passed.
 /data/
 /agent-sessions/
+/logs/
+/got
+/agent-runtime/target/
+custom.yaml
+.env
+.env.*
+*.log

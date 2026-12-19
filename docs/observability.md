@@ -19,10 +19,10 @@ Bot 进程的文件日志、Agent v3 trace JSONL 的落盘方式，以及收到�
 1. `agentv3.BeginShutdown()` 关闭轮次入口：之后才进入 `agentv3.Chat()` 的 handler 不再登记轮次，直接丢弃（Debug 日志 `agentv3: shutting down, dropping turn`，不回复用户）。登记与关闭在同一把锁下完成，drain 开始后不会再有新轮次溜进来。
 2. `bot.Stop()` 停止拉取更新；已经在处理的消息 handler 继续运行。
 3. 主进程等待所有已登记的交互式 agent 轮次结束，最长 `agent_v3.shutdown_grace`；超时则记录 warning 并继续。
-4. `agentv3.Close()`：停止 cron 并等待其 worker 退出 → 刷 trace 队列 → 关闭 session 服务。
-5. `log.Close()`：`Sync` 后关闭 `got.log` / `got_err.log` 的文件句柄。
+4. `drainMessageStore(5s)` 等待异步消息缓存写入完成（最长 5s）。
+5. 按 defer 逆序清理后台任务与连接：`store.CloseQueues()`（停止 `ByeWorldQueue`）→ `base.Close()`（停止 `TimeTaskRunner` 并等待进行中回调）→ `agentv3.Close()`（停止 cron 并等待其 worker 退出 → 刷 trace 队列 → 关闭 session 服务）→ `orm.Close()`（关闭 Redis 客户端）→ `log.Close()`（`Sync` 后关闭 `got.log` / `got_err.log` 文件句柄）。
 
-容器编排的 `stop_grace_period`（Compose）或 `terminationGracePeriodSeconds`（k8s）应大于 `shutdown_grace` 加几秒，否则进程会在 drain 完成前被 `SIGKILL`。
+容器编排的 `stop_grace_period`（仓库 `docker-compose.yml` 中 `bot` 服务默认 `75s`）或 `terminationGracePeriodSeconds`（k8s）应大于 `shutdown_grace` 加几秒，否则进程会在 drain 完成前被 `SIGKILL`。
 
 ## 部署与配置
 
@@ -35,7 +35,7 @@ Bot 进程的文件日志、Agent v3 trace JSONL 的落盘方式，以及收到�
 | `agent_v3.observability.trace_max_size_mb` | 配置项 | `50` | trace JSONL 写满 50 MB 后轮转 | 无 |
 | `agent_v3.observability.trace_max_backups` | 配置项 | `5` | 最多保留 5 个轮转 trace 文件 | 无 |
 | `agent_v3.observability.trace_queue` | 配置项 | `256` | 异步写入队列容量 256 条，满则丢弃并计数 | 无 |
-| `agent_v3.shutdown_grace` | 配置项 | `60s` | 退出信号后最多等 60s 让进行中的轮次完成；`0s` 表示不等待，负值在启动时报配置错误 | 无；编排层 stop grace 需大于该值 |
+| `agent_v3.shutdown_grace` | 配置项 | `60s` | 退出信号后最多等 60s 让进行中的轮次完成；`0s` 表示不等待，负值在启动时报配置错误 | 无；仓库 `docker-compose.yml` 已配置 `stop_grace_period: 75s`，调大本项时需同步调大编排层 stop grace |
 | `<log_file_dir>/` | 挂载 | `logs` | 日志与 trace 在容器可写层，重建即丢 | 需要挂载（已有） |
 
 轮转文件名使用本地时间（`LocalTime: true`），依赖进程 `TZ`，只影响备份文件名，不影响内容。

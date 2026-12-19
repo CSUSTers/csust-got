@@ -5,7 +5,7 @@ import (
 	"time"
 )
 
-// EvalDuration evaluates a duration expression like "2d1m" to time.Duration.
+// EvalDuration parses a Go duration string such as "2h11m" using time.ParseDuration.
 func EvalDuration(s string) (time.Duration, error) {
 	return time.ParseDuration(s)
 }

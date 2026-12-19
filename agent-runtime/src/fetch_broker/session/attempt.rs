@@ -22,6 +22,7 @@ pub(super) struct FetchedResponse {
     pub(super) max_response: u64,
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) async fn follow_redirects<R, C, A, Reader>(
     state: &BrokerState<R, C, A>,
     reader: &mut Reader,

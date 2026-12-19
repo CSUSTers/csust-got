@@ -24,9 +24,9 @@ pub fn spawn_exec_helper(binary: &Path, spec: &ExecSpec) -> Result<SpawnedExecHe
     #[cfg(not(target_os = "linux"))]
     {
         let _ = (binary, spec);
-        return Err(ExecError::new(
+        Err(ExecError::new(
             "agent runtime production execution requires Linux",
-        ));
+        ))
     }
     #[cfg(target_os = "linux")]
     {

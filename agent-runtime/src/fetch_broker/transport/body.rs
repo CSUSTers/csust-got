@@ -1,5 +1,4 @@
 use crate::fetch_policy::{ApprovedTarget, ReviewedHeaders, ReviewedTarget};
-use async_trait::async_trait;
 use bytes::Bytes;
 use futures_util::Stream;
 use http::{HeaderMap, Method, StatusCode};
@@ -188,17 +187,18 @@ impl fmt::Display for ConnectError {
 
 impl std::error::Error for ConnectError {}
 
-#[async_trait]
 pub trait Resolver: Send + Sync {
-    async fn resolve_all(&self, host: &str) -> Result<Vec<IpAddr>, ResolveError>;
+    fn resolve_all(
+        &self,
+        host: &str,
+    ) -> impl std::future::Future<Output = Result<Vec<IpAddr>, ResolveError>> + Send;
 }
 
-#[async_trait]
 pub trait PinnedConnector: Send + Sync {
-    async fn execute(
+    fn execute(
         &self,
         request: ReviewedRequest,
         target: ApprovedTarget,
         body: BodyStream,
-    ) -> Result<UpstreamResponse, ConnectError>;
+    ) -> impl std::future::Future<Output = Result<UpstreamResponse, ConnectError>> + Send;
 }

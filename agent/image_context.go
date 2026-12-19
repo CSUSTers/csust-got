@@ -3,6 +3,7 @@ package agentv3
 import (
 	"bytes"
 	"context"
+	"csust-got/config"
 	"csust-got/orm"
 	"encoding/base64"
 	"errors"
@@ -10,6 +11,7 @@ import (
 	"image"
 	"image/jpeg"
 	"io"
+	"net"
 	"net/http"
 	"net/url"
 	"regexp"
@@ -17,6 +19,7 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/cloudwego/eino/schema"
 	"go.uber.org/zap"
@@ -38,8 +41,6 @@ var (
 	currentAlbumCompletionWait         = 500 * time.Millisecond
 	currentAlbumCompletionPollInterval = 100 * time.Millisecond
 	currentAlbumSiblingWindow          = 16
-	loadStoredTelegramMessage          = orm.GetMessage
-	loadStoredTelegramMessageContext   = orm.GetMessageContext
 	newAlbumMessageReader              = func(ctx context.Context) albumMessageReader { return orm.NewMessageReader(ctx) }
 	encodeTelegramPhotoDataURL         = encodePhotoForLLM
 	errMissingTelegramPhotoContext     = errors.New("missing telegram photo context")
@@ -97,19 +98,29 @@ func buildPlainUserMessage(text string, tc *TurnContext) *schema.Message {
 	}
 }
 
+func effectiveTurnModel(tc *TurnContext) *config.Model {
+	if tc == nil || tc.Config == nil {
+		return nil
+	}
+	modelCfg := tc.Config.Model
+	if config.BotConfig != nil && config.BotConfig.AgentV3 != nil {
+		modelCfg = config.BotConfig.AgentV3.EffectiveModel(modelCfg)
+	}
+	return modelCfg
+}
+
 func multimodalImageContextEnabled(tc *TurnContext) bool {
+	modelCfg := effectiveTurnModel(tc)
 	return tc != nil &&
 		tc.Config != nil &&
-		tc.Config.Model != nil &&
-		tc.Config.Model.Features.Image &&
+		modelCfg != nil &&
+		modelCfg.Features.Image &&
 		tc.Config.Features.Image
 }
 
 func imageBase64RawEnabled(tc *TurnContext) bool {
-	return tc != nil &&
-		tc.Config != nil &&
-		tc.Config.Model != nil &&
-		tc.Config.Model.Features.ImageBase64Raw
+	modelCfg := effectiveTurnModel(tc)
+	return modelCfg != nil && modelCfg.Features.ImageBase64Raw
 }
 
 func stripDataURIPrefix(s string) string {
@@ -132,7 +143,7 @@ func collectImageContextEntries(tc *TurnContext, history *RichHistory) []imageCo
 	seen := make(map[int]struct{})
 	var entries []imageContextEntry
 
-	entries = append(entries, collectImageEntriesFromMessages(tc, loadCurrentAlbumMessagesContext(agentV3RenderContext(tc), tc.Message), imageContextSourceCurrent, seen)...)
+	entries = append(entries, collectImageEntriesFromMessages(tc, currentAlbumMessagesForTurn(tc), imageContextSourceCurrent, seen)...)
 
 	if tc.Message.ReplyTo != nil {
 		entries = append(entries, collectImageEntriesFromMessages(tc, []*tb.Message{tc.Message.ReplyTo}, imageContextSourceReply, seen)...)
@@ -179,6 +190,38 @@ func collectImageEntriesFromMessages(
 		})
 	}
 	return entries
+}
+
+func currentAlbumMessagesForTurn(tc *TurnContext) []*tb.Message {
+	if tc == nil || tc.Message == nil {
+		return nil
+	}
+	msg := tc.Message
+	if msg.AlbumID == "" || msg.Chat == nil {
+		return []*tb.Message{msg}
+	}
+	if tc.V3 != nil && tc.V3.albumCache != nil {
+		cache := tc.V3.albumCache
+		cache.mu.Lock()
+		if cache.msgs != nil && cache.chatID == msg.Chat.ID && cache.msgID == msg.ID && cache.albumID == msg.AlbumID {
+			msgs := cache.msgs
+			cache.mu.Unlock()
+			return msgs
+		}
+		cache.mu.Unlock()
+	}
+	ctx := agentV3RenderContext(tc)
+	loaded := loadCurrentAlbumMessagesContext(ctx, msg)
+	if tc.V3 != nil && tc.V3.albumCache != nil && ctx.Err() == nil {
+		cache := tc.V3.albumCache
+		cache.mu.Lock()
+		cache.chatID = msg.Chat.ID
+		cache.msgID = msg.ID
+		cache.albumID = msg.AlbumID
+		cache.msgs = loaded
+		cache.mu.Unlock()
+	}
+	return loaded
 }
 
 func loadCurrentAlbumMessages(msg *tb.Message) []*tb.Message {
@@ -290,8 +333,8 @@ func imageContextSourceLabel(source imageContextSource) string {
 
 func summarizeImageCaption(caption string) string {
 	caption = strings.TrimSpace(strings.ReplaceAll(caption, "\n", " "))
-	if len(caption) > 80 {
-		return caption[:77] + "..."
+	if utf8.RuneCountInString(caption) > 80 {
+		return string([]rune(caption)[:77]) + "..."
 	}
 	return caption
 }
@@ -396,7 +439,8 @@ type telegramPhotoError struct {
 	cause   error
 }
 
-func (e *telegramPhotoError) Error() string { return e.message }
+func (e *telegramPhotoError) Error() string           { return e.message }
+func (e *telegramPhotoError) safeToolMessage() string { return e.message }
 
 // Do not unwrap the unsafe cause into verbose logging; preserve identity via Is.
 func (e *telegramPhotoError) Is(target error) bool { return errors.Is(e.cause, target) }
@@ -404,12 +448,16 @@ func (e *telegramPhotoError) Is(target error) bool { return errors.Is(e.cause, t
 func (e *telegramPhotoError) Format(state fmt.State, _ rune) { _, _ = io.WriteString(state, e.message) }
 
 func safeTelegramPhotoError(err error, bot *tb.Bot) error {
+	_, isNetErr := errors.AsType[net.Error](err)
 	for {
 		var requestErr *url.Error
 		if !errors.As(err, &requestErr) {
 			break
 		}
 		err = requestErr.Err
+	}
+	if !isNetErr {
+		_, isNetErr = errors.AsType[net.Error](err)
 	}
 	message := "Telegram photo operation failed"
 	switch {
@@ -437,6 +485,8 @@ func safeTelegramPhotoError(err error, bot *tb.Bot) error {
 				message = fmt.Sprintf("telebot: expected status 200 but got %d %s", code, http.StatusText(code))
 			}
 		}
+	case isNetErr:
+		message = "network request failed"
 	}
 	message = telegramPhotoErrorURL.ReplaceAllString(message, "[redacted URL]")
 	if bot != nil {

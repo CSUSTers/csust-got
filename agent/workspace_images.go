@@ -39,17 +39,19 @@ const (
 var (
 	workspaceImageSegmentPattern = regexp.MustCompile(`^[A-Za-z0-9._-]+$`)
 	workspaceImageSHA256Pattern  = regexp.MustCompile(`^[0-9a-f]{64}$`)
+)
 
-	errWorkspaceImageInvalidPath       = errors.New("invalid workspace image path: must be an ASCII path under /workspace/ ending with .jpg, .jpeg, .png, or .webp")
-	errWorkspaceImageTooMany           = errors.New("too many workspace images requested")
-	errWorkspaceImageEmpty             = errors.New("workspace image file is empty")
-	errWorkspaceImageTooLarge          = errors.New("workspace image file exceeds size limit")
-	errWorkspaceImageTotalTooLarge     = errors.New("workspace images exceed total size limit")
-	errWorkspaceImageInvalidFormat     = errors.New("workspace file is not a valid JPEG, PNG, or WebP image")
-	errWorkspaceImageReadFailed        = errors.New("failed to read workspace image from runtime")
-	errWorkspaceImageTruncated         = errors.New("workspace image chunk output truncated by runtime")
-	errWorkspaceImageIntegrity         = errors.New("workspace image changed during read")
-	errRuntimeReadBytesUpgradeRequired = errors.New("agent-runtime does not support /v1/read_bytes; files larger than 2 MiB require upgrading agent-runtime")
+const (
+	errWorkspaceImageInvalidPath       safeDomainError = "invalid workspace image path: must be an ASCII path under /workspace/ ending with .jpg, .jpeg, .png, or .webp"
+	errWorkspaceImageTooMany           safeDomainError = "too many workspace images requested"
+	errWorkspaceImageEmpty             safeDomainError = "workspace image file is empty"
+	errWorkspaceImageTooLarge          safeDomainError = "workspace image file exceeds size limit"
+	errWorkspaceImageTotalTooLarge     safeDomainError = "workspace images exceed total size limit"
+	errWorkspaceImageInvalidFormat     safeDomainError = "workspace file is not a valid JPEG, PNG, or WebP image"
+	errWorkspaceImageReadFailed        safeDomainError = "failed to read workspace image from runtime"
+	errWorkspaceImageTruncated         safeDomainError = "workspace image chunk output truncated by runtime"
+	errWorkspaceImageIntegrity         safeDomainError = "workspace image changed during read"
+	errRuntimeReadBytesUpgradeRequired safeDomainError = "agent-runtime does not support /v1/read_bytes; files larger than 2 MiB require upgrading agent-runtime"
 )
 
 type workspaceFileStream struct {
@@ -254,10 +256,11 @@ func openWorkspaceFileStreamFromRuntime(
 		return workspaceFileStream{}, fmt.Errorf("%w (max=%d)", errWorkspaceImageTooLarge, maxBytes)
 	}
 	if !errors.Is(err, errRuntimeReadBytesNotSupported) {
-		if strings.Contains(strings.ToLower(err.Error()), "file is empty") {
+		lower := strings.ToLower(err.Error())
+		if strings.Contains(lower, "file is empty") {
 			return workspaceFileStream{}, errWorkspaceImageEmpty
 		}
-		if strings.Contains(strings.ToLower(err.Error()), "escapes namespace") {
+		if strings.Contains(lower, "escapes namespace") || strings.Contains(lower, "symbolic link") {
 			return workspaceFileStream{}, errWorkspaceImageInvalidPath
 		}
 		return workspaceFileStream{}, err
@@ -265,7 +268,7 @@ func openWorkspaceFileStreamFromRuntime(
 
 	// Backward compatibility with older agent-runtime versions lacking /v1/read_bytes:
 	// probe size first, fall back to chunked bash read only for files <= 2 MiB.
-	size, _, probeErr := probeWorkspaceFileInRuntime(ctx, tc, cleanPath)
+	size, expectedSHA, probeErr := probeWorkspaceFileInRuntime(ctx, tc, cleanPath)
 	if probeErr != nil {
 		return workspaceFileStream{}, probeErr
 	}
@@ -278,7 +281,7 @@ func openWorkspaceFileStreamFromRuntime(
 	if size > workspaceLegacyReadMaxBytes {
 		return workspaceFileStream{}, fmt.Errorf("%w (file_size=%d)", errRuntimeReadBytesUpgradeRequired, size)
 	}
-	file, readErr := readWorkspaceFileFromRuntime(ctx, tc, cleanPath, maxBytes)
+	file, readErr := readWorkspaceFileFromRuntime(ctx, tc, cleanPath, size, expectedSHA, maxBytes)
 	if readErr != nil {
 		return workspaceFileStream{}, readErr
 	}
@@ -292,15 +295,12 @@ func readWorkspaceFileFromRuntime(
 	ctx context.Context,
 	tc *TurnContext,
 	cleanPath string,
+	size int64,
+	expectedSHA string,
 	maxBytes int64,
 ) (workspaceFile, error) {
 	if tc == nil || tc.RuntimeClient == nil {
 		return workspaceFile{}, errRuntimeClientUnspecified
-	}
-
-	size, expectedSHA, err := probeWorkspaceFileInRuntime(ctx, tc, cleanPath)
-	if err != nil {
-		return workspaceFile{}, err
 	}
 	if size <= 0 {
 		return workspaceFile{}, errWorkspaceImageEmpty
@@ -322,10 +322,10 @@ func readWorkspaceFileFromRuntime(
 			Timeout:              workspaceImageBashTimeout,
 		})
 		if bashErr != nil {
-			return workspaceFile{}, safeRuntimeMediaError(bashErr, tc.RuntimeClient)
+			return workspaceFile{}, safeRuntimeError(bashErr, errWorkspaceImageReadFailed)
 		}
 		if resp.Error != "" {
-			return workspaceFile{}, safeRuntimeMediaMessageError(resp.Error, tc.RuntimeClient)
+			return workspaceFile{}, safeRuntimeMessage(resp.Error, errWorkspaceImageReadFailed, tc.RuntimeClient)
 		}
 		if resp.ExitCode != 0 {
 			return workspaceFile{}, workspaceFileExitError(resp, tc.RuntimeClient)
@@ -383,21 +383,34 @@ func readWorkspaceImageFromRuntime(
 	if err != nil {
 		return workspaceImageFile{}, err
 	}
-	file, err := readWorkspaceFileFromRuntime(ctx, tc, cleanPath, maxBytes)
+	stream, err := openWorkspaceFileStreamFromRuntime(ctx, tc, cleanPath, maxBytes)
 	if err != nil {
 		return workspaceImageFile{}, err
 	}
-	mimeType, ok := detectWorkspaceImageMIME(file.Data)
+	defer func() { _ = stream.Body.Close() }()
+
+	data, err := io.ReadAll(io.LimitReader(photoContextReader{ctx: ctx, reader: stream.Body}, maxBytes+1))
+	if err != nil {
+		return workspaceImageFile{}, safeRuntimeError(err, errWorkspaceImageReadFailed)
+	}
+	if len(data) == 0 {
+		return workspaceImageFile{}, errWorkspaceImageEmpty
+	}
+	if int64(len(data)) > maxBytes {
+		return workspaceImageFile{}, fmt.Errorf("%w (file_size>%d, max=%d)", errWorkspaceImageTooLarge, maxBytes, maxBytes)
+	}
+	mimeType, ok := detectWorkspaceImageMIME(data)
 	if !ok {
 		return workspaceImageFile{}, errWorkspaceImageInvalidFormat
 	}
 
+	sum := sha256.Sum256(data)
 	return workspaceImageFile{
-		Path:   file.Path,
-		Name:   file.Name,
+		Path:   cleanPath,
+		Name:   path.Base(cleanPath),
 		MIME:   mimeType,
-		Data:   file.Data,
-		SHA256: file.SHA256,
+		Data:   data,
+		SHA256: hex.EncodeToString(sum[:]),
 	}, nil
 }
 
@@ -409,10 +422,10 @@ func probeWorkspaceFileInRuntime(ctx context.Context, tc *TurnContext, cleanPath
 		Timeout:              workspaceImageBashTimeout,
 	})
 	if err != nil {
-		return 0, "", safeRuntimeMediaError(err, tc.RuntimeClient)
+		return 0, "", safeRuntimeError(err, errWorkspaceImageReadFailed)
 	}
 	if resp.Error != "" {
-		return 0, "", safeRuntimeMediaMessageError(resp.Error, tc.RuntimeClient)
+		return 0, "", safeRuntimeMessage(resp.Error, errWorkspaceImageReadFailed, tc.RuntimeClient)
 	}
 	if resp.ExitCode != 0 {
 		return 0, "", workspaceFileExitError(resp, tc.RuntimeClient)
@@ -448,5 +461,5 @@ func workspaceFileExitError(resp runtimeBashResponse, runtime *RemoteRuntimeClie
 	if detail == "" {
 		detail = "exit_code=" + strconv.Itoa(resp.ExitCode)
 	}
-	return fmt.Errorf("%w: %s", errWorkspaceImageReadFailed, safeRuntimeMediaMessageError(detail, runtime).Error())
+	return safeRuntimeMessage(detail, errWorkspaceImageReadFailed, runtime)
 }

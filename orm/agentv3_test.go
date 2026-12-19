@@ -54,24 +54,26 @@ func TestAgentV3PrefixTurnsSummaryAndTrace(t *testing.T) {
 	require.NotNil(t, got)
 	assert.Equal(t, "prefix-hash", got.Hash)
 
-	require.NoError(t, AgentV3AppendTurn(ctx, scope, AgentV3Turn{Role: "user", Content: "one"}, 2, ttl))
-	require.NoError(t, AgentV3AppendTurn(ctx, scope, AgentV3Turn{Role: "assistant", Content: "two"}, 2, ttl))
-	require.NoError(t, AgentV3AppendTurn(ctx, scope, AgentV3Turn{Role: "user", Content: "three"}, 2, ttl))
+	require.NoError(t, AgentV3AppendTurn(ctx, scope, AgentV3Turn{Role: "user", Content: "one"}, ttl))
+	require.NoError(t, AgentV3AppendTurn(ctx, scope, AgentV3Turn{Role: "assistant", Content: "two"}, ttl))
+	require.NoError(t, AgentV3AppendTurn(ctx, scope, AgentV3Turn{Role: "user", Content: "three"}, ttl))
 	turns, err := AgentV3LoadTurns(ctx, scope, 2)
 	require.NoError(t, err)
 	require.Len(t, turns, 2)
 	assert.Equal(t, "two", turns[0].Content)
 	assert.Equal(t, "three", turns[1].Content)
-	recentTurns, err := AgentV3LoadRecentTurns(ctx, scope, 3)
+	allTurns, err := AgentV3LoadTurns(ctx, scope, 3)
 	require.NoError(t, err)
-	require.Len(t, recentTurns, 3)
-	assert.Equal(t, "one", recentTurns[0].Content)
+	require.Len(t, allTurns, 3)
+	assert.Equal(t, "one", allTurns[0].Content)
 
-	require.NoError(t, AgentV3SetSummary(ctx, scope, AgentV3Summary{
-		Version: 1,
-		Hash:    "summary-hash",
-		Content: "- user: one",
-	}, ttl))
+	require.NoError(t, AgentV3UpdateSummary(ctx, scope, 80, ttl, func(_ []AgentV3Turn, _ *AgentV3Summary) (*AgentV3Summary, error) {
+		return &AgentV3Summary{
+			Version: 1,
+			Hash:    "summary-hash",
+			Content: "- user: one",
+		}, nil
+	}))
 	summaryContent, summaryVersion, err := AgentV3GetSummary(ctx, scope)
 	require.NoError(t, err)
 	assert.Equal(t, "- user: one", summaryContent)
@@ -119,7 +121,7 @@ func TestAgentV3AppendTurnPairConcurrentKeepsPairsAdjacent(t *testing.T) {
 			errs <- AgentV3AppendTurnPair(ctx, scope,
 				AgentV3Turn{Role: "user", Content: fmt.Sprintf("user-%d", id), MessageID: id},
 				AgentV3Turn{Role: "assistant", Content: fmt.Sprintf("assistant-%d", id), MessageID: id},
-				pairs*2, ttl)
+				ttl)
 		}()
 	}
 	close(start)
@@ -129,40 +131,28 @@ func TestAgentV3AppendTurnPairConcurrentKeepsPairsAdjacent(t *testing.T) {
 		require.NoError(t, err)
 	}
 
-	for _, load := range []struct {
-		name string
-		fn   func() ([]AgentV3Turn, error)
-	}{
-		{"hot", func() ([]AgentV3Turn, error) { return AgentV3LoadTurns(ctx, scope, pairs*2) }},
-		{"long", func() ([]AgentV3Turn, error) { return AgentV3LoadRecentTurns(ctx, scope, pairs*2) }},
-	} {
-		t.Run(load.name, func(t *testing.T) {
-			turns, err := load.fn()
-			require.NoError(t, err)
-			require.Len(t, turns, pairs*2)
+	turns, err := AgentV3LoadTurns(ctx, scope, pairs*2)
+	require.NoError(t, err)
+	require.Len(t, turns, pairs*2)
 
-			seen := make(map[int]struct{}, pairs)
-			for i := 0; i < len(turns); i += 2 {
-				user := turns[i]
-				assistant := turns[i+1]
-				require.Equal(t, "user", user.Role)
-				require.Equal(t, "assistant", assistant.Role)
-				require.Equal(t, user.MessageID, assistant.MessageID)
-				require.Equal(t, fmt.Sprintf("user-%d", user.MessageID), user.Content)
-				require.Equal(t, fmt.Sprintf("assistant-%d", assistant.MessageID), assistant.Content)
-				_, duplicate := seen[user.MessageID]
-				require.False(t, duplicate, "pair %d was duplicated", user.MessageID)
-				seen[user.MessageID] = struct{}{}
-			}
-			require.Len(t, seen, pairs)
-		})
+	seen := make(map[int]struct{}, pairs)
+	for i := 0; i < len(turns); i += 2 {
+		user := turns[i]
+		assistant := turns[i+1]
+		require.Equal(t, "user", user.Role)
+		require.Equal(t, "assistant", assistant.Role)
+		require.Equal(t, user.MessageID, assistant.MessageID)
+		require.Equal(t, fmt.Sprintf("user-%d", user.MessageID), user.Content)
+		require.Equal(t, fmt.Sprintf("assistant-%d", assistant.MessageID), assistant.Content)
+		_, duplicate := seen[user.MessageID]
+		require.False(t, duplicate, "pair %d was duplicated", user.MessageID)
+		seen[user.MessageID] = struct{}{}
 	}
+	require.Len(t, seen, pairs)
 
-	for _, key := range []string{agentV3TurnsKey(scope), agentV3HotRawTurnsKey(scope)} {
-		remaining, err := rc.TTL(ctx, key).Result()
-		require.NoError(t, err)
-		assert.Positive(t, remaining)
-	}
+	remaining, err := rc.TTL(ctx, agentV3TurnsKey(scope)).Result()
+	require.NoError(t, err)
+	assert.Positive(t, remaining)
 }
 
 func TestAgentV3TurnImageRefsRoundTripAndLegacyJSON(t *testing.T) {
@@ -176,7 +166,7 @@ func TestAgentV3TurnImageRefsRoundTripAndLegacyJSON(t *testing.T) {
 		Content:   "inspect this image",
 		MessageID: 42,
 		ImageRefs: refs,
-	}, 12, time.Hour))
+	}, time.Hour))
 	turns, err := AgentV3LoadTurns(ctx, scope, 12)
 	require.NoError(t, err)
 	require.Len(t, turns, 1)
@@ -193,11 +183,10 @@ func TestAgentV3UpdateSummaryRetriesWholeReadComputeCAS(t *testing.T) {
 	ctx := t.Context()
 	scope := AgentV3Scope{Bot: "bot", Platform: "tg", ChatID: -100}
 	ttl := time.Hour
-	require.NoError(t, AgentV3SetSummary(ctx, scope, AgentV3Summary{
-		Version: 1,
-		Content: "v1",
-	}, ttl))
-	require.NoError(t, AgentV3AppendTurn(ctx, scope, AgentV3Turn{Role: "user", Content: "first"}, 12, ttl))
+	require.NoError(t, AgentV3UpdateSummary(ctx, scope, 80, ttl, func(_ []AgentV3Turn, _ *AgentV3Summary) (*AgentV3Summary, error) {
+		return &AgentV3Summary{Version: 1, Content: "v1"}, nil
+	}))
+	require.NoError(t, AgentV3AppendTurn(ctx, scope, AgentV3Turn{Role: "user", Content: "first"}, ttl))
 
 	firstBuilderEntered := make(chan int64, 1)
 	releaseFirstBuilder := make(chan struct{})
@@ -221,11 +210,13 @@ func TestAgentV3UpdateSummaryRetriesWholeReadComputeCAS(t *testing.T) {
 	require.Equal(t, int64(1), <-firstBuilderEntered)
 	concurrentUpdate := make(chan error, 1)
 	go func() {
-		if err := AgentV3SetSummary(ctx, scope, AgentV3Summary{Version: 2, Content: "v2"}, ttl); err != nil {
+		if err := AgentV3UpdateSummary(ctx, scope, 80, ttl, func(_ []AgentV3Turn, _ *AgentV3Summary) (*AgentV3Summary, error) {
+			return &AgentV3Summary{Version: 2, Content: "v2"}, nil
+		}); err != nil {
 			concurrentUpdate <- err
 			return
 		}
-		concurrentUpdate <- AgentV3AppendTurn(ctx, scope, AgentV3Turn{Role: "assistant", Content: "second"}, 12, ttl)
+		concurrentUpdate <- AgentV3AppendTurn(ctx, scope, AgentV3Turn{Role: "assistant", Content: "second"}, ttl)
 	}()
 	require.NoError(t, <-concurrentUpdate)
 	close(releaseFirstBuilder)
@@ -290,7 +281,9 @@ func TestAgentV3CASRetryExhaustionReturnsErrAgentV3StateConflict(t *testing.T) {
 	ctx := t.Context()
 	scope := AgentV3Scope{Bot: "bot", Platform: "tg", ChatID: -100}
 	ttl := time.Hour
-	require.NoError(t, AgentV3SetSummary(ctx, scope, AgentV3Summary{Version: 1, Content: "v1"}, ttl))
+	require.NoError(t, AgentV3UpdateSummary(ctx, scope, 80, ttl, func(_ []AgentV3Turn, _ *AgentV3Summary) (*AgentV3Summary, error) {
+		return &AgentV3Summary{Version: 1, Content: "v1"}, nil
+	}))
 
 	attempts := 0
 	err := AgentV3UpdateSummary(ctx, scope, 80, ttl, func(_ []AgentV3Turn, current *AgentV3Summary) (*AgentV3Summary, error) {
@@ -299,10 +292,12 @@ func TestAgentV3CASRetryExhaustionReturnsErrAgentV3StateConflict(t *testing.T) {
 		if current != nil {
 			version = current.Version + 1
 		}
-		require.NoError(t, AgentV3SetSummary(ctx, scope, AgentV3Summary{
+		raw, err := json.Marshal(AgentV3Summary{
 			Version: version,
 			Content: fmt.Sprintf("conflict-%d", attempts),
-		}, ttl))
+		})
+		require.NoError(t, err)
+		require.NoError(t, rc.Set(ctx, agentV3SummaryCurrentKey(scope), raw, ttl).Err())
 		return &AgentV3Summary{Version: version, Content: "stale"}, nil
 	})
 
@@ -310,11 +305,23 @@ func TestAgentV3CASRetryExhaustionReturnsErrAgentV3StateConflict(t *testing.T) {
 	assert.Equal(t, 5, attempts)
 }
 
-func TestAgentV3SetPrefixWritesOnlyCurrentRecord(t *testing.T) {
+func TestAgentV3SetPrefixAndTouchPrefixCache(t *testing.T) {
 	mr := setupAgentV3Redis(t)
 	ctx := t.Context()
 	scope := AgentV3Scope{Bot: "bot", Platform: "tg", ChatID: -100}
 	rec := AgentV3PrefixRecord{Agent: "agent", Model: "model", Version: 3, Hash: "h"}
 	require.NoError(t, AgentV3SetPrefix(ctx, scope, rec, time.Hour))
 	assert.Equal(t, []string{agentV3PrefixCurrentKey(scope, "agent", "model")}, mr.Keys())
+
+	mr.FastForward(30 * time.Minute)
+	touched, err := AgentV3TouchPrefixCache(ctx, scope, "agent", "model", time.Hour)
+	require.NoError(t, err)
+	assert.True(t, touched)
+	ttl, err := rc.TTL(ctx, agentV3PrefixCurrentKey(scope, "agent", "model")).Result()
+	require.NoError(t, err)
+	assert.Greater(t, ttl, 45*time.Minute)
+
+	touched, err = AgentV3TouchPrefixCache(ctx, scope, "agent", "missing", time.Hour)
+	require.NoError(t, err)
+	assert.False(t, touched)
 }

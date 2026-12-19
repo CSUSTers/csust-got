@@ -1,11 +1,10 @@
 use super::{FetchError, FetchErrorKind, MAX_REQUEST_BODY_BYTES};
-use cap_fs_ext::{DirExt as _, FollowSymlinks, OpenOptionsFollowExt as _};
-use cap_std::{
-    ambient_authority,
-    fs::{Dir, File, OpenOptions},
-};
+use crate::workspace_fs::open_regular_file_nofollow;
+use cap_fs_ext::DirExt as _;
+use cap_std::{ambient_authority, fs::Dir};
 use std::{
     ffi::OsString,
+    fs::File,
     path::{Component, Path, PathBuf},
 };
 
@@ -20,23 +19,17 @@ pub(crate) struct InputFile {
 pub(crate) fn open_input(path: &Path) -> Result<InputFile, FetchError> {
     let resolved = resolve_workspace_input(path)?;
     let (parent, name, _) = open_parent(&resolved)?;
-    let metadata = parent
-        .symlink_metadata(Path::new(&name))
+    let file = open_regular_file_nofollow(&parent, &name)
+        .map_err(|error| policy(format!("input path cannot be opened safely: {error}")))?;
+    let metadata = file
+        .metadata()
         .map_err(|error| policy(format!("input path cannot be inspected safely: {error}")))?;
-    if metadata.file_type().is_symlink() || !metadata.file_type().is_file() {
-        return Err(policy("input path must be a non-symlink regular file"));
-    }
     if metadata.len() > MAX_REQUEST_BODY_BYTES as u64 {
         return Err(policy(format!(
             "request body exceeds {} byte limit",
             MAX_REQUEST_BODY_BYTES
         )));
     }
-    let mut options = OpenOptions::new();
-    options.read(true).follow(FollowSymlinks::No);
-    let file = parent
-        .open_with(Path::new(&name), &options)
-        .map_err(|error| policy(format!("input path cannot be opened safely: {error}")))?;
     Ok(InputFile {
         file,
         len: metadata.len(),

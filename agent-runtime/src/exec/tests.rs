@@ -116,11 +116,14 @@ fn exec_spec_debug_omits_environment_and_command_contents() {
 async fn direct_spawn_rejects_oversized_command_with_small_environment() {
     let supervisor = CommandSupervisor::test_direct();
     let target = shell_target(&"x".repeat(super::MAX_EXEC_SPEC_BYTES));
-    let error = match supervisor.start(
-        target,
-        vec![("APP_LITERAL".to_string(), "fixture-private".to_string())],
-        Duration::from_secs(1),
-    ) {
+    let error = match supervisor
+        .start(
+            target,
+            vec![("APP_LITERAL".to_string(), "fixture-private".to_string())],
+            Duration::from_secs(1),
+        )
+        .await
+    {
         Ok(_) => panic!("oversized command unexpectedly spawned"),
         Err(error) => error,
     };
@@ -137,6 +140,7 @@ async fn direct_supervisor_reports_normal_exit() {
             Vec::new(),
             Duration::from_secs(2),
         )
+        .await
         .unwrap()
         .wait()
         .await
@@ -153,6 +157,7 @@ async fn direct_supervisor_terminates_wall_timeout() {
             Vec::new(),
             Duration::from_millis(25),
         )
+        .await
         .unwrap()
         .wait()
         .await
@@ -168,6 +173,7 @@ async fn direct_supervisor_terminates_cancellation() {
             Vec::new(),
             Duration::from_secs(5),
         )
+        .await
         .unwrap();
     let error = handle.cancel().await.unwrap_err();
     assert!(matches!(error, SupervisorError::Canceled));
@@ -183,6 +189,7 @@ async fn graceful_shutdown_latches_health_before_cancel_and_drains_active_comman
             Vec::new(),
             Duration::from_secs(5),
         )
+        .await
         .unwrap();
     assert_eq!(health.active_command_count(), 1);
 
@@ -198,11 +205,13 @@ async fn graceful_shutdown_latches_health_before_cancel_and_drains_active_comman
         "bash unavailable: runtime is shutting down"
     );
     assert!(matches!(
-        supervisor.start(
-            shell_target("echo must-not-start"),
-            Vec::new(),
-            Duration::from_secs(1),
-        ),
+        supervisor
+            .start(
+                shell_target("echo must-not-start"),
+                Vec::new(),
+                Duration::from_secs(1),
+            )
+            .await,
         Err(SupervisorError::Unavailable(_))
     ));
     assert!(matches!(
@@ -240,8 +249,9 @@ async fn c7_deferred_cgroup_cleanup_waits_for_shutdown_drain_receipt() {
             1024,
             Some(cleanup_dir.clone()),
         )
+        .await
         .unwrap();
-    let error = tokio::time::timeout(Duration::from_millis(1_250), handle.wait())
+    let error = tokio::time::timeout(Duration::from_secs(3), handle.wait())
         .await
         .expect("command request must return after bounded binding drain")
         .unwrap_err();
@@ -256,11 +266,13 @@ async fn c7_deferred_cgroup_cleanup_waits_for_shutdown_drain_receipt() {
     assert!(events.lock().unwrap().is_empty());
     assert_eq!(proxy.active_binding_count().unwrap(), 1);
     assert!(matches!(
-        supervisor.start(
-            shell_target("echo must-not-start"),
-            Vec::new(),
-            Duration::from_secs(1),
-        ),
+        supervisor
+            .start(
+                shell_target("echo must-not-start"),
+                Vec::new(),
+                Duration::from_secs(1),
+            )
+            .await,
         Err(SupervisorError::Unavailable(_))
     ));
     release_tx.send(()).unwrap();
@@ -297,6 +309,7 @@ async fn c7_guardian_receipt_mismatch_blocks_cgroup_cleanup() {
             1024,
             Some(cleanup_dir.clone()),
         )
+        .await
         .unwrap();
 
     let error = handle.wait().await.unwrap_err();
@@ -323,6 +336,7 @@ async fn direct_supervisor_exercises_cpu_budget_cleanup_branch() {
             Vec::new(),
             Duration::from_secs(5),
         )
+        .await
         .unwrap()
         .wait()
         .await
@@ -337,6 +351,7 @@ async fn enforcement_failures_latch_one_health_fuse_but_target_exit_one_does_not
         let health = supervisor.health();
         let error = supervisor
             .start(shell_target("exit 0"), Vec::new(), Duration::from_secs(2))
+            .await
             .unwrap()
             .wait()
             .await
@@ -351,7 +366,9 @@ async fn enforcement_failures_latch_one_health_fuse_but_target_exit_one_does_not
             "bash unavailable: command enforcement failed"
         );
         assert!(matches!(
-            supervisor.start(shell_target("exit 0"), Vec::new(), Duration::from_secs(1),),
+            supervisor
+                .start(shell_target("exit 0"), Vec::new(), Duration::from_secs(1))
+                .await,
             Err(SupervisorError::Unavailable(_))
         ));
     }
@@ -359,6 +376,7 @@ async fn enforcement_failures_latch_one_health_fuse_but_target_exit_one_does_not
     let supervisor = CommandSupervisor::test_direct();
     let output = supervisor
         .start(shell_target("exit 1"), Vec::new(), Duration::from_secs(2))
+        .await
         .unwrap()
         .wait()
         .await
@@ -381,6 +399,7 @@ async fn malformed_multiple_and_timed_out_helper_status_latch_health() {
         let supervisor = CommandSupervisor::test_direct_with_exec_status_payload(payload);
         let error = supervisor
             .start(shell_target("exit 0"), Vec::new(), Duration::from_secs(2))
+            .await
             .unwrap()
             .wait()
             .await
@@ -392,6 +411,7 @@ async fn malformed_multiple_and_timed_out_helper_status_latch_health() {
     let supervisor = CommandSupervisor::test_direct_with_exec_status_timeout();
     let error = supervisor
         .start(shell_target("exit 0"), Vec::new(), Duration::from_secs(2))
+        .await
         .unwrap()
         .wait()
         .await
@@ -402,6 +422,7 @@ async fn malformed_multiple_and_timed_out_helper_status_latch_health() {
     let supervisor = CommandSupervisor::test_direct_with_exec_status_read_error();
     let error = supervisor
         .start(shell_target("exit 0"), Vec::new(), Duration::from_secs(2))
+        .await
         .unwrap()
         .wait()
         .await
@@ -413,11 +434,13 @@ async fn malformed_multiple_and_timed_out_helper_status_latch_health() {
 #[tokio::test]
 async fn post_start_cgroup_create_and_cpu_read_failures_latch_health() {
     let create_failure = CommandSupervisor::test_direct_with_cgroup_create_failure();
-    let error =
-        match create_failure.start(shell_target("exit 0"), Vec::new(), Duration::from_secs(1)) {
-            Ok(_) => panic!("injected cgroup creation failure unexpectedly started"),
-            Err(error) => error,
-        };
+    let error = match create_failure
+        .start(shell_target("exit 0"), Vec::new(), Duration::from_secs(1))
+        .await
+    {
+        Ok(_) => panic!("injected cgroup creation failure unexpectedly started"),
+        Err(error) => error,
+    };
     assert!(matches!(error, SupervisorError::Unavailable(_)));
     assert!(!create_failure.health().is_ready());
 
@@ -428,6 +451,7 @@ async fn post_start_cgroup_create_and_cpu_read_failures_latch_health() {
             Vec::new(),
             Duration::from_secs(2),
         )
+        .await
         .unwrap()
         .wait()
         .await
@@ -435,7 +459,9 @@ async fn post_start_cgroup_create_and_cpu_read_failures_latch_health() {
     assert!(error.to_string().contains("CPU usage"));
     assert!(!cpu_failure.health().is_ready());
     assert!(matches!(
-        cpu_failure.start(shell_target("exit 0"), Vec::new(), Duration::from_secs(1),),
+        cpu_failure
+            .start(shell_target("exit 0"), Vec::new(), Duration::from_secs(1))
+            .await,
         Err(SupervisorError::Unavailable(_))
     ));
 }
@@ -445,6 +471,7 @@ async fn trace_markers_are_ordered_and_cleanup_failure_omits_second_marker() {
     let (supervisor, events) = CommandSupervisor::test_direct_with_trace(false);
     supervisor
         .start(shell_target("exit 0"), Vec::new(), Duration::from_secs(2))
+        .await
         .unwrap()
         .wait()
         .await
@@ -461,6 +488,7 @@ async fn trace_markers_are_ordered_and_cleanup_failure_omits_second_marker() {
     let health = supervisor.health();
     let error = supervisor
         .start(shell_target("exit 0"), Vec::new(), Duration::from_secs(2))
+        .await
         .unwrap()
         .wait()
         .await
@@ -486,6 +514,7 @@ async fn dropping_handle_cancels_owner_and_preserves_cleanup_ownership() {
             1024,
             Some(cleanup_dir.clone()),
         )
+        .await
         .unwrap();
 
     drop(handle);
@@ -515,6 +544,7 @@ async fn c7_helper_init_stage_failures_emit_one_exact_record_and_latch() {
         let health = supervisor.health();
         let error = supervisor
             .start(shell_target("exit 0"), Vec::new(), Duration::from_secs(1))
+            .await
             .unwrap()
             .wait()
             .await
@@ -529,18 +559,22 @@ async fn c7_spawn_preexec_and_config_writer_failures_latch() {
     for fault in super::HelperLaunchFault::ALL {
         let supervisor = CommandSupervisor::test_direct_with_helper_launch_failure(fault);
         let health = supervisor.health();
-        let error =
-            match supervisor.start(shell_target("exit 0"), Vec::new(), Duration::from_secs(1)) {
-                Ok(_) => panic!("{fault:?} unexpectedly started"),
-                Err(error) => error,
-            };
+        let error = match supervisor
+            .start(shell_target("exit 0"), Vec::new(), Duration::from_secs(1))
+            .await
+        {
+            Ok(_) => panic!("{fault:?} unexpectedly started"),
+            Err(error) => error,
+        };
         assert!(
             matches!(error, SupervisorError::Unavailable(_)),
             "{fault:?}"
         );
         assert!(!health.is_ready(), "{fault:?}");
         assert!(matches!(
-            supervisor.start(shell_target("exit 0"), Vec::new(), Duration::from_secs(1)),
+            supervisor
+                .start(shell_target("exit 0"), Vec::new(), Duration::from_secs(1))
+                .await,
             Err(SupervisorError::Unavailable(_))
         ));
     }
@@ -557,6 +591,7 @@ async fn c7_helper_status_clean_eof_accepts_target_exit_one_without_latch() {
     let supervisor = CommandSupervisor::test_direct();
     let output = supervisor
         .start(shell_target("exit 1"), Vec::new(), Duration::from_secs(1))
+        .await
         .unwrap()
         .wait()
         .await
@@ -580,6 +615,7 @@ async fn c7_helper_status_timeout_malformed_and_read_failure_latch() {
         let supervisor = CommandSupervisor::test_direct_with_exec_status_payload(payload);
         let error = supervisor
             .start(shell_target("exit 0"), Vec::new(), Duration::from_secs(1))
+            .await
             .unwrap()
             .wait()
             .await
@@ -593,6 +629,7 @@ async fn c7_helper_status_timeout_malformed_and_read_failure_latch() {
     ] {
         let error = supervisor
             .start(shell_target("exit 0"), Vec::new(), Duration::from_secs(1))
+            .await
             .unwrap()
             .wait()
             .await

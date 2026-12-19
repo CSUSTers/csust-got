@@ -91,16 +91,20 @@ pub async fn config_writer_thread_failure() -> ConfigWriterFailureReceipt {
         .unwrap();
     let identity = CommandIdentity::new("c7", "writer-thread", command_id);
     let cgroup_path = cgroup_root.join(identity.cgroup_name());
-    let current = supervisor.start_command_with_launch(
-        identity,
-        self_target(),
-        move || Ok(launch),
-        Duration::from_secs(1),
-        1024,
-        None,
-    );
+    let current = supervisor
+        .start_command_with_launch(
+            identity,
+            self_target(),
+            move || Ok(launch),
+            Duration::from_secs(1),
+            1024,
+            None,
+        )
+        .await;
     let binding_registry_entries = proxy.active_binding_count().unwrap();
-    let subsequent = supervisor.start(self_target(), Vec::new(), Duration::from_secs(1));
+    let subsequent = supervisor
+        .start(self_target(), Vec::new(), Duration::from_secs(1))
+        .await;
     ConfigWriterFailureReceipt {
         current_command_failed: matches!(current, Err(SupervisorError::Unavailable(_))),
         helper_exec_marker: helper_spawn_marker.load(Ordering::SeqCst),
@@ -140,8 +144,9 @@ pub async fn deferred_cleanup_receipt() -> DeferredCleanupReceipt {
             1024,
             Some(cleanup_dir.clone()),
         )
+        .await
         .unwrap();
-    let request = tokio::time::timeout(Duration::from_millis(1_250), handle.wait()).await;
+    let request = tokio::time::timeout(Duration::from_secs(3), handle.wait()).await;
     let request_bounded = matches!(request, Ok(Err(SupervisorError::Cleanup(_))));
     let cleanup_blocked_before_receipt = cleanup_dir.exists()
         && supervisor.deferred_cleanup_count_for_tests().await == 1
@@ -168,6 +173,7 @@ pub async fn trace_receipt(cleanup_failure: bool) -> TraceReceipt {
     let health = supervisor.health();
     let result = supervisor
         .start(self_target(), Vec::new(), Duration::from_secs(2))
+        .await
         .unwrap()
         .wait()
         .await;

@@ -3,12 +3,22 @@ package orm
 import (
 	"context"
 	"encoding/json"
-	"fmt"
 
 	"github.com/redis/go-redis/v9"
 )
 
-// PushQueue pushes sth to a queue
+const defaultPopQueueLimit = 100
+
+var popQueueScript = redis.NewScript(`
+local res = redis.call('ZRANGEBYSCORE', KEYS[1], ARGV[1], ARGV[2], 'LIMIT', 0, tonumber(ARGV[3]))
+for i = 1, #res, 64 do
+	local last = math.min(i + 63, #res)
+	redis.call('ZREM', KEYS[1], unpack(res, i, last))
+end
+return res
+`)
+
+// PushQueue pushes sth to a queue.
 func PushQueue(key string, value any, score int64) error {
 	member, err := json.Marshal(value)
 	if err != nil {
@@ -20,7 +30,7 @@ func PushQueue(key string, value any, score int64) error {
 	}).Err()
 }
 
-// RemoveFromQueue removes sth from a queue
+// RemoveFromQueue removes sth from a queue.
 func RemoveFromQueue(key string, value any) error {
 	member, err := json.Marshal(value)
 	if err != nil {
@@ -29,32 +39,13 @@ func RemoveFromQueue(key string, value any) error {
 	return rc.ZRem(context.Background(), wrapKey(key), string(member)).Err()
 }
 
-const (
-	popQueueScript = `
-local res = redis.call('ZRANGEBYSCORE', KEYS[1], ARGV[1], ARGV[2])
-if #res > 0 then
-	redis.call('ZREM', KEYS[1], unpack(res))
-end
-return res
-`
-)
-
-// PopQueue pops sth from a queue
-func PopQueue(key string, from, to int64) ([]string, error) {
-	z, err := rc.Eval(context.Background(), popQueueScript, []string{wrapKey(key)}, from, to).Result()
-	if err != nil {
-		return nil, err
+// PopQueue atomically pops up to limit items from a queue whose score is in [from, to].
+func PopQueue(ctx context.Context, key string, from, to int64, limit int) ([]string, error) {
+	if ctx == nil {
+		ctx = context.Background()
 	}
-	if z == nil {
-		return nil, nil
+	if limit <= 0 {
+		limit = defaultPopQueueLimit
 	}
-	zs, ok := z.([]any)
-	if !ok {
-		return nil, fmt.Errorf("[PopQueue] %w, invalid result type: %T", ErrWrongType, z)
-	}
-	res := make([]string, 0, len(zs))
-	for _, z := range zs {
-		res = append(res, z.(string))
-	}
-	return res, nil
+	return popQueueScript.Run(ctx, rc, []string{wrapKey(key)}, from, to, limit).StringSlice()
 }

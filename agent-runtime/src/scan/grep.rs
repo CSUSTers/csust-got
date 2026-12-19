@@ -1,4 +1,4 @@
-use super::{BoundedText, READ_CHUNK_BYTES, TRUNCATION_MARKER};
+use super::READ_CHUNK_BYTES;
 use regex::Regex;
 use std::{
     io::{self, Read},
@@ -12,6 +12,7 @@ use std::{
 pub const GREP_MAX_SCANNED_BYTES: usize = 32 * 1024 * 1024;
 pub const GREP_MAX_ENTRIES: usize = 10_000;
 pub const GREP_MAX_ELAPSED: Duration = Duration::from_secs(2);
+pub const GREP_MAX_LINE_BYTES: usize = 64 * 1024;
 
 #[derive(Debug, Clone, Copy)]
 pub struct ScanLimits {
@@ -121,6 +122,7 @@ pub fn grep_reader_bounded<R: Read>(
 ) -> io::Result<bool> {
     let mut buffer = [0_u8; READ_CHUNK_BYTES];
     let mut line = Vec::new();
+    let mut line_overflow = false;
     let mut line_number = 1_usize;
 
     loop {
@@ -136,6 +138,7 @@ pub fn grep_reader_bounded<R: Read>(
                     display_path,
                     line_number,
                     &line,
+                    line_overflow,
                     pattern,
                     output,
                     output_limit,
@@ -143,9 +146,12 @@ pub fn grep_reader_bounded<R: Read>(
                     return Ok(true);
                 }
                 line.clear();
+                line_overflow = false;
                 line_number = line_number.saturating_add(1);
-            } else {
+            } else if line.len() < GREP_MAX_LINE_BYTES {
                 line.push(*byte);
+            } else {
+                line_overflow = true;
             }
         }
     }
@@ -155,39 +161,28 @@ pub fn grep_reader_bounded<R: Read>(
             display_path,
             line_number,
             &line,
+            line_overflow,
             pattern,
             output,
             output_limit,
         ))
 }
 
-pub fn finish_bounded_text(text: String, truncated: bool) -> BoundedText {
-    if !truncated {
-        return BoundedText {
-            text,
-            truncated: false,
-        };
-    }
-    let mut text = text;
-    if !text.ends_with(TRUNCATION_MARKER) {
-        text.push_str(TRUNCATION_MARKER);
-    }
-    BoundedText {
-        text,
-        truncated: true,
-    }
-}
-
 fn grep_line(
     display_path: &str,
     line_number: usize,
     bytes: &[u8],
+    truncated_line: bool,
     pattern: &Regex,
     output: &mut String,
     output_limit: usize,
 ) -> bool {
-    let Ok(mut line) = std::str::from_utf8(bytes) else {
-        return false;
+    let mut line = match std::str::from_utf8(bytes) {
+        Ok(line) => line,
+        Err(error) if truncated_line && error.error_len().is_none() => {
+            std::str::from_utf8(&bytes[..error.valid_up_to()]).expect("valid UTF-8 prefix")
+        }
+        Err(_) => return false,
     };
     if let Some(without_cr) = line.strip_suffix('\r') {
         line = without_cr;

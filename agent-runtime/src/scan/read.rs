@@ -25,9 +25,10 @@ pub fn read_text_bounded_cancellable<R: Read>(
     let retained_limit = output_limit.saturating_add(4);
     let mut bytes = Vec::with_capacity(retained_limit.min(READ_CHUNK_BYTES));
     let mut buffer = [0_u8; READ_CHUNK_BYTES];
+    let mut valid_prefix = 0_usize;
 
     loop {
-        let valid_prefix = valid_prefix_len(&bytes)?;
+        valid_prefix += valid_prefix_len(&bytes[valid_prefix..])?;
         if cancel.load(Ordering::Acquire) {
             return Ok(truncated_prefix(&bytes, valid_prefix, output_limit));
         }
@@ -62,7 +63,7 @@ pub fn read_text_bounded_cancellable<R: Read>(
     }
 }
 
-pub(crate) fn finish_bounded_text(text: String, truncated: bool) -> BoundedText {
+pub fn finish_bounded_text(text: String, truncated: bool) -> BoundedText {
     if !truncated {
         return BoundedText {
             text,

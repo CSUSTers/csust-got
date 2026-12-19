@@ -15,7 +15,6 @@ import (
 	tb "gopkg.in/telebot.v3"
 	"io"
 	"net/http"
-	"net/url"
 	"strconv"
 	"strings"
 )
@@ -282,7 +281,7 @@ func (t *getContextTool) InvokableRun(ctx context.Context, argsJSON string, _ ..
 		query.LimitFrom = limitFrom
 		result, err = getFilteredMessageContext(ctx, tc.Bot, tc.Message, query)
 	} else {
-		result.Messages, err = getMessageContext(ctx, tc.Bot, tc.Message, limit)
+		result.Messages, _, err = loadMessageContext(ctx, tc.Bot, tc.Message, limit)
 	}
 	if err != nil {
 		return "", fmt.Errorf("get_context: failed to get message context: %w", err)
@@ -407,10 +406,10 @@ func (t *analyzeImageTool) InvokableRun(ctx context.Context, argsJSON string, _ 
 		return "", fmt.Errorf("analyze_image: %w", err)
 	}
 
-	// Use tool-specific model if configured, otherwise fallback to chat's model
+	// Use tool-specific model if configured, otherwise fallback to effective turn model
 	modelCfg := t.modelCfg
-	if modelCfg == nil && tc.Config != nil {
-		modelCfg = tc.Config.Model
+	if modelCfg == nil {
+		modelCfg = effectiveTurnModel(tc)
 	}
 	if modelCfg == nil {
 		return "", fmt.Errorf("analyze_image: %w", errModelConfigNil)
@@ -483,24 +482,32 @@ func downloadImage(ctx context.Context, tc *TurnContext, fileID, imageURL string
 	var mimeType string
 	switch {
 	case fileID != "":
-		filePath, err := telegramFilePath(ctx, tc, fileID)
+		if tc == nil || tc.Bot == nil || tc.Bot.URL == "" || tc.Bot.Token == "" {
+			return "", fmt.Errorf("failed to get file info: %w", errTelegramBotUnavailable)
+		}
+		downloader, err := telegramPhotoDownloaders.acquire(tc.Bot)
 		if err != nil {
+			return "", fmt.Errorf("failed to get file info: %w", safeTelegramPhotoError(err, tc.Bot))
+		}
+		defer telegramPhotoDownloaders.release(downloader)
+
+		fileInfo, err := downloader.lookup(ctx, fileID)
+		if err != nil {
+			return "", fmt.Errorf("failed to get file info: %w", safeTelegramPhotoError(err, tc.Bot))
+		}
+		if err := validateTelegramFilePath(fileInfo.FilePath); err != nil {
 			return "", fmt.Errorf("failed to get file info: %w", err)
 		}
-		requestURL := strings.TrimRight(tc.Bot.URL, "/") + "/file/bot" + tc.Bot.Token + "/" + strings.TrimLeft(filePath, "/")
-		resp, err := doAgentHTTPRequest(ctx, http.MethodGet, requestURL, nil)
+		reader, err := downloader.downloadPath(ctx, fileInfo.FilePath)
 		if err != nil {
-			return "", fmt.Errorf("failed to download file: %w", err)
+			return "", fmt.Errorf("failed to download file: %w", safeTelegramPhotoError(err, tc.Bot))
 		}
-		defer func() { _ = resp.Body.Close() }()
-		if resp.StatusCode != http.StatusOK {
-			return "", fmt.Errorf("%w: %d", errBadHTTPStatus, resp.StatusCode)
-		}
-		data, err = io.ReadAll(io.LimitReader(resp.Body, 10*1024*1024)) // 10MB limit
+		defer func() { _ = reader.Close() }()
+		data, err = io.ReadAll(io.LimitReader(photoContextReader{ctx: ctx, reader: reader}, 10*1024*1024))
 		if err != nil {
-			return "", fmt.Errorf("failed to read file data: %w", err)
+			return "", fmt.Errorf("failed to read file data: %w", safeTelegramPhotoError(err, tc.Bot))
 		}
-		mimeType = stageMediaPhotoMIME // Telegram typically serves JPEG
+		mimeType = stageMediaPhotoMIME
 	case imageURL != "":
 		resp, err := fetchPublicImageURL(ctx, imageURL)
 		if err != nil {
@@ -525,81 +532,10 @@ func downloadImage(ctx context.Context, tc *TurnContext, fileID, imageURL string
 	return fmt.Sprintf("data:%s;base64,%s", mimeType, encoded), nil
 }
 
-func telegramFilePath(ctx context.Context, tc *TurnContext, fileID string) (string, error) {
-	if tc == nil || tc.Bot == nil || tc.Bot.URL == "" || tc.Bot.Token == "" {
-		return "", errTelegramBotUnavailable
-	}
-	payload, err := json.Marshal(map[string]string{agentV3FieldFileID: fileID})
-	if err != nil {
-		return "", err
-	}
-	requestURL := strings.TrimRight(tc.Bot.URL, "/") + "/bot" + tc.Bot.Token + "/getFile"
-	resp, err := doAgentHTTPRequest(ctx, http.MethodPost, requestURL, strings.NewReader(string(payload)))
-	if err != nil {
-		return "", err
-	}
-	defer func() { _ = resp.Body.Close() }()
-	if resp.StatusCode != http.StatusOK {
-		return "", telegramUnexpectedStatusError{statusCode: resp.StatusCode}
-	}
-	var result struct {
-		OK          bool   `json:"ok"`
-		Description string `json:"description"`
-		Result      struct {
-			FilePath string `json:"file_path"`
-		} `json:"result"`
-	}
-	if err := json.NewDecoder(io.LimitReader(resp.Body, 1024*1024)).Decode(&result); err != nil {
-		return "", err
-	}
-	if !result.OK || result.Result.FilePath == "" {
-		return "", telegramBadRequestError{description: result.Description}
-	}
-	return result.Result.FilePath, nil
-}
-
-type telegramUnexpectedStatusError struct {
-	statusCode int
-}
-
-func (e telegramUnexpectedStatusError) Error() string {
-	return fmt.Sprintf("telegram: unexpected status %d", e.statusCode)
-}
-
 type telegramBotUnavailableError struct{}
 
-func (telegramBotUnavailableError) Error() string {
-	return "Telegram bot is unavailable"
-}
-
-type telegramBadRequestError struct {
-	description string
-}
-
-func (e telegramBadRequestError) Error() string {
-	return "telegram: bad request: " + e.description
-}
-
-func doAgentHTTPRequest(ctx context.Context, method, requestURL string, body io.Reader) (*http.Response, error) {
-	req, err := http.NewRequestWithContext(ctx, method, requestURL, body)
-	if err != nil {
-		return nil, err
-	}
-	if body != nil {
-		req.Header.Set("Content-Type", "application/json")
-	}
-	client := http.DefaultClient
-	if config.BotConfig != nil && config.BotConfig.Proxy != "" {
-		proxyURL, err := url.Parse(config.BotConfig.Proxy)
-		if err != nil {
-			return nil, err
-		}
-		transport := &http.Transport{Proxy: http.ProxyURL(proxyURL)}
-		defer transport.CloseIdleConnections()
-		client = &http.Client{Transport: transport}
-	}
-	return client.Do(req)
-}
+func (telegramBotUnavailableError) Error() string           { return "Telegram bot is unavailable" }
+func (telegramBotUnavailableError) safeToolMessage() string { return "Telegram bot is unavailable" }
 
 func recoverableImageToolMessage(err error) (string, bool) {
 	switch {
@@ -975,7 +911,7 @@ func (t *getMessageTool) InvokableRun(ctx context.Context, argsJSON string, _ ..
 	}
 
 	// Fallback: search recent context for the message
-	contextMsgs, err := GetMessageContext(tc.Bot, tc.Message, 50)
+	contextMsgs, _, err := loadMessageContext(ctx, tc.Bot, tc.Message, 50)
 	if err != nil {
 		zap.L().Warn("get_message: failed to get context", zap.Error(err))
 		return fmt.Sprintf("Could not retrieve message %d.", args.MessageID), nil

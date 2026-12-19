@@ -9,12 +9,15 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"hash"
 	"io"
+	"net"
 	"net/url"
 	"path"
 	"regexp"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 	"unicode"
 
@@ -54,22 +57,25 @@ const (
 )
 
 var (
-	stageMediaChunkBytes          = stageMediaDefaultChunkBytes
-	stageMediaMaxBytesOverride    int64
-	loadStageMediaStoredMessage   = defaultLoadStageMediaStoredMessage
-	loadStageMediaStreamMessages  = defaultLoadStageMediaStreamMessages
-	stageMediaFilenamePattern     = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]{0,119}$`)
-	stageMediaWorkspacePathRegex  = regexp.MustCompile(`^/workspace/\.tg_media/[A-Za-z0-9._-]+$`)
-	stageMediaSafeExtPattern      = regexp.MustCompile(`^\.[a-z0-9]{1,10}$`)
-	errStageMediaInvalidFileID    = errors.New("invalid file_id")
-	errStageMediaInvalidMsgID     = errors.New("message_id must be non-negative")
-	errStageMediaInvalidFilename  = errors.New("invalid filename: must be an ASCII basename matching [A-Za-z0-9][A-Za-z0-9._-]* without path separators or '..'")
-	errStageMediaNotInChat        = errors.New("file_id is not associated with any known media message in the current chat")
-	errStageMediaTooLarge         = errors.New("media file exceeds maximum allowed size")
-	errStageMediaInvalidFilePath  = errors.New("invalid Telegram file_path")
-	errStageMediaRuntimeFailed    = errors.New("runtime staging failed")
-	errStageMediaNonceFailed      = errors.New("failed to generate staging nonce")
-	errStageMediaUnsafeTargetPath = errors.New("unsafe staging target path")
+	stageMediaChunkBytes         = stageMediaDefaultChunkBytes
+	stageMediaMaxBytesOverride   int64
+	loadStageMediaStoredMessage  = defaultLoadStageMediaStoredMessage
+	loadStageMediaStreamMessages = defaultLoadStageMediaStreamMessages
+	stageMediaFilenamePattern    = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]{0,119}$`)
+	stageMediaWorkspacePathRegex = regexp.MustCompile(`^/workspace/\.tg_media/[A-Za-z0-9._-]+$`)
+	stageMediaSafeExtPattern     = regexp.MustCompile(`^\.[a-z0-9]{1,10}$`)
+)
+
+const (
+	errStageMediaInvalidFileID    safeDomainError = "invalid file_id"
+	errStageMediaInvalidMsgID     safeDomainError = "message_id must be non-negative"
+	errStageMediaInvalidFilename  safeDomainError = "invalid filename: must be an ASCII basename matching [A-Za-z0-9][A-Za-z0-9._-]* without path separators or '..'"
+	errStageMediaNotInChat        safeDomainError = "file_id is not associated with any known media message in the current chat"
+	errStageMediaTooLarge         safeDomainError = "media file exceeds maximum allowed size"
+	errStageMediaInvalidFilePath  safeDomainError = "invalid Telegram file_path"
+	errStageMediaRuntimeFailed    safeDomainError = "runtime staging failed"
+	errStageMediaNonceFailed      safeDomainError = "failed to generate staging nonce"
+	errStageMediaUnsafeTargetPath safeDomainError = "unsafe staging target path"
 )
 
 type stageTelegramMediaTool struct{}
@@ -173,13 +179,7 @@ func (t *stageTelegramMediaTool) InvokableRun(ctx context.Context, argsJSON stri
 		return "", fmt.Errorf("%s: %w", agentV3ToolStageTelegramMedia, errStageMediaUnsafeTargetPath)
 	}
 
-	reader, err := downloader.downloadPath(ctx, fileInfo.FilePath)
-	if err != nil {
-		return "", fmt.Errorf("%s: %w", agentV3ToolStageTelegramMedia, safeTelegramMediaError(err, tc.Bot))
-	}
-	defer func() { _ = reader.Close() }()
-
-	written, digest, err := streamMediaToRuntime(ctx, tc, reader, finalPath, maxBytes)
+	written, digest, err := stageMediaStreamToRuntime(ctx, tc, downloader, fileInfo.FilePath, finalPath, maxBytes)
 	if err != nil {
 		return "", fmt.Errorf("%s: %w", agentV3ToolStageTelegramMedia, err)
 	}
@@ -503,6 +503,115 @@ func newStageMediaNonce() (string, error) {
 	return hex.EncodeToString(raw[:]), nil
 }
 
+type stageMediaSourceReader struct {
+	mu       sync.Mutex
+	ctx      context.Context
+	reader   io.Reader
+	maxBytes int64
+	written  int64
+	hasher   hash.Hash
+	tooLarge bool
+	readErr  error
+}
+
+func (r *stageMediaSourceReader) Read(p []byte) (int, error) {
+	if err := r.ctx.Err(); err != nil {
+		r.mu.Lock()
+		if r.readErr == nil {
+			r.readErr = err
+		}
+		r.mu.Unlock()
+		return 0, err
+	}
+	r.mu.Lock()
+	remaining := int64(len(p))
+	if r.maxBytes > 0 {
+		remaining = r.maxBytes - r.written + 1
+	}
+	r.mu.Unlock()
+	if remaining <= 0 {
+		r.mu.Lock()
+		r.tooLarge = true
+		r.mu.Unlock()
+		return 0, errStageMediaTooLarge
+	}
+	if int64(len(p)) > remaining {
+		p = p[:remaining]
+	}
+	n, err := r.reader.Read(p)
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if n > 0 {
+		if r.maxBytes > 0 && r.written+int64(n) > r.maxBytes {
+			r.tooLarge = true
+			return 0, errStageMediaTooLarge
+		}
+		_, _ = r.hasher.Write(p[:n])
+		r.written += int64(n)
+	}
+	if err != nil && !errors.Is(err, io.EOF) && r.readErr == nil {
+		r.readErr = err
+	}
+	return n, err
+}
+
+func (r *stageMediaSourceReader) snapshot() (written int64, sha string, tooLarge bool, readErr error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.written, hex.EncodeToString(r.hasher.Sum(nil)), r.tooLarge, r.readErr
+}
+
+func stageMediaStreamToRuntime(
+	ctx context.Context,
+	tc *TurnContext,
+	downloader *telegramPhotoDownloader,
+	filePath string,
+	finalPath string,
+	maxBytes int64,
+) (int64, string, error) {
+	reader, err := downloader.downloadPath(ctx, filePath)
+	if err != nil {
+		return 0, "", safeTelegramMediaError(err, tc.Bot)
+	}
+	uploadCtx, cancelUpload := context.WithCancel(ctx)
+	src := &stageMediaSourceReader{
+		ctx:      uploadCtx,
+		reader:   reader,
+		maxBytes: maxBytes,
+		hasher:   sha256.New(),
+	}
+	resp, writeErr := tc.RuntimeClient.WriteFileStream(uploadCtx, runtimeWriteBytesRequest{
+		runtimeCommonRequest: runtimeCommon(tc, agentV3WorkspaceRootDefault),
+		Path:                 finalPath,
+		MaxBytes:             maxBytes,
+	}, src)
+	written, expectedSHA, tooLarge, readErr := src.snapshot()
+	cancelUpload()
+	_ = reader.Close()
+
+	if writeErr == nil {
+		if resp.BytesWritten != written || resp.SHA256 != expectedSHA {
+			return 0, "", safeRuntimeMessage("staged file integrity mismatch", errStageMediaRuntimeFailed, tc.RuntimeClient)
+		}
+		return resp.BytesWritten, resp.SHA256, nil
+	}
+	if tooLarge || errors.Is(writeErr, errRuntimeWriteBytesTooLarge) {
+		return 0, "", fmt.Errorf("%w (max=%d)", errStageMediaTooLarge, maxBytes)
+	}
+	if errors.Is(writeErr, errRuntimeWriteBytesNotSupported) {
+		fallbackReader, dlErr := downloader.downloadPath(ctx, filePath)
+		if dlErr != nil {
+			return 0, "", safeTelegramMediaError(dlErr, tc.Bot)
+		}
+		defer func() { _ = fallbackReader.Close() }()
+		return streamMediaToRuntime(ctx, tc, fallbackReader, finalPath, maxBytes)
+	}
+	if readErr != nil {
+		return 0, "", safeTelegramMediaError(readErr, tc.Bot)
+	}
+	return 0, "", writeErr
+}
+
 func streamMediaToRuntime(ctx context.Context, tc *TurnContext, reader io.Reader, finalPath string, maxBytes int64) (int64, string, error) {
 	nonce, err := newStageMediaNonce()
 	if err != nil {
@@ -565,10 +674,10 @@ func streamMediaToRuntime(ctx context.Context, tc *TurnContext, reader io.Reader
 				Content:              "",
 			})
 			if writeErr != nil {
-				return 0, "", safeRuntimeMediaError(writeErr, tc.RuntimeClient)
+				return 0, "", safeRuntimeError(writeErr, errStageMediaRuntimeFailed)
 			}
 			if resp.Error != "" {
-				return 0, "", safeRuntimeMediaMessageError(resp.Error, tc.RuntimeClient)
+				return 0, "", safeRuntimeMessage(resp.Error, errStageMediaRuntimeFailed, tc.RuntimeClient)
 			}
 			return 0, hex.EncodeToString(hasher.Sum(nil)), nil
 		}
@@ -605,10 +714,10 @@ func stageMediaChunkToRuntime(ctx context.Context, tc *TurnContext, chunk []byte
 		Content:              encoded,
 	})
 	if writeErr != nil {
-		return safeRuntimeMediaError(writeErr, tc.RuntimeClient)
+		return safeRuntimeError(writeErr, errStageMediaRuntimeFailed)
 	}
 	if writeResp.Error != "" {
-		return safeRuntimeMediaMessageError(writeResp.Error, tc.RuntimeClient)
+		return safeRuntimeMessage(writeResp.Error, errStageMediaRuntimeFailed, tc.RuntimeClient)
 	}
 
 	cmd := buildStageMediaDecodeCommand(chunkPath, partPath, finalPath, isFirst, isLast)
@@ -618,10 +727,10 @@ func stageMediaChunkToRuntime(ctx context.Context, tc *TurnContext, chunk []byte
 		Timeout:              stageMediaBashTimeout,
 	})
 	if bashErr != nil {
-		return safeRuntimeMediaError(bashErr, tc.RuntimeClient)
+		return safeRuntimeError(bashErr, errStageMediaRuntimeFailed)
 	}
 	if bashResp.Error != "" {
-		return safeRuntimeMediaMessageError(bashResp.Error, tc.RuntimeClient)
+		return safeRuntimeMessage(bashResp.Error, errStageMediaRuntimeFailed, tc.RuntimeClient)
 	}
 	if bashResp.ExitCode == 0 {
 		return nil
@@ -633,7 +742,7 @@ func stageMediaChunkToRuntime(ctx context.Context, tc *TurnContext, chunk []byte
 	if detail == "" {
 		detail = "exit_code=" + strconv.Itoa(bashResp.ExitCode)
 	}
-	return safeRuntimeMediaMessageError(detail, tc.RuntimeClient)
+	return safeRuntimeMessage(detail, errStageMediaRuntimeFailed, tc.RuntimeClient)
 }
 
 func buildStageMediaDecodeCommand(chunkPath, partPath, finalPath string, isFirst, isLast bool) string {
@@ -676,7 +785,7 @@ func safeTelegramMediaError(err error, bot *tb.Bot) error {
 	return &telegramPhotoError{message: msg, cause: safe}
 }
 
-func safeRuntimeMediaError(err error, runtime *RemoteRuntimeClient) error {
+func safeRuntimeError(err error, fallback safeDomainError) error {
 	if err == nil {
 		return nil
 	}
@@ -686,22 +795,24 @@ func safeRuntimeMediaError(err error, runtime *RemoteRuntimeClient) error {
 	if errors.Is(err, context.DeadlineExceeded) {
 		return context.DeadlineExceeded
 	}
-	msg := redactMediaSecrets(err.Error(), nil, runtime)
-	if len(msg) > 256 {
-		msg = msg[:256]
+	if _, ok := errors.AsType[safeToolError](err); ok {
+		return err
 	}
-	return fmt.Errorf("%w: %s", errStageMediaRuntimeFailed, msg)
+	if _, ok := errors.AsType[net.Error](err); ok {
+		return safeDetailError{cause: fallback, msg: fallback.Error() + ": network request failed"}
+	}
+	if _, ok := errors.AsType[*url.Error](err); ok {
+		return safeDetailError{cause: fallback, msg: fallback.Error() + ": network request failed"}
+	}
+	return fallback
 }
 
-func safeRuntimeMediaMessageError(raw string, runtime *RemoteRuntimeClient) error {
-	msg := redactMediaSecrets(strings.TrimSpace(raw), nil, runtime)
-	if len(msg) > 256 {
-		msg = msg[:256]
-	}
+func safeRuntimeMessage(raw string, fallback safeDomainError, runtime *RemoteRuntimeClient) error {
+	msg := truncateRunes(redactMediaSecrets(strings.TrimSpace(raw), nil, runtime), 256)
 	if msg == "" {
-		return errStageMediaRuntimeFailed
+		return fallback
 	}
-	return fmt.Errorf("%w: %s", errStageMediaRuntimeFailed, msg)
+	return safeDetailError{cause: fallback, msg: fallback.Error() + ": " + msg}
 }
 
 func redactMediaSecrets(message string, bot *tb.Bot, runtime *RemoteRuntimeClient) string {

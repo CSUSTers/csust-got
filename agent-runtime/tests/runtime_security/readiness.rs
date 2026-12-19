@@ -12,7 +12,6 @@ use agent_runtime::{
     fetch_policy::ApprovedTarget,
     runtime_security::RuntimeFetchSecurity,
 };
-use async_trait::async_trait;
 use std::{
     net::{IpAddr, SocketAddr},
     path::PathBuf,
@@ -182,7 +181,6 @@ impl AuditSink for FixedAudit {
 
 struct NoopResolver;
 
-#[async_trait]
 impl Resolver for NoopResolver {
     async fn resolve_all(&self, _host: &str) -> Result<Vec<IpAddr>, ResolveError> {
         Err(ResolveError::Failed)
@@ -191,7 +189,6 @@ impl Resolver for NoopResolver {
 
 struct NoopConnector;
 
-#[async_trait]
 impl PinnedConnector for NoopConnector {
     async fn execute(
         &self,

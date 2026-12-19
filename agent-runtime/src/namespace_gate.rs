@@ -133,9 +133,12 @@ impl HookSlot {
 }
 
 #[cfg(test)]
+type HookSlots = Arc<Mutex<HashMap<(Operation, Phase), Arc<HookSlot>>>>;
+
+#[cfg(test)]
 #[derive(Clone, Default)]
 pub(crate) struct NamespaceUseTestHooks {
-    slots: Arc<Mutex<HashMap<(Operation, Phase), Arc<HookSlot>>>>,
+    slots: HookSlots,
 }
 
 #[cfg(test)]

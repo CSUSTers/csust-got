@@ -8,11 +8,23 @@ import (
 	"github.com/redis/go-redis/v9"
 )
 
-// GetBool gets a bool type value to a key in the redis storage.
-// This function will call WrapKey, so you needn't warp your key.
+var toggleBoolScript = redis.NewScript(`
+local raw = redis.call('GET', KEYS[1])
+local cur = 0
+if raw ~= false then
+	cur = tonumber(raw)
+	if cur == nil then
+		return redis.error_reply('ERR value is not an integer')
+	end
+end
+local nextVal = cur > 0 and '0' or '1'
+redis.call('SET', KEYS[1], nextVal)
+return tonumber(nextVal)
+`)
+
+// GetBool gets a bool type value from a key in the redis storage.
 func GetBool(key string) (bool, error) {
-	// TODO: replace ctx with real ctx
-	enable, err := rc.Get(context.TODO(), key).Int()
+	enable, err := rc.Get(context.Background(), key).Int()
 	if errors.Is(err, redis.Nil) {
 		return false, nil
 	}
@@ -20,50 +32,24 @@ func GetBool(key string) (bool, error) {
 }
 
 // WriteBool writes a bool type value to a key in the redis storage.
-// This function will call WrapKey, so you needn't warp your key.
 func WriteBool(key string, value bool, expiration time.Duration) error {
 	newI := 0
 	if value {
 		newI = 1
 	}
-	// TODO: replace ctx with real ctx
-	return rc.Set(context.TODO(), key, newI, expiration).Err()
+	return rc.Set(context.Background(), key, newI, expiration).Err()
 }
 
-// ToggleBool toggles(negative) a bool type value to a key in the redis storage.
-// This function will call WrapKey, so you needn't warp your key.
+// ToggleBool atomically toggles a bool type value in the redis storage.
 func ToggleBool(key string) error {
-	b, err := GetBool(key)
-	if err != nil {
-		return err
-	}
-	return WriteBool(key, !b, 0)
+	return toggleBoolScript.Run(context.Background(), rc, []string{key}).Err()
 }
 
-// GetTTL get key expire duration.
+// GetTTL gets key expire duration.
 func GetTTL(key string) (time.Duration, error) {
-	// TODO: replace ctx with real ctx
-	sec, err := rc.TTL(context.TODO(), key).Result()
+	sec, err := rc.TTL(context.Background(), key).Result()
 	if err != nil || sec < 0 {
 		return 0, err
 	}
 	return sec, nil
-}
-
-// IncreaseSortedSetByOne increases an item in given sorted set.
-func IncreaseSortedSetByOne(key string, member string) error {
-	// create key if not exists
-	exists, err := rc.Exists(context.Background(), key).Result()
-	if err != nil {
-		return err
-	}
-	if exists == 0 {
-		rc.ZAdd(context.Background(), key, redis.Z{
-			Score:  1,
-			Member: member,
-		})
-	} else {
-		rc.ZIncrBy(context.Background(), key, 1, member)
-	}
-	return err
 }

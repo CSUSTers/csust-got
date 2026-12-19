@@ -78,15 +78,21 @@ local function increment(id)
   return true
 end
 local function decrement(id)
-  if redis.call('HINCRBY', KEYS[3], id, -1) == 0 then
+  if redis.call('HINCRBY', KEYS[3], id, -1) <= 0 then
     redis.call('HDEL', KEYS[2], id)
     redis.call('HDEL', KEYS[3], id)
   end
 end
 local function updateHeld(id, blob)
-  local old = envelope(redis.call('HGET', KEYS[2], id))
+  if not blob then return end
+  local oldRaw = redis.call('HGET', KEYS[2], id)
+  local previous = {}
+  if oldRaw then
+    local old = envelope(oldRaw)
+    previous = old['held'] or {}
+  end
   local value, refs = envelope(blob)
-  local held, previous = {}, old['held'] or {}
+  local held = {}
   for child, _ in pairs(refs) do
     if previous[child] or increment(child) then held[child] = true end
   end
@@ -99,10 +105,13 @@ local function retain(id)
   return true
 end
 local function release(id)
-  if redis.call('HINCRBY', KEYS[3], 'root:' .. id, -1) == 0 then
-    local value = envelope(redis.call('HGET', KEYS[2], id))
-    for child, _ in pairs(value['held'] or {}) do decrement(child) end
-    redis.call('HSET', KEYS[2], id, cjson.encode({data=value['data'], refs=value['refs'], held={}}))
+  if redis.call('HINCRBY', KEYS[3], 'root:' .. id, -1) <= 0 then
+    local raw = redis.call('HGET', KEYS[2], id)
+    if raw then
+      local value = envelope(raw)
+      for child, _ in pairs(value['held'] or {}) do decrement(child) end
+      redis.call('HSET', KEYS[2], id, cjson.encode({data=value['data'], refs=value['refs'], held={}}))
+    end
     redis.call('HDEL', KEYS[3], 'root:' .. id)
   end
   decrement(id)
@@ -131,19 +140,24 @@ end
 local function renewStandalone(candidates, ttl, expand)
   local ids = {}
   for _, id in ipairs(candidates) do
-    if readState(id) then
-      ids[id] = true
-      if expand ~= false then
-        local _, refs = envelope(readState(id))
+    if expand ~= false then
+      local blob = readState(id)
+      if blob then
+        ids[id] = true
+        local _, refs = envelope(blob)
         for child, _ in pairs(refs) do ids[child] = true end
       end
+    else
+      ids[id] = true
     end
   end
   for id, _ in pairs(ids) do
-    local blob = readState(id)
-    if blob then
-      local value, refs = envelope(blob)
-      redis.call('SET', lifecyclePrefix .. id, cjson.encode({data=value['data'], refs=refs}), 'EX', ttl)
+    if redis.call('EXPIRE', lifecyclePrefix .. id, ttl) == 0 then
+      local blob = loaded[id] or redis.call('HGET', KEYS[2], id)
+      if blob then
+        local value, refs = envelope(blob)
+        redis.call('SET', lifecyclePrefix .. id, cjson.encode({data=value['data'], refs=refs}), 'EX', ttl)
+      end
     end
   end
 end
@@ -226,15 +240,23 @@ func (r *MessageReader) GetBotMessageLifecycles(chatID int64, messageIDs []int) 
 	if len(messageIDs) == 0 {
 		return states, nil
 	}
+	client, err := r.beginOp()
+	if err != nil {
+		return nil, err
+	}
+	var opErr error
+	defer func() { r.endOp(opErr) }()
 	keys := make([]string, len(messageIDs))
 	for i, id := range messageIDs {
 		keys[i] = wrapKeyWithChatMsg("message_bot_lifecycle", chatID, id)
 	}
-	values, err := r.client.MGet(r.ctx, keys...).Result()
+	values, err := client.MGet(r.ctx, keys...).Result()
 	if r.ctx.Err() != nil {
+		opErr = r.ctx.Err()
 		return nil, r.ctx.Err()
 	}
 	if err != nil {
+		opErr = err
 		return nil, err
 	}
 	missing, fields := make([]int, 0), make([]string, 0)
@@ -245,11 +267,13 @@ func (r *MessageReader) GetBotMessageLifecycles(chatID int64, messageIDs []int) 
 		}
 	}
 	if len(missing) > 0 {
-		active, err := r.client.HMGet(r.ctx, wrapKeyWithChat("message_bot_lifecycle_stream", chatID), fields...).Result()
+		active, err := client.HMGet(r.ctx, wrapKeyWithChat("message_bot_lifecycle_stream", chatID), fields...).Result()
 		if r.ctx.Err() != nil {
+			opErr = r.ctx.Err()
 			return nil, r.ctx.Err()
 		}
 		if err != nil {
+			opErr = err
 			return nil, err
 		}
 		for i, index := range missing {

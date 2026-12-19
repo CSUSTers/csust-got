@@ -72,23 +72,42 @@ pub(super) fn spawn_exec_helper_with_control(
     spec: &ExecSpec,
     control_source: std::os::fd::OwnedFd,
 ) -> Result<SpawnedExecHelper, ExecError> {
-    spawn_exec_helper_with_control_inner(
+    let spawned = spawn_exec_helper_with_control_inner(
         binary,
         spec,
         control_source,
         #[cfg(feature = "c7-test-support")]
         SpawnControls::default(),
-    )
+    )?;
+    finish_spawned_helper_blocking(spawned)
+}
+
+#[cfg(all(target_os = "linux", not(feature = "c7-test-support")))]
+pub(super) async fn spawn_exec_helper_with_control_async(
+    binary: &Path,
+    spec: &ExecSpec,
+    control_source: std::os::fd::OwnedFd,
+) -> Result<SpawnedExecHelper, ExecError> {
+    let spawned = spawn_exec_helper_with_control_inner(binary, spec, control_source)?;
+    finish_spawned_helper_async(spawned).await
 }
 
 #[cfg(all(feature = "c7-test-support", target_os = "linux"))]
-pub(super) fn spawn_exec_helper_with_control_and_controls(
+pub(super) async fn spawn_exec_helper_with_control_and_controls_async(
     binary: &Path,
     spec: &ExecSpec,
     control_source: std::os::fd::OwnedFd,
     controls: SpawnControls,
 ) -> Result<SpawnedExecHelper, ExecError> {
-    spawn_exec_helper_with_control_inner(binary, spec, control_source, controls)
+    let spawned = spawn_exec_helper_with_control_inner(binary, spec, control_source, controls)?;
+    finish_spawned_helper_async(spawned).await
+}
+
+#[cfg(target_os = "linux")]
+struct StartedExecHelper {
+    child: Child,
+    status_read: std::os::fd::OwnedFd,
+    writer: std::thread::JoinHandle<io::Result<()>>,
 }
 
 #[cfg(target_os = "linux")]
@@ -97,7 +116,7 @@ fn spawn_exec_helper_with_control_inner(
     spec: &ExecSpec,
     control_source: std::os::fd::OwnedFd,
     #[cfg(feature = "c7-test-support")] controls: SpawnControls,
-) -> Result<SpawnedExecHelper, ExecError> {
+) -> Result<StartedExecHelper, ExecError> {
     use std::os::fd::{AsRawFd as _, FromRawFd as _, OwnedFd};
 
     validate_environment(&spec.env)?;
@@ -178,7 +197,7 @@ fn spawn_exec_helper_with_control_inner(
     if let Some(marker) = controls.helper_spawn_marker {
         marker.store(true, Ordering::SeqCst);
     }
-    let mut child = match command.spawn() {
+    let child = match command.spawn() {
         Ok(child) => child,
         Err(error) => {
             drop(read_fd);
@@ -191,33 +210,78 @@ fn spawn_exec_helper_with_control_inner(
     drop(read_fd);
     drop(control_source);
     drop(status_source);
-    match writer.join() {
+    Ok(StartedExecHelper {
+        child,
+        status_read,
+        writer,
+    })
+}
+
+#[cfg(target_os = "linux")]
+fn kill_wait_spawned_helper_blocking(child: &mut Child) {
+    let _ = child.start_kill();
+    if let Some(pid) = child.id() {
+        let mut status = 0_i32;
+        loop {
+            let waited = unsafe { libc::waitpid(pid as libc::pid_t, &mut status, 0) };
+            if waited != -1 || io::Error::last_os_error().raw_os_error() != Some(libc::EINTR) {
+                return;
+            }
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn finish_spawned_helper_blocking(
+    mut started: StartedExecHelper,
+) -> Result<SpawnedExecHelper, ExecError> {
+    match started.writer.join() {
         Ok(Ok(())) => {
-            let status = ExecStartupStatusReader::from_descriptor(status_read).map_err(|_| {
-                kill_wait_spawned_helper_blocking(&mut child);
-                ExecError::new("initialize exec helper status reader")
-            })?;
-            Ok(SpawnedExecHelper { child, status })
+            let status =
+                ExecStartupStatusReader::from_descriptor(started.status_read).map_err(|_| {
+                    kill_wait_spawned_helper_blocking(&mut started.child);
+                    ExecError::new("initialize exec helper status reader")
+                })?;
+            Ok(SpawnedExecHelper {
+                child: started.child,
+                status,
+            })
         }
         Ok(Err(error)) => {
-            kill_wait_spawned_helper_blocking(&mut child);
+            kill_wait_spawned_helper_blocking(&mut started.child);
             Err(ExecError::new(format!("write exec helper config: {error}")))
         }
         Err(_) => {
-            kill_wait_spawned_helper_blocking(&mut child);
+            kill_wait_spawned_helper_blocking(&mut started.child);
             Err(ExecError::new("exec config writer panicked"))
         }
     }
 }
 
 #[cfg(target_os = "linux")]
-fn kill_wait_spawned_helper_blocking(child: &mut Child) {
-    let _ = child.start_kill();
-    loop {
-        match child.try_wait() {
-            Ok(Some(_)) => return,
-            Ok(None) => std::thread::sleep(Duration::from_millis(1)),
-            Err(_) => return,
+async fn finish_spawned_helper_async(
+    mut started: StartedExecHelper,
+) -> Result<SpawnedExecHelper, ExecError> {
+    let writer = started.writer;
+    let joined = tokio::task::spawn_blocking(move || writer.join()).await;
+    match joined {
+        Ok(Ok(Ok(()))) => match ExecStartupStatusReader::from_descriptor(started.status_read) {
+            Ok(status) => Ok(SpawnedExecHelper {
+                child: started.child,
+                status,
+            }),
+            Err(_) => {
+                let _ = started.child.kill().await;
+                Err(ExecError::new("initialize exec helper status reader"))
+            }
+        },
+        Ok(Ok(Err(error))) => {
+            let _ = started.child.kill().await;
+            Err(ExecError::new(format!("write exec helper config: {error}")))
+        }
+        Ok(Err(_)) | Err(_) => {
+            let _ = started.child.kill().await;
+            Err(ExecError::new("exec config writer panicked"))
         }
     }
 }

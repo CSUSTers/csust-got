@@ -12,10 +12,10 @@ import (
 
 	"github.com/cloudwego/eino/components/model"
 	"github.com/cloudwego/eino/components/tool"
-	"github.com/cloudwego/eino/compose"
 	"github.com/cloudwego/eino/schema"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	tb "gopkg.in/telebot.v3"
 )
 
 var errToolNodeBadFileID = fmt.Errorf("[NodeRunError] %w\n------------------------\nnode path: [tools]", errTestBadTelegramFile)
@@ -67,40 +67,35 @@ func TestCalcGuidanceLevel(t *testing.T) {
 }
 
 func TestFriendlyAgentErrorMessage(t *testing.T) {
-	t.Run("max step errors become user friendly", func(t *testing.T) {
-		msg := friendlyAgentErrorMessage(fmt.Errorf("[GraphRunError] %w", compose.ErrExceedMaxSteps))
-		assert.Contains(t, msg, "步骤上限")
-	})
-
 	t.Run("known image tool errors keep the allowlisted message", func(t *testing.T) {
 		msg := friendlyAgentErrorMessage(errToolNodeBadFileID)
 		assert.Contains(t, msg, "Telegram 图片不可用")
 	})
 
-	t.Run("tool errors do not expose internal details", func(t *testing.T) {
+	t.Run("non-recoverable errors fall back to configured error message without leaking details", func(t *testing.T) {
 		secret := "Bearer secret-token"
-		internalURL := "http://redis.internal:6379/runtime"
-		windowsPath := `C:\\agent\\secrets\\config.yaml`
-		unixPath := "/var/lib/redis/dump.rdb"
-		err := fmt.Errorf("%w: [NodeRunError] tool failed: %s %s %s %s\n------------------------\nnode path: [tools]\nstack detail", errAgentFailureUnderTest, secret, internalURL, windowsPath, unixPath)
+		err := fmt.Errorf("%w: generation failed: %s\nstack detail", errAgentFailureUnderTest, secret)
 
-		msg := friendlyAgentErrorMessage(err)
-
-		assert.Contains(t, msg, "工具调用阶段")
-		for _, sensitive := range []string{secret, internalURL, windowsPath, unixPath, "stack detail"} {
-			assert.NotContains(t, msg, sensitive)
-		}
+		assert.Empty(t, friendlyAgentErrorMessage(err))
 	})
 
-	t.Run("answer errors do not expose internal details", func(t *testing.T) {
-		secret := "Bearer secret-token"
-		err := fmt.Errorf("%w: [GraphRunError] generation failed: %s\n------------------------\nstack detail", errAgentFailureUnderTest, secret)
+	t.Run("sendAgentErrorMessage uses configured error message and edits placeholder", func(t *testing.T) {
+		setupDeliveryConfig(t)
+		d := newDeliveryTelegram(t)
+		chat := &tb.Chat{ID: 100}
+		placeholder := &tb.Message{ID: 7, Chat: chat}
+		tc := &TurnContext{Bot: d.bot, ChatID: chat.ID}
+		tc.SetProgressMsg(placeholder)
+		tbCtx := d.bot.NewContext(tb.Update{Message: &tb.Message{ID: 1, Chat: chat}})
+		cfg := &config.AgentConfig{ErrorMessage: "自定义错误提示"}
 
-		msg := friendlyAgentErrorMessage(err)
-
-		assert.Contains(t, msg, "回答生成阶段")
-		assert.NotContains(t, msg, secret)
-		assert.NotContains(t, msg, "stack detail")
+		require.NoError(t, sendAgentErrorMessage(tbCtx, tc, cfg, errAgentFailureUnderTest))
+		assert.Nil(t, tc.GetProgressMsg())
+		assert.True(t, tc.finalized.Load())
+		calls := d.finalCalls()
+		require.Len(t, calls, 1)
+		assert.Equal(t, "editMessageText", calls[0].method)
+		assert.Equal(t, "自定义错误提示", calls[0].payload["text"])
 	})
 }
 

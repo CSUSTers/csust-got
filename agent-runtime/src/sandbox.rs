@@ -139,12 +139,12 @@ fn close_inherited_fds_with_loop<S: CloseRangeSyscalls>(
         if retained.binary_search(&fd).is_ok() {
             continue;
         }
-        if let Err(error) = syscalls.close(fd) {
-            if error.raw_os_error() != Some(libc::EBADF) {
-                return Err(anyhow::anyhow!(
-                    "close inherited file descriptor {fd}: {error}"
-                ));
-            }
+        if let Err(error) = syscalls.close(fd)
+            && error.raw_os_error() != Some(libc::EBADF)
+        {
+            return Err(anyhow::anyhow!(
+                "close inherited file descriptor {fd}: {error}"
+            ));
         }
     }
     Ok(())
@@ -242,9 +242,31 @@ fn untrusted_seccomp_rules() -> anyhow::Result<BTreeMap<i64, Vec<seccompiler::Se
     })
     .collect::<anyhow::Result<Vec<_>>>()?;
 
+    let nonpositive_pid_rules = |arg: u8| -> anyhow::Result<Vec<SeccompRule>> {
+        Ok(vec![
+            SeccompRule::new(vec![SeccompCondition::new(
+                arg,
+                SeccompCmpArgLen::Dword,
+                SeccompCmpOp::Eq,
+                0,
+            )?])?,
+            SeccompRule::new(vec![SeccompCondition::new(
+                arg,
+                SeccompCmpArgLen::Dword,
+                SeccompCmpOp::Ge,
+                0x8000_0000,
+            )?])?,
+        ])
+    };
+    let kill_rules = nonpositive_pid_rules(0)?;
+    let mut tgkill_rules = nonpositive_pid_rules(0)?;
+    tgkill_rules.extend(nonpositive_pid_rules(1)?);
+
     let mut rules = BTreeMap::new();
-    insert_syscall(&mut rules, libc::SYS_socket as i64, vec![socket_rule]);
-    insert_syscall(&mut rules, libc::SYS_clone as i64, clone_rules);
+    insert_syscall(&mut rules, libc::SYS_socket, vec![socket_rule]);
+    insert_syscall(&mut rules, libc::SYS_clone, clone_rules);
+    insert_syscall(&mut rules, libc::SYS_kill, kill_rules);
+    insert_syscall(&mut rules, libc::SYS_tgkill, tgkill_rules);
     for syscall in [
         libc::SYS_setsid,
         libc::SYS_setpgid,
@@ -253,6 +275,8 @@ fn untrusted_seccomp_rules() -> anyhow::Result<BTreeMap<i64, Vec<seccompiler::Se
         libc::SYS_io_uring_setup,
         libc::SYS_bpf,
         libc::SYS_pidfd_getfd,
+        libc::SYS_pidfd_send_signal,
+        libc::SYS_tkill,
     ] {
         insert_syscall(&mut rules, syscall, Vec::new());
     }
@@ -369,6 +393,9 @@ mod tests {
         for syscall in [
             libc::SYS_socket,
             libc::SYS_clone,
+            libc::SYS_kill,
+            libc::SYS_tgkill,
+            libc::SYS_tkill,
             libc::SYS_setsid,
             libc::SYS_setpgid,
             libc::SYS_unshare,
@@ -376,6 +403,7 @@ mod tests {
             libc::SYS_io_uring_setup,
             libc::SYS_bpf,
             libc::SYS_pidfd_getfd,
+            libc::SYS_pidfd_send_signal,
         ] {
             assert!(rules.contains_key(&syscall));
             #[cfg(target_arch = "x86_64")]
@@ -383,6 +411,10 @@ mod tests {
         }
         assert_eq!(rules[&libc::SYS_socket].len(), 1);
         assert_eq!(rules[&libc::SYS_clone].len(), 8);
+        assert_eq!(rules[&libc::SYS_kill].len(), 2);
+        assert_eq!(rules[&libc::SYS_tgkill].len(), 4);
+        assert!(rules[&libc::SYS_tkill].is_empty());
+        assert!(rules[&libc::SYS_pidfd_send_signal].is_empty());
         assert!(!rules.contains_key(&libc::SYS_ptrace));
         assert!(!rules.contains_key(&libc::SYS_process_vm_readv));
         assert!(!rules.contains_key(&libc::SYS_process_vm_writev));

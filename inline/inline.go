@@ -25,11 +25,7 @@ func handler() func(ctx tb.Context) error {
 
 		buf := bytes.NewBufferString("")
 		translatedBuf := bytes.NewBufferString("")
-		translated, err := writeAll(buf, translatedBuf, exs)
-		if err != nil {
-			log.Error("write all error", zap.Error(err))
-			return err
-		}
+		translated := writeAll(buf, translatedBuf, exs)
 
 		reText := buf.String()
 
@@ -44,8 +40,7 @@ func handler() func(ctx tb.Context) error {
 			log.Debug("translated text", zap.String("origin", text), zap.String("translated", translatedText))
 			results = append(results, newArticleResult("发送（中文翻译）", translatedText))
 		}
-		err = ctx.Answer(&tb.QueryResponse{Results: results})
-		if err != nil {
+		if err := ctx.Answer(&tb.QueryResponse{Results: results}); err != nil {
 			log.Error("inline mode answer error", zap.Error(err))
 		}
 		return nil
@@ -63,7 +58,7 @@ func newArticleResult(title, text string) *tb.ArticleResult {
 	}
 }
 
-func writeAll(buf, translatedBuf *bytes.Buffer, exs []*urlx.Extra) (bool, error) {
+func writeAll(buf, translatedBuf *bytes.Buffer, exs []*urlx.Extra) bool {
 	translated := false
 	for _, e := range exs {
 		if e.Type != urlx.TypeUrl {
@@ -71,13 +66,20 @@ func writeAll(buf, translatedBuf *bytes.Buffer, exs []*urlx.Extra) (bool, error)
 			translatedBuf.WriteString(e.Text)
 			continue
 		}
+		bufStart := buf.Len()
+		translatedStart := translatedBuf.Len()
 		ok, err := writeUrl(buf, translatedBuf, e)
 		if err != nil {
-			return false, err
+			log.Warn("inline process url failed, keeping original", zap.String("url", e.Text), zap.Error(err))
+			buf.Truncate(bufStart)
+			translatedBuf.Truncate(translatedStart)
+			buf.WriteString(e.Text)
+			translatedBuf.WriteString(e.Text)
+			continue
 		}
 		translated = translated || ok
 	}
-	return translated, nil
+	return translated
 }
 
 func writeUrl(buf, translatedBuf *bytes.Buffer, e *urlx.Extra) (bool, error) {

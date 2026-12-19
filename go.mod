@@ -14,7 +14,6 @@ require (
 	github.com/meilisearch/meilisearch-go v0.36.3
 	github.com/redis/go-redis/v9 v9.24.1
 	github.com/samber/lo v1.53.0
-	github.com/sashabaranov/go-openai v1.44.0
 	github.com/spf13/viper v1.21.0
 	github.com/stretchr/testify v1.12.1
 	github.com/u2takey/ffmpeg-go v0.5.0

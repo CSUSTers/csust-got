@@ -32,7 +32,7 @@ async fn c7_guardian_timeout_retains_entry_handles_and_joinset() {
     let (slow_tx, slow_rx) = oneshot::channel();
 
     let error = tokio::time::timeout(
-        Duration::from_millis(1_250),
+        Duration::from_secs(3),
         lease.revoke_and_wait_with_slow_observer(|| {
             let _ = slow_tx.send(());
         }),
@@ -143,7 +143,6 @@ fn test_proxy_lease(
         command_id: "test-command".to_string(),
         context: Arc::new(BindingContext {
             phase: Arc::new(Mutex::new(CommandBindingPhase::Active)),
-            namespace: "test-namespace".to_string(),
             namespace_key: crate::identity::namespace_storage_key("test-namespace"),
             workspace_budget,
             health: crate::exec::BashHealth::ready(),

@@ -1,5 +1,6 @@
 use super::*;
 use serde::{Deserialize, Serialize};
+use std::{borrow::Cow, io::IoSlice};
 use tokio::io::{AsyncRead, AsyncReadExt as _, AsyncWrite, AsyncWriteExt as _};
 
 const FRAME_HEADER_BYTES: usize = 5;
@@ -16,8 +17,8 @@ pub async fn write_client_frame<W: AsyncWrite + Unpin>(
             metadata(CLIENT_REQUEST, value)?
         }
         ClientFrame::BodyChunk(bytes) => (CLIENT_BODY_CHUNK, body(bytes)?),
-        ClientFrame::BodyEnd => (CLIENT_BODY_END, Vec::new()),
-        ClientFrame::Cancel => (CLIENT_CANCEL, Vec::new()),
+        ClientFrame::BodyEnd => (CLIENT_BODY_END, Cow::Borrowed(&[][..])),
+        ClientFrame::Cancel => (CLIENT_CANCEL, Cow::Borrowed(&[][..])),
         ClientFrame::Probe(value) => metadata(CLIENT_PROBE, value)?,
     };
     write_raw(writer, kind, &payload).await
@@ -29,8 +30,8 @@ pub async fn write_broker_frame<W: AsyncWrite + Unpin>(
 ) -> Result<(), ProtocolError> {
     let (kind, payload) = match frame {
         BrokerFrame::Hello(value) => metadata(BROKER_HELLO, value)?,
-        BrokerFrame::Authenticated => (BROKER_AUTHENTICATED, Vec::new()),
-        BrokerFrame::Continue => (BROKER_CONTINUE, Vec::new()),
+        BrokerFrame::Authenticated => (BROKER_AUTHENTICATED, Cow::Borrowed(&[][..])),
+        BrokerFrame::Continue => (BROKER_CONTINUE, Cow::Borrowed(&[][..])),
         BrokerFrame::ResponseHead(value) => {
             validate_headers(&value.headers)?;
             metadata(BROKER_RESPONSE_HEAD, value)?
@@ -97,8 +98,8 @@ pub async fn write_local_client_frame<W: AsyncWrite + Unpin>(
 ) -> Result<(), ProtocolError> {
     let (kind, payload) = match frame {
         LocalClientFrame::BodyChunk(bytes) => (LOCAL_BODY_CHUNK, body(bytes)?),
-        LocalClientFrame::BodyEnd => (LOCAL_BODY_END, Vec::new()),
-        LocalClientFrame::Cancel => (LOCAL_CANCEL, Vec::new()),
+        LocalClientFrame::BodyEnd => (LOCAL_BODY_END, Cow::Borrowed(&[][..])),
+        LocalClientFrame::Cancel => (LOCAL_CANCEL, Cow::Borrowed(&[][..])),
     };
     write_raw(writer, kind, &payload).await
 }
@@ -120,7 +121,7 @@ pub async fn write_local_runtime_frame<W: AsyncWrite + Unpin>(
     frame: &LocalRuntimeFrame,
 ) -> Result<(), ProtocolError> {
     let (kind, payload) = match frame {
-        LocalRuntimeFrame::Continue => (LOCAL_CONTINUE, Vec::new()),
+        LocalRuntimeFrame::Continue => (LOCAL_CONTINUE, Cow::Borrowed(&[][..])),
         LocalRuntimeFrame::ResponseHead(value) => {
             validate_headers(&value.headers)?;
             metadata(LOCAL_RESPONSE_HEAD, value)?
@@ -167,7 +168,7 @@ fn decode_versioned<T: for<'de> Deserialize<'de> + Versioned>(
     Ok(value)
 }
 
-fn metadata<T: Serialize>(kind: u8, value: &T) -> Result<(u8, Vec<u8>), ProtocolError> {
+fn metadata<'a, T: Serialize>(kind: u8, value: &T) -> Result<(u8, Cow<'a, [u8]>), ProtocolError> {
     let payload = serde_json::to_vec(value).map_err(|_| ProtocolError::MalformedMetadata)?;
     if payload.len() > MAX_METADATA_BYTES {
         return Err(ProtocolError::MetadataTooLarge {
@@ -175,17 +176,17 @@ fn metadata<T: Serialize>(kind: u8, value: &T) -> Result<(u8, Vec<u8>), Protocol
             limit: MAX_METADATA_BYTES,
         });
     }
-    Ok((kind, payload))
+    Ok((kind, Cow::Owned(payload)))
 }
 
-fn body(bytes: &Bytes) -> Result<Vec<u8>, ProtocolError> {
+fn body(bytes: &Bytes) -> Result<Cow<'_, [u8]>, ProtocolError> {
     if bytes.len() > MAX_BODY_FRAME_BYTES {
         return Err(ProtocolError::FrameTooLarge {
             size: bytes.len(),
             limit: MAX_BODY_FRAME_BYTES,
         });
     }
-    Ok(bytes.to_vec())
+    Ok(Cow::Borrowed(bytes.as_ref()))
 }
 
 fn validate_headers(headers: &[(String, String)]) -> Result<(), ProtocolError> {
@@ -227,11 +228,35 @@ async fn write_raw<W: AsyncWrite + Unpin>(
     kind: u8,
     payload: &[u8],
 ) -> Result<(), ProtocolError> {
-    writer.write_all(&[kind]).await?;
-    writer
-        .write_all(&(payload.len() as u32).to_be_bytes())
-        .await?;
-    writer.write_all(payload).await?;
+    let mut header = [0_u8; FRAME_HEADER_BYTES];
+    header[0] = kind;
+    header[1..].copy_from_slice(&(payload.len() as u32).to_be_bytes());
+    if payload.is_empty() {
+        writer.write_all(&header).await?;
+        return Ok(());
+    }
+    let mut header_offset = 0;
+    let mut payload_offset = 0;
+    while header_offset < header.len() {
+        let bufs = [
+            IoSlice::new(&header[header_offset..]),
+            IoSlice::new(&payload[payload_offset..]),
+        ];
+        let written = writer.write_vectored(&bufs).await?;
+        if written == 0 {
+            return Err(io::Error::from(io::ErrorKind::WriteZero).into());
+        }
+        let header_rem = header.len() - header_offset;
+        if written < header_rem {
+            header_offset += written;
+        } else {
+            header_offset = header.len();
+            payload_offset += written - header_rem;
+        }
+    }
+    if payload_offset < payload.len() {
+        writer.write_all(&payload[payload_offset..]).await?;
+    }
     Ok(())
 }
 

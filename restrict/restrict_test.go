@@ -116,7 +116,8 @@ func TestCheckLimitConcurrentAccess(t *testing.T) {
 	t.Cleanup(func() {
 		config.BotConfig = origConfig
 		limitMu.Lock()
-		limitMap = make(map[string]*rate.Limiter, 16)
+		limitMap = make(map[string]*rateEntry, 16)
+		lastEvict = time.Time{}
 		limitMu.Unlock()
 	})
 
@@ -141,4 +142,42 @@ func TestCheckLimitConcurrentAccess(t *testing.T) {
 		}()
 	}
 	wg.Wait()
+}
+
+func TestCheckLimitChargesFirstMessageAndEvictsStaleEntries(t *testing.T) {
+	origConfig := config.BotConfig
+	t.Cleanup(func() {
+		config.BotConfig = origConfig
+		limitMu.Lock()
+		limitMap = make(map[string]*rateEntry, 16)
+		lastEvict = time.Time{}
+		limitMu.Unlock()
+	})
+
+	config.BotConfig = config.NewBotConfig()
+	config.BotConfig.RateLimitConfig.Limit = 0.001
+	config.BotConfig.RateLimitConfig.MaxToken = 1
+	config.BotConfig.RateLimitConfig.Cost = 1
+	config.BotConfig.RateLimitConfig.ExpireTime = time.Minute
+
+	now := time.Now()
+	limitMu.Lock()
+	limitMap["stale:1"] = &rateEntry{limiter: rate.NewLimiter(1, 1), lastSeen: now.Add(-time.Hour)}
+	lastEvict = now.Add(-time.Hour)
+	limitMu.Unlock()
+
+	msg := &Message{
+		Chat:     &Chat{ID: 100},
+		Sender:   &User{ID: 200},
+		Unixtime: now.Unix(),
+	}
+	require.True(t, CheckLimit(msg))
+
+	limitMu.Lock()
+	_, staleExists := limitMap["stale:1"]
+	entry := limitMap["100:200"]
+	limitMu.Unlock()
+	require.False(t, staleExists)
+	require.NotNil(t, entry)
+	require.False(t, checkRate(msg, entry.limiter))
 }

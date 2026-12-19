@@ -1,24 +1,80 @@
 #[cfg(test)]
 use std::path::Path;
-use std::{io, path::PathBuf, sync::Arc};
-
-use tokio::{
-    fs,
-    io::{AsyncWrite, AsyncWriteExt},
-    sync::Mutex,
+use std::{
+    fs::{File, OpenOptions, create_dir_all},
+    io::{self, Write as _},
+    path::PathBuf,
+    sync::{Arc, Mutex},
 };
+
+#[cfg(test)]
+use tokio::io::{AsyncWrite, AsyncWriteExt};
 
 #[derive(Clone)]
 pub struct JsonlTraceSink {
-    path: Arc<PathBuf>,
-    lock: Arc<Mutex<()>>,
+    inner: Arc<TraceSinkInner>,
+}
+
+struct TraceSinkInner {
+    path: PathBuf,
+    file: Mutex<Option<CachedTraceFile>>,
+}
+
+struct CachedTraceFile {
+    file: File,
+    #[cfg(unix)]
+    dev: u64,
+    #[cfg(unix)]
+    ino: u64,
+}
+
+impl CachedTraceFile {
+    fn open(path: &PathBuf) -> io::Result<Self> {
+        if let Some(parent) = path.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            create_dir_all(parent)?;
+        }
+        let file = OpenOptions::new().create(true).append(true).open(path)?;
+        #[cfg(unix)]
+        let (dev, ino) = {
+            use std::os::unix::fs::MetadataExt as _;
+            let meta = file.metadata()?;
+            (meta.dev(), meta.ino())
+        };
+        Ok(Self {
+            file,
+            #[cfg(unix)]
+            dev,
+            #[cfg(unix)]
+            ino,
+        })
+    }
+
+    fn matches_path(&self, path: &PathBuf) -> bool {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt as _;
+            match std::fs::metadata(path) {
+                Ok(meta) => meta.dev() == self.dev && meta.ino() == self.ino,
+                Err(_) => false,
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = path;
+            true
+        }
+    }
 }
 
 impl JsonlTraceSink {
     pub fn new(path: PathBuf) -> Self {
         Self {
-            path: Arc::new(path),
-            lock: Arc::new(Mutex::new(())),
+            inner: Arc::new(TraceSinkInner {
+                path,
+                file: Mutex::new(None),
+            }),
         }
     }
 
@@ -30,25 +86,37 @@ impl JsonlTraceSink {
             ));
         }
 
-        let _guard = self.lock.lock().await;
-        if let Some(parent) = self.path.parent() {
-            fs::create_dir_all(parent).await?;
-        }
-        let mut file = fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(self.path.as_path())
-            .await?;
-        #[cfg(test)]
-        return append_runtime_trace_record_with_writer(&mut file, &payload_with_newline, None)
-            .await;
-        #[cfg(not(test))]
-        append_runtime_trace_record_with_writer(&mut file, &payload_with_newline).await
+        let inner = Arc::clone(&self.inner);
+        tokio::task::spawn_blocking(move || {
+            let mut guard = inner
+                .file
+                .lock()
+                .map_err(|_| io::Error::other("trace sink lock poisoned"))?;
+            let needs_reopen = match guard.as_ref() {
+                Some(cached) => !cached.matches_path(&inner.path),
+                None => true,
+            };
+            if needs_reopen {
+                *guard = Some(CachedTraceFile::open(&inner.path)?);
+            }
+            let cached = guard.as_mut().expect("trace file initialized");
+            if let Err(error) = cached
+                .file
+                .write_all(&payload_with_newline)
+                .and_then(|()| cached.file.flush())
+            {
+                *guard = None;
+                return Err(error);
+            }
+            Ok(())
+        })
+        .await
+        .map_err(io::Error::other)?
     }
 
     #[cfg(test)]
     pub(crate) fn path(&self) -> &Path {
-        self.path.as_path()
+        self.inner.path.as_path()
     }
 }
 
@@ -86,13 +154,14 @@ impl TraceWriteCheckpoint {
     }
 }
 
+#[cfg(test)]
 async fn append_runtime_trace_record_with_writer<W: AsyncWrite + Unpin>(
     writer: &mut W,
     payload_with_newline: &[u8],
-    #[cfg(test)] checkpoint: Option<&TraceWriteCheckpoint>,
+    checkpoint: Option<&TraceWriteCheckpoint>,
 ) -> io::Result<()> {
     writer.write_all(payload_with_newline).await?;
-    #[cfg(test)]
+    writer.flush().await?;
     if let Some(checkpoint) = checkpoint {
         checkpoint.after_record().await;
     }
@@ -108,7 +177,7 @@ mod tests {
         task::{Context, Poll},
         time::Duration,
     };
-    use tokio::time::timeout;
+    use tokio::{fs, time::timeout};
 
     #[derive(Clone)]
     struct BarrierTraceWriter {

@@ -13,9 +13,6 @@ var Patt = UrlPatt
 // UrlPatt matches all URLs
 var UrlPatt = regexp.MustCompile(fmt.Sprintf(regexTempl, TLDRegex))
 
-// UrlPattAscii matches URLs with ascii TLD
-var UrlPattAscii = regexp.MustCompile(fmt.Sprintf(regexTempl, TLDAsciiRegex))
-
 // SubmatchGroupString get group from regex matches indexes
 func SubmatchGroupString(s string, matchIndexes []int, groupIdx int) string {
 	if groupIdx < 0 || groupIdx >= len(matchIndexes)/2 {

@@ -1,11 +1,11 @@
-#[cfg(unix)]
+#[cfg(target_os = "linux")]
 mod body;
 #[cfg(all(feature = "c7-test-support", target_os = "linux"))]
 pub mod c7_test_support;
 mod client;
 mod expression;
 mod parser;
-#[cfg(unix)]
+#[cfg(target_os = "linux")]
 mod workspace_io;
 
 use http::{HeaderName, HeaderValue, Method};

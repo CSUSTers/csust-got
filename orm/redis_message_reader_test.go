@@ -51,16 +51,23 @@ func TestMessageReaderBatchReusesOperationConnection(t *testing.T) {
 	}
 	reader.Close()
 	reader.Close()
-	require.EqualValues(t, 2, dials.Load(), "one shared connection plus one operation connection, not one per round/ID")
-	require.EqualValues(t, 1, closes.Load(), "operation connection is synchronously closed")
-	require.EqualValues(t, 6, mgets.Load())
+	reader2 := NewMessageReader(t.Context())
+	messages, err := reader2.GetMessages(-100, []int{10})
+	require.NoError(t, err)
+	require.Equal(t, 10, messages[10].ID)
+	reader2.Close()
+	require.EqualValues(t, 2, dials.Load(), "one shared connection plus one pooled reader connection reused across readers")
+	require.EqualValues(t, 0, closes.Load(), "healthy pooled reader connection stays open for reuse")
+	require.NoError(t, closeSharedMessageReaderClient())
+	require.EqualValues(t, 1, closes.Load(), "closing shared pool closes pooled connection")
+	require.EqualValues(t, 7, mgets.Load())
 	require.Zero(t, gets.Load())
 	require.NoError(t, client.Ping(t.Context()).Err())
 	require.EqualValues(t, 2, dials.Load(), "shared Ping reuses the untouched connection")
 	require.Equal(t, 20*time.Second, client.Options().ReadTimeout)
 	require.Equal(t, 3, client.Options().PoolSize)
 	require.False(t, client.Options().ContextTimeoutEnabled)
-	t.Logf("six batches: private dials=%d, closed=%d, MGET=%d, GET=%d; shared Ping reused", dials.Load()-1, closes.Load(), mgets.Load(), gets.Load())
+	t.Logf("seven batches across two readers: private dials=%d, closed=%d, MGET=%d, GET=%d; shared Ping reused", dials.Load()-1, closes.Load(), mgets.Load(), gets.Load())
 }
 
 func TestMessageReaderBlockedBatchCancellationWaitsForCleanup(t *testing.T) {
@@ -195,7 +202,11 @@ func setupMessageReaderRedis(t *testing.T, closeStarted chan struct{}, cleanupRe
 	})
 	rc, config.BotConfig = client, config.NewBotConfig()
 	log.InitLogger()
-	t.Cleanup(func() { _ = client.Close(); rc, config.BotConfig = originalClient, originalConfig })
+	t.Cleanup(func() {
+		_ = closeSharedMessageReaderClient()
+		_ = client.Close()
+		rc, config.BotConfig = originalClient, originalConfig
+	})
 	return mini, client, dials, closes
 }
 

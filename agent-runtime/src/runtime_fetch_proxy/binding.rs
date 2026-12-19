@@ -49,9 +49,9 @@ impl RuntimeFetchProxy {
         #[cfg(not(target_os = "linux"))]
         {
             let _ = (namespace, run_id, command_id, effective_timeout, health);
-            return Ok(CommandBindingLease {
+            Ok(CommandBindingLease {
                 lifecycle: CommandLifecycleLease::from_entry(None),
-            });
+            })
         }
         #[cfg(target_os = "linux")]
         {
@@ -76,7 +76,6 @@ impl RuntimeFetchProxy {
             };
             let context = Arc::new(BindingContext {
                 phase: Arc::new(Mutex::new(CommandBindingPhase::Active)),
-                namespace: namespace.to_string(),
                 namespace_key: namespace_storage_key(namespace),
                 workspace_budget: self.inner.workspace_budget.clone(),
                 health,

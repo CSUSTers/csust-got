@@ -18,7 +18,6 @@ sentence_delimiters:
 url: "" # optional, leave empty to use telegram official api
 token: ""
 proxy: "" # [http:// | socks5://] host:port
-listen: ":7777"
 skip_duration: 0 # skip expired message, duration in seconds, set to 0 to disable [int]
 log_file_dir: "logs"
 log: # got.log / got_err.log 按大小与天数轮转 (见 docs/observability.md)
@@ -50,7 +49,6 @@ redis:
 # message config
 message:
   restrict_bot: "好 的， 我 杀 我 自 己。"
-  fake_ban_in_cd: ""
   hitokoto_not_found: "过去那些零碎的细语并不构成这个世界: 对于你而言，该看，该想，该体会身边那些微小事物的律动。忘了这些话吧。忘了这个功能吧——只今它已然不能给予你更多。而你的未来属于新的旅途: 去欲望、去收获、去爱、去恨。去做只属于你自己的选择，写下只有你深谙个中滋味的诗篇。我们的生命以后可能还会交织之时，但如今，再见辣。"
   no_sleep: "睡你麻痹起来嗨!"
   boot_failed: "我不愿面对这苦涩的一天……:("
@@ -191,6 +189,8 @@ agents:
       retry_interval: 1 # 单位：秒
       request_timeout: "0s" # 单次 HTTP 请求总超时，默认 0 不限制；流式请求通常只需 stream_idle_timeout
       stream_idle_timeout: "60s" # 流式响应连续无新 chunk 的看门狗，默认 60s，"0s" 关闭 (见 docs/agent_loop.md)
+      features:
+        image: true
     message_context: 6 # reply msg上下文数量
     # session 缺省 save_context=true/load_context=false；群记忆和聊天历史存储独立配置。
     # 全局 session 启用且可用时，实际 reply 分支强制 true/true；带 ReplyTo 的 command/regex 仍使用下列开关。
@@ -292,10 +292,8 @@ agents:
 
 # meili search
 meili:
-  enabled: false
   address: "http://127.0.0.1:7070"
   api_key: ""
-  index_prefix: "csust-got-"
 
 # 游戏语音api
 get_voice:

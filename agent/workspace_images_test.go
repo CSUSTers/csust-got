@@ -437,3 +437,30 @@ func TestAnalyzeImageToolWorkspaceMultiImageAndLimits(t *testing.T) {
 		assert.Contains(t, msg, "路径不合法")
 	})
 }
+
+func TestReadWorkspaceImageUsesReadBytesAndSingleLegacyProbe(t *testing.T) {
+	img := makeTestPNG(t, 16, 16, color.RGBA{R: 12, G: 34, B: 56, A: 255})
+
+	t.Run("uses /v1/read_bytes without bash when supported", func(t *testing.T) {
+		rt := newFakeWorkspaceRuntimeServer(t, map[string][]byte{"/workspace/pic.png": img}, 12000)
+		rt.enableReadBytes = true
+		tc := &TurnContext{ChatID: -1004, RuntimeClient: rt.client("rt-tok")}
+
+		got, err := readWorkspaceImageFromRuntime(t.Context(), tc, "/workspace/pic.png", analyzeImageMaxSingleBytes)
+		require.NoError(t, err)
+		assert.Equal(t, img, got.Data)
+		assert.Equal(t, "image/png", got.MIME)
+		assert.Equal(t, 1, rt.readBytesCalls)
+		assert.Zero(t, rt.bashCalls)
+	})
+
+	t.Run("legacy 404 fallback probes file only once", func(t *testing.T) {
+		rt := newFakeWorkspaceRuntimeServer(t, map[string][]byte{"/workspace/pic.png": img}, 12000)
+		tc := &TurnContext{ChatID: -1004, RuntimeClient: rt.client("rt-tok")}
+
+		got, err := readWorkspaceImageFromRuntime(t.Context(), tc, "/workspace/pic.png", analyzeImageMaxSingleBytes)
+		require.NoError(t, err)
+		assert.Equal(t, img, got.Data)
+		assert.Equal(t, 1, rt.probeCount["/workspace/pic.png"])
+	})
+}

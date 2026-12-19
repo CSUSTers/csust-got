@@ -5,6 +5,9 @@ on:
     types:
       - published
 
+permissions:
+  contents: read
+
 jobs:
   lint:
     name: Lint
@@ -18,16 +21,21 @@ jobs:
     name: Build and Push
     needs: [lint, test]
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
     steps:
       - name: Get source
         uses: actions/checkout@v7
 
       - name: Sanitize tag name for Docker tag
         id: sanitize
+        env:
+          REF_NAME: ${{ github.ref_name }}
         run: |
-          # Replace / with - in tag name to make it valid for Docker tags
-          SANITIZED_TAG=$(echo "${{ github.ref_name }}" | sed 's/\//-/g')
-          echo "tag_name=$SANITIZED_TAG" >> $GITHUB_OUTPUT
+          # Replace invalid Docker tag characters (including /) with -
+          SANITIZED_TAG=$(printf '%s' "$REF_NAME" | sed 's/[^A-Za-z0-9._-]/-/g')
+          printf 'tag_name=%s\n' "$SANITIZED_TAG" >> "$GITHUB_OUTPUT"
 
       - name: Build
         id: build-image

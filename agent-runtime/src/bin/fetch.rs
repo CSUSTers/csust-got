@@ -1,5 +1,5 @@
-#[cfg(unix)]
-#[tokio::main]
+#[cfg(target_os = "linux")]
+#[tokio::main(flavor = "current_thread")]
 async fn main() {
     use agent_runtime::fetch_cli::{FetchCli, FetchExit, run_fetch};
 
@@ -29,8 +29,8 @@ async fn main() {
     }
 }
 
-#[cfg(not(unix))]
+#[cfg(not(target_os = "linux"))]
 fn main() {
-    eprintln!("fetch: Unix-domain sockets are unavailable on this platform");
+    eprintln!("fetch: Linux Unix-domain descriptor passing is unavailable on this platform");
     std::process::exit(agent_runtime::fetch_cli::FetchExit::Unavailable as i32);
 }

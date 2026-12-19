@@ -39,7 +39,6 @@ type TurnContext struct {
 	progressModel    model.ToolCallingChatModel // Lazily-built small model for summarization
 	progressOnce     sync.Once                  // Ensures progressModel is built once
 	progressModelErr error                      // Error from building progressModel
-	streamingStarted atomic.Bool                // Set true when streaming/final output begins
 	finalized        atomic.Bool                // Set true after final response sent
 	lastEditAt       atomic.Int64               // Unix nanoseconds of the last Telegram edit; shared rate-limit floor.
 	placeholderVer   atomic.Uint64              // Bumped when a non-stream writer overwrites progressMsg.

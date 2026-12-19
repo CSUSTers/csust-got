@@ -2,7 +2,7 @@ use super::super::supervisor::{CommandHandle, CommandSupervisor};
 use super::super::*;
 
 impl CommandSupervisor {
-    pub fn start(
+    pub async fn start(
         &self,
         target: ExecTarget,
         env: Vec<(String, String)>,
@@ -25,9 +25,10 @@ impl CommandSupervisor {
             12_000,
             None,
         )
+        .await
     }
 
-    pub fn start_command(
+    pub async fn start_command(
         &self,
         identity: CommandIdentity,
         target: ExecTarget,
@@ -44,9 +45,10 @@ impl CommandSupervisor {
             max_output_chars,
             cleanup_dir,
         )
+        .await
     }
 
-    pub fn start_command_with_environment<F>(
+    pub async fn start_command_with_environment<F>(
         &self,
         identity: CommandIdentity,
         target: ExecTarget,
@@ -69,5 +71,6 @@ impl CommandSupervisor {
             max_output_chars,
             cleanup_dir,
         )
+        .await
     }
 }

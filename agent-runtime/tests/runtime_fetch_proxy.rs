@@ -43,11 +43,10 @@ mod linux_proxy {
         },
         runtime_security::RuntimeFetchSecurity,
     };
-    use async_trait::async_trait;
     use http::{HeaderMap, StatusCode};
     use std::{
         io,
-        mem::{MaybeUninit, size_of},
+        mem::{MaybeUninit, size_of_val},
         net::{IpAddr, Ipv4Addr, SocketAddr},
         os::fd::{AsRawFd, FromRawFd, OwnedFd},
         path::PathBuf,
@@ -63,7 +62,6 @@ mod linux_proxy {
 
     struct IdentityResolver;
 
-    #[async_trait]
     impl Resolver for IdentityResolver {
         async fn resolve_all(&self, _host: &str) -> Result<Vec<IpAddr>, ResolveError> {
             Ok(vec![IpAddr::V4(Ipv4Addr::new(8, 8, 8, 8))])
@@ -72,7 +70,6 @@ mod linux_proxy {
 
     struct IdentityConnector;
 
-    #[async_trait]
     impl PinnedConnector for IdentityConnector {
         async fn execute(
             &self,
@@ -1459,7 +1456,7 @@ mod linux_proxy {
         message.msg_iov = &mut iovec;
         message.msg_iovlen = 1;
         if !descriptors.is_empty() {
-            let data_bytes = descriptors.len() * size_of::<i32>();
+            let data_bytes = size_of_val(descriptors);
             message.msg_control = ancillary.as_mut_ptr().cast();
             message.msg_controllen = unsafe { libc::CMSG_SPACE(data_bytes as u32) as usize };
             let header = unsafe { libc::CMSG_FIRSTHDR(&message) };

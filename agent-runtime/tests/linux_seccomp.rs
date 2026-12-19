@@ -210,10 +210,23 @@ mod linux_seccomp {
             "io_uring_setup",
             "bpf",
             "pidfd_getfd",
+            "pidfd_send_signal",
+            "tkill",
+            "tgkill_nonpositive",
         ] {
             assert_probe_errno(&["syscall", syscall], EPERM);
         }
         assert_probe_errno(&["syscall", "clone3"], libc::ENOSYS);
+        for pid in ["0", "-1", "-42"] {
+            assert_probe_errno(&["kill", pid], EPERM);
+        }
+        let self_kill = run_probe(&["kill", "self"]);
+        assert!(
+            self_kill.status.success(),
+            "{}",
+            String::from_utf8_lossy(&self_kill.stderr)
+        );
+        assert_eq!(String::from_utf8_lossy(&self_kill.stdout).trim(), "kill=ok");
     }
 
     #[test]

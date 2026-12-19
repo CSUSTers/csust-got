@@ -336,7 +336,7 @@ impl CgroupManager {
             Ok(())
         })();
         if let Err(error) = result {
-            if let Err(cleanup_error) = self.remove_created_group(&path) {
+            if let Err(cleanup_error) = self.remove_group(&path) {
                 return Err(CgroupError::new(format!(
                     "{error}; remove partially created command cgroup: {cleanup_error}"
                 )));
@@ -381,16 +381,6 @@ impl CgroupManager {
         kill_wait_remove_path_blocking(&path, self.limits.cleanup_timeout)
     }
 
-    fn remove_created_group(&self, path: &Path) -> Result<(), CgroupError> {
-        #[cfg(any(test, feature = "c7-test-support"))]
-        if self.fixture {
-            return fs::remove_dir_all(path)
-                .map_err(|error| CgroupError::io("remove command cgroup", path, error));
-        }
-        fs::remove_dir(path).map_err(|error| CgroupError::io("remove command cgroup", path, error))
-    }
-
-    #[cfg(any(test, feature = "c7-test-support"))]
     fn remove_group(&self, path: &Path) -> Result<(), CgroupError> {
         #[cfg(any(test, feature = "c7-test-support"))]
         if self.fixture {
@@ -450,21 +440,6 @@ impl CommandCgroup {
 
     pub async fn kill_wait_remove(self) -> Result<(), CgroupError> {
         self.kill_wait_remove_inner().await
-    }
-
-    pub fn kill_wait_remove_blocking(self) -> Result<(), CgroupError> {
-        #[cfg(any(test, feature = "c7-test-support"))]
-        if self.fixture {
-            write_existing_control(&self.path.join("cgroup.kill"), "1")?;
-            self.fixture_kill_log
-                .lock()
-                .unwrap()
-                .push(self.path.clone());
-            wait_until_empty_blocking(&self.path, self.cleanup_timeout)?;
-            return fs::remove_dir_all(&self.path)
-                .map_err(|error| CgroupError::io("remove command cgroup", &self.path, error));
-        }
-        kill_wait_remove_path_blocking(&self.path, self.cleanup_timeout)
     }
 
     async fn kill_wait_remove_inner(self) -> Result<(), CgroupError> {

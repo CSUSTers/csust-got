@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"strconv"
 	"strings"
 	"sync/atomic"
 	"time"
@@ -22,16 +23,19 @@ import (
 )
 
 var (
-	errRuntimeEndpointEmpty          = errors.New("agent v3 runtime endpoint is empty")
-	errRuntimeHTTPStatus             = errors.New("agent v3 runtime returned non-success status")
-	errRuntimeClientUnspecified      = errors.New("runtime client is not configured")
-	errRuntimeSkillsInvalid          = errors.New("agent v3 runtime skills response is invalid")
-	errRuntimeSkillsTooLarge         = errors.New("agent v3 runtime skills response exceeds size limit")
-	errRuntimeEnvCapability          = errors.New("agent v3 runtime does not support Bash environment version 1")
-	errRuntimeEnvResponse            = errors.New("agent v3 runtime environment request failed")
-	errRuntimeReadBytesNotSupported  = errors.New("agent v3 runtime does not support /v1/read_bytes")
-	errRuntimeReadBytesTooLarge      = errors.New("agent v3 runtime rejected file exceeding max_bytes")
-	errRuntimeReadBytesInvalidStatus = errors.New("agent v3 runtime /v1/read_bytes returned non-success status")
+	errRuntimeEndpointEmpty           = errors.New("agent v3 runtime endpoint is empty")
+	errRuntimeHTTPStatus              = errors.New("agent v3 runtime returned non-success status")
+	errRuntimeClientUnspecified       = errors.New("runtime client is not configured")
+	errRuntimeSkillsInvalid           = errors.New("agent v3 runtime skills response is invalid")
+	errRuntimeSkillsTooLarge          = errors.New("agent v3 runtime skills response exceeds size limit")
+	errRuntimeEnvCapability           = errors.New("agent v3 runtime does not support Bash environment version 1")
+	errRuntimeEnvResponse             = errors.New("agent v3 runtime environment request failed")
+	errRuntimeReadBytesNotSupported   = errors.New("agent v3 runtime does not support /v1/read_bytes")
+	errRuntimeReadBytesTooLarge       = errors.New("agent v3 runtime rejected file exceeding max_bytes")
+	errRuntimeReadBytesInvalidStatus  = errors.New("agent v3 runtime /v1/read_bytes returned non-success status")
+	errRuntimeWriteBytesNotSupported  = errors.New("agent v3 runtime does not support /v1/write_bytes")
+	errRuntimeWriteBytesTooLarge      = errors.New("agent v3 runtime rejected upload exceeding max_bytes")
+	errRuntimeWriteBytesInvalidStatus = errors.New("agent v3 runtime /v1/write_bytes returned non-success status")
 )
 
 const agentV3RuntimeSkillsResponseMaxBytes = int64(8 * 1024 * 1024)
@@ -68,6 +72,20 @@ type runtimeReadBytesRequest struct {
 type runtimeFileStream struct {
 	Body          io.ReadCloser
 	ContentLength int64
+}
+
+type runtimeWriteBytesRequest struct {
+	runtimeCommonRequest
+	Path     string
+	MaxBytes int64
+}
+
+type runtimeWriteBytesResponse struct {
+	OK           bool   `json:"ok"`
+	Path         string `json:"path"`
+	BytesWritten int64  `json:"bytes_written"`
+	SHA256       string `json:"sha256"`
+	Error        string `json:"error,omitempty"`
 }
 
 type runtimeGrepRequest struct {
@@ -235,7 +253,7 @@ func (c *RemoteRuntimeClient) ReadFileStream(ctx context.Context, req runtimeRea
 
 	resp, err := streamClient.Do(httpReq)
 	if err != nil {
-		return runtimeFileStream{}, safeRuntimeMediaError(err, c)
+		return runtimeFileStream{}, safeRuntimeError(err, errWorkspaceImageReadFailed)
 	}
 	if resp.StatusCode == http.StatusOK {
 		return runtimeFileStream{
@@ -256,9 +274,90 @@ func (c *RemoteRuntimeClient) ReadFileStream(ctx context.Context, req runtimeRea
 		Error string `json:"error"`
 	}
 	if json.Unmarshal(errBody, &parsed) == nil && strings.TrimSpace(parsed.Error) != "" {
-		return runtimeFileStream{}, safeRuntimeMediaMessageError(parsed.Error, c)
+		return runtimeFileStream{}, safeRuntimeMessage(parsed.Error, errWorkspaceImageReadFailed, c)
 	}
 	return runtimeFileStream{}, fmt.Errorf("%w: HTTP %d", errRuntimeReadBytesInvalidStatus, resp.StatusCode)
+}
+
+// WriteFileStream streams raw bytes into a workspace file via POST /v1/write_bytes.
+func (c *RemoteRuntimeClient) WriteFileStream(ctx context.Context, req runtimeWriteBytesRequest, body io.Reader) (runtimeWriteBytesResponse, error) {
+	if c == nil || c.Endpoint == "" {
+		return runtimeWriteBytesResponse{}, errRuntimeEndpointEmpty
+	}
+	u, err := url.JoinPath(c.Endpoint, "v1/write_bytes")
+	if err != nil {
+		return runtimeWriteBytesResponse{}, err
+	}
+	if body == nil {
+		body = http.NoBody
+	}
+	httpReq, err := http.NewRequestWithContext(ctx, http.MethodPost, u, body)
+	if err != nil {
+		return runtimeWriteBytesResponse{}, err
+	}
+	httpReq.Header.Set("Content-Type", "application/octet-stream")
+	httpReq.Header.Set("X-Runtime-Namespace", req.Namespace)
+	httpReq.Header.Set("X-Runtime-Run-Id", req.RunID)
+	if req.Cwd != "" {
+		httpReq.Header.Set("X-Runtime-Cwd", req.Cwd)
+	}
+	httpReq.Header.Set("X-Runtime-Path", req.Path)
+	if req.MaxBytes > 0 {
+		httpReq.Header.Set("X-Runtime-Max-Bytes", strconv.FormatInt(req.MaxBytes, 10))
+	}
+	if c.AuthToken != "" {
+		httpReq.Header.Set("Authorization", "Bearer "+c.AuthToken)
+	}
+
+	baseClient := c.HTTPClient
+	if baseClient == nil {
+		baseClient = http.DefaultClient
+	}
+	streamClient := *baseClient
+	streamClient.Timeout = telegramMultipartStreamTimeout
+	streamClient.CheckRedirect = func(*http.Request, []*http.Request) error {
+		return http.ErrUseLastResponse
+	}
+
+	resp, err := streamClient.Do(httpReq)
+	if err != nil {
+		return runtimeWriteBytesResponse{}, safeRuntimeError(err, errStageMediaRuntimeFailed)
+	}
+	defer func() { _ = resp.Body.Close() }()
+
+	respBody, readErr := io.ReadAll(io.LimitReader(resp.Body, agentV3RuntimeReadBytesErrMaxBytes))
+	if readErr != nil {
+		return runtimeWriteBytesResponse{}, safeRuntimeError(readErr, errStageMediaRuntimeFailed)
+	}
+	switch resp.StatusCode {
+	case http.StatusOK:
+		var out runtimeWriteBytesResponse
+		if err := json.Unmarshal(respBody, &out); err != nil {
+			return runtimeWriteBytesResponse{}, safeRuntimeMessage("invalid write_bytes response", errStageMediaRuntimeFailed, c)
+		}
+		if !out.OK {
+			if strings.TrimSpace(out.Error) != "" {
+				return runtimeWriteBytesResponse{}, safeRuntimeMessage(out.Error, errStageMediaRuntimeFailed, c)
+			}
+			return runtimeWriteBytesResponse{}, safeRuntimeMessage("write_bytes returned ok=false", errStageMediaRuntimeFailed, c)
+		}
+		out.SHA256 = strings.ToLower(strings.TrimSpace(out.SHA256))
+		if !workspaceImageSHA256Pattern.MatchString(out.SHA256) || out.BytesWritten < 0 {
+			return runtimeWriteBytesResponse{}, safeRuntimeMessage("invalid write_bytes metadata", errStageMediaRuntimeFailed, c)
+		}
+		return out, nil
+	case http.StatusNotFound:
+		return runtimeWriteBytesResponse{}, errRuntimeWriteBytesNotSupported
+	case http.StatusRequestEntityTooLarge:
+		return runtimeWriteBytesResponse{}, errRuntimeWriteBytesTooLarge
+	}
+	var parsed struct {
+		Error string `json:"error"`
+	}
+	if json.Unmarshal(respBody, &parsed) == nil && strings.TrimSpace(parsed.Error) != "" {
+		return runtimeWriteBytesResponse{}, safeRuntimeMessage(parsed.Error, errStageMediaRuntimeFailed, c)
+	}
+	return runtimeWriteBytesResponse{}, fmt.Errorf("%w: HTTP %d", errRuntimeWriteBytesInvalidStatus, resp.StatusCode)
 }
 
 // Grep searches the remote runtime workspace.
@@ -540,7 +639,11 @@ func (c *RemoteRuntimeClient) get(ctx context.Context, path string, out any) err
 	if c.AuthToken != "" {
 		req.Header.Set("Authorization", "Bearer "+c.AuthToken)
 	}
-	resp, err := c.HTTPClient.Do(req)
+	client := c.HTTPClient
+	if client == nil {
+		client = http.DefaultClient
+	}
+	resp, err := client.Do(req)
 	if err != nil {
 		return err
 	}

@@ -19,12 +19,12 @@
 | 键名 / 路径 | 类型 | 默认值 | 不配置时的行为 | 需要挂载 / 环境变量 / TZ |
 | --- | --- | --- | --- | --- |
 | `agents[].prompt_template` 中的 `.SenderUsername` / `.SenderShowName` | 模板字段 | 无 | 不引用就不渲染；`<current_sender>` 仍会出现在动态后缀里 | 无 |
-| `<prefix>:agentv3:<bot>:tg:<chat>:hot:raw_turns` 与 `…:turns` 元素的 `sender` 字段 | Redis 值字段 | 省略（`omitempty`） | 旧轮次没有该字段，按原样回放，不加前缀 | 无 |
+| `<prefix>:agentv3:<bot>:tg:<chat>:turns` 元素的 `sender` 字段 | Redis 值字段 | 省略（`omitempty`） | 旧轮次没有该字段，按原样回放，不加前缀（已移除冗余 `…:hot:raw_turns` 双写，热读直接取 `…:turns` 尾部） | 无 |
 | `<prefix>:agentv3:<bot>:tg:<chat>:summary:current` | Redis 值格式 | 无 | 用户行多出 `[标签]` | 无 |
 | `agent_v3.session.directory` 下的会话归档 | 文件内容 | 无 | 归档的模型输入里含 `<current_sender>` | 沿用已有挂载，无新增 |
 
-- 无新增配置键、挂载或环境变量；无新增 Redis key，TTL 不变。
-- 数据敏感性：发送者的 Telegram id、username、显示名会写入上面两条 Redis 列表（`:turns` 保留的条数多于 `:hot:raw_turns`）、滚动摘要和磁盘上的会话归档。之前这些位置只有消息正文；同样的信息本来也在 `message_full` 消息缓存里。
+- 无新增配置键、挂载或环境变量；不再写入冗余的 `…:hot:raw_turns` 列表（热读改为直接 `LRange` `…:turns` 尾部），既有 key 的 TTL 不变。
+- 数据敏感性：发送者的 Telegram id、username、显示名会写入上面的 Redis 列表（`…:turns`）、滚动摘要和磁盘上的会话归档。之前这些位置只有消息正文；同样的信息本来也在 `message_full` 消息缓存里。
 - 时区：不依赖 `TZ`。
 
 ### 对已有部署的迁移步骤
@@ -33,11 +33,11 @@
 2. 升级后：可选地在 `prompt_template` 引用发送者字段，并在 `system_prompt` 中说明 `<current_sender>`。
 3. prompt cache 可能失效一次：只有带 `sender` 的新轮次进入摘要、摘要内容真的变了时，摘要 version 才递增；若按示例改了 `system_prompt`，stable prefix 会重新生成。属正常现象。
 4. 已经认错过人的群：旧轮次和摘要里仍是认错后的回答，会被回放并影响后续几轮。
-   - **回退历史路径**（未命中完整会话时用 raw turns + 摘要）：要同时删除该群的 `…:hot:raw_turns`、`…:turns` 和 `…:summary:current`。只删前一个和摘要不够，摘要会从 `…:turns` 重建。删除会丢掉短期多轮上下文，不影响群记忆 memory。
-   - **完整会话路径**（`agent_v3.session` 开启并命中续聊）：旧答案来自 `agent_v3.session.directory` 下的会话归档，删上面三个 key 清不掉；会话闲置超过 `agent_v3.session.ttl`（缺省 `24h`）后由每日回收清理，见 `docs/agent_session_context.md`「闲置 TTL 与每日回收」。需要立即生效时，可以在该群用 `/memory forget` 删除一条记忆：memory epoch 会推进，该群所有会话链从下一轮起重建为新根（代价是那条记忆真的被删掉）。
+   - **回退历史路径**（未命中完整会话时用 raw turns + 摘要）：删除该群的 `…:turns` 和 `…:summary:current`（若从旧版本升级仍残留历史 `…:hot:raw_turns`，可一并删除或等待其按原 TTL 过期）。只删摘要不够，摘要会从 `…:turns` 重建。删除会丢掉短期多轮上下文，不影响群记忆 memory。
+   - **完整会话路径**（`agent_v3.session` 开启并命中续聊）：旧答案来自 `agent_v3.session.directory` 下的会话归档，删上面这些 key 清不掉；会话闲置超过 `agent_v3.session.ttl`（缺省 `24h`）后由每日回收清理，见 `docs/agent_session_context.md`「闲置 TTL 与每日回收」。需要立即生效时，可以在该群用 `/memory forget` 删除一条记忆：memory epoch 会推进，该群所有会话链从下一轮起重建为新根（代价是那条记忆真的被删掉）。
 
 ### 回滚方式
 
-- 回滚到旧版本后，turn 里多出的 `sender` 字段会被 JSON 反序列化忽略，不影响读取；新一轮的动态后缀不再带 `<current_sender>`。
+- 回滚到旧版本后，turn 里多出的 `sender` 字段会被 JSON 反序列化忽略，不影响读取；新一轮的动态后缀不再带 `<current_sender>`。由于新版本不再双写 `…:hot:raw_turns`，回滚后旧版本的热轮次列表会从空开始累积（滚动摘要仍可读），不影响运行。
 - 已写入的数据不会被清理：摘要里的 `[标签]` 作为普通文本保留到下次重建；会话归档里升级期间的历史轮次仍带 `<current_sender>`，续聊时会原样回放，直到会话过期或被回收。旧版本不认识这个标签，只当普通文本，不影响运行。
 - 若模板引用了 `.SenderUsername` / `.SenderShowName`，回滚前要先删掉，否则旧版本渲染模板会报错（`can't evaluate field`）。

@@ -1,6 +1,7 @@
 package ffconv
 
 import (
+	"context"
 	"io"
 
 	ff "github.com/u2takey/ffmpeg-go"
@@ -8,14 +9,15 @@ import (
 
 // Convert2GifFromReader read media file from reader `r` and convert it to gif
 // return the converted data reader and a channel of run error
-func (c *FFConv) Convert2GifFromReader(r io.Reader, inputFileType string) (io.Reader, <-chan error) {
+func (c *FFConv) Convert2GifFromReader(ctx context.Context, r io.Reader, inputFileType string) (io.ReadCloser, <-chan error) {
 	in := NewPipeInputStream(inputFileType).Combine(GifPaletteVfStream)
 
 	outputArg := ff.KwArgs{
-		"c:v": "gif",
-		"f":   "gif",
+		"loop": "0",
+		"c:v":  "gif",
+		"f":    "gif",
 	}
-	return c.ConvertPipe2Pipe(r, in, outputArg)
+	return c.ConvertPipe2Pipe(ctx, r, in, outputArg)
 }
 
 // GifPaletteVfStream get gif palette vfilter stream

@@ -69,6 +69,12 @@ pub(crate) trait FdSyscalls {
     fn set_fd(&mut self, fd: i32, flags: i32, stage: FdInstallStage) -> io::Result<()>;
 }
 
+/// Installs the config, control, and status file descriptors onto their fixed exec slots.
+///
+/// # Safety
+///
+/// Must only be invoked inside a single-threaded child immediately before `exec`, with three
+/// distinct open file descriptors owned by the caller for transfer to the helper process.
 pub unsafe fn install_exec_fds(
     config_source: i32,
     control_source: i32,

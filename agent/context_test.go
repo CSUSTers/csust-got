@@ -131,7 +131,7 @@ func TestGetReplyChainIncludesMessageTypeAndMediaMetadata(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			messages, err := getReplyChain(nil, tt.message, 3)
+			messages, _, err := loadReplyChain(t.Context(), nil, tt.message, 3)
 			require.NoError(t, err)
 			output := FormatContextMessagesWithXml(messages)
 			for _, expected := range tt.contains {

@@ -99,7 +99,7 @@ impl OutputCommitGuard {
             budget,
             phase,
             health,
-            Arc::new(sync_cap_directory_io),
+            Arc::new(crate::workspace_fs::sync_cap_directory),
         )
     }
 
@@ -208,11 +208,11 @@ impl OutputCommitGuard {
         if let Some(reservation) = self.reservation.take() {
             reservation.commit();
         }
+        drop(phase);
         if (self.directory_sync)(&self.parent).is_err() {
             self.health.latch_workspace_durability_failure();
             tracing::warn!("workspace output directory sync failed after committed rename");
         }
-        drop(phase);
         Ok(OutputCommitOutcome::Committed)
     }
 
@@ -250,18 +250,6 @@ impl Drop for OutputCommitGuard {
             let _ = self.parent.remove_file(Path::new(&self.temporary_name));
         }
     }
-}
-
-#[cfg(unix)]
-fn sync_cap_directory_io(directory: &Dir) -> io::Result<()> {
-    directory
-        .open(".")
-        .and_then(|directory| directory.into_std().sync_all())
-}
-
-#[cfg(not(unix))]
-fn sync_cap_directory_io(_directory: &Dir) -> io::Result<()> {
-    Ok(())
 }
 
 #[cfg(test)]

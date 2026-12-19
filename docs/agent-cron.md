@@ -151,8 +151,9 @@ One-time tasks that were never claimed keep their original deadline across downt
 and run once when eligible. Success, failure, skip, and interrupted-lease recovery
 all end ordinary scheduling: no next deadline or due-index entry remains. Without `until`, results,
 reports and eligible explicit retries remain available; retries do not create a new
-ordinary occurrence. Reports say “无下一次计划（一次性已结束）”. Completed tasks remain
-stored and **still count toward the chat quota** until explicitly deleted. There is
+ordinary occurrence. Reports say “无下一次计划（一次性已结束）”. Completed one-time tasks remain
+stored for inspection or explicit retry, and no longer count toward the chat quota (`max_tasks_per_chat`)
+once their report is no longer blocking and no retry is queued. There is
 no automatic cleanup for tasks without `until`, and no automatic execution retry.
 Tasks with `until` instead follow the final-report retention and cleanup rules below.
 
