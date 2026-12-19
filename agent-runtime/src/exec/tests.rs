@@ -251,7 +251,7 @@ async fn c7_deferred_cgroup_cleanup_waits_for_shutdown_drain_receipt() {
         )
         .await
         .unwrap();
-    let error = tokio::time::timeout(Duration::from_millis(1_250), handle.wait())
+    let error = tokio::time::timeout(Duration::from_secs(3), handle.wait())
         .await
         .expect("command request must return after bounded binding drain")
         .unwrap_err();

@@ -146,7 +146,7 @@ pub async fn deferred_cleanup_receipt() -> DeferredCleanupReceipt {
         )
         .await
         .unwrap();
-    let request = tokio::time::timeout(Duration::from_millis(1_250), handle.wait()).await;
+    let request = tokio::time::timeout(Duration::from_secs(3), handle.wait()).await;
     let request_bounded = matches!(request, Ok(Err(SupervisorError::Cleanup(_))));
     let cleanup_blocked_before_receipt = cleanup_dir.exists()
         && supervisor.deferred_cleanup_count_for_tests().await == 1

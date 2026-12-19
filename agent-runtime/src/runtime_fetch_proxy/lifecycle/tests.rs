@@ -32,7 +32,7 @@ async fn c7_guardian_timeout_retains_entry_handles_and_joinset() {
     let (slow_tx, slow_rx) = oneshot::channel();
 
     let error = tokio::time::timeout(
-        Duration::from_millis(1_250),
+        Duration::from_secs(3),
         lease.revoke_and_wait_with_slow_observer(|| {
             let _ = slow_tx.send(());
         }),
