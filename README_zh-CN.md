@@ -87,6 +87,7 @@ cargo build --manifest-path agent-runtime/Cargo.toml --locked --release --bins
 
 ```bash
 git pull --ff-only
+git submodule update --init --recursive
 docker compose build --pull agent-runtime
 docker compose up -d
 ```
@@ -95,6 +96,7 @@ docker compose up -d
 
 ```bash
 git pull --ff-only
+git submodule update --init --recursive
 docker compose --profile agent-fetch -f docker-compose.yml -f docker-compose.fetch.yml build --pull agent-runtime agent-fetch-broker
 docker compose --profile agent-fetch -f docker-compose.yml -f docker-compose.fetch.yml up -d
 ```
@@ -156,7 +158,7 @@ bash scripts/agent-runtime-attack-matrix.sh
 
 validator、Compose/static 测试和攻击矩阵都是部署检查，而不是 Runtime gate：Runtime 不会动态读取或根据其回执进行 gate。每个命令应以 0 退出，攻击矩阵应报告 `fail=0 skipped=0`，且清理后不应留下任何残留物。主机 validator 接受等价的 nftables reject 渲染，例如 `iifname "br-agent-fetch" reject with icmp port-unreachable`；但它仍要求精确的 bridge 匹配、所需 deny set、hook/priority/policy，以及紧跟预期匹配后的 reject verdict。不要为规避 PRoot 问题而使用 `privileged`、Docker `seccomp=unconfined`、AppArmor unconfined 或 `SYS_PTRACE`，除非已单独接受其风险。生产 Fetch 启用前，必须对待部署版本在目标原生 Linux 主机取得并保存完整验证回执，再经运维批准；文档或本地 fixture 不能证明生产验收通过。完整威胁模型和部署约定见 [Agent Runtime Fetch Egress 设计](docs/superpowers/specs/2026-08-25-agent-runtime-fetch-egress-design.md)。
 
-Agent Runtime 工作流会发布 `ghcr.io/csusters/agent-runtime:<tag>` 和 `ghcr.io/csusters/agent-fetch-broker:<tag>`。`dev` 分支发布 `dev` 和 `latest-dev`，已发布的 release 发布其 release tag 和 `latest`。
+独立的 [`CSUSTers/agent-runtime`](https://github.com/CSUSTers/agent-runtime) 仓库（在本仓库中以 `agent-runtime` git submodule 方式引入）工作流会发布 `ghcr.io/csusters/agent-runtime:<tag>` 和 `ghcr.io/csusters/agent-fetch-broker:<tag>`。分支推送发布 `<branch>` 和 `latest-<branch>`（例如 `master` 和 `latest-master`），已发布的 release 发布其 release tag 和 `latest`。
 
 ### Skills、原生 SearXNG 与 Fetch User-Agent
 

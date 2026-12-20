@@ -32,8 +32,8 @@ services:
 
   agent-runtime:
     build:
-      context: .
-      dockerfile: agent-runtime/Dockerfile
+      context: ./agent-runtime
+      dockerfile: Dockerfile
       target: runtime
     container_name: agent-runtime
     init: true

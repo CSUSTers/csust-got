@@ -87,6 +87,7 @@ The checked-in Compose files build the Runtime from source, and build the Broker
 
 ```bash
 git pull --ff-only
+git submodule update --init --recursive
 docker compose build --pull agent-runtime
 docker compose up -d
 ```
@@ -95,6 +96,7 @@ For a controlled-Fetch deployment, rebuild both source-built services with the o
 
 ```bash
 git pull --ff-only
+git submodule update --init --recursive
 docker compose --profile agent-fetch -f docker-compose.yml -f docker-compose.fetch.yml build --pull agent-runtime agent-fetch-broker
 docker compose --profile agent-fetch -f docker-compose.yml -f docker-compose.fetch.yml up -d
 ```
@@ -156,7 +158,7 @@ bash scripts/agent-runtime-attack-matrix.sh
 
 The validator, Compose/static test, and attack matrix are deployment checks, not Runtime gates: the Runtime does not dynamically consume or gate on their receipt. Each command should exit 0, the attack matrix should report `fail=0 skipped=0`, and cleanup should leave zero residue. The host validator accepts equivalent nftables reject rendering such as `iifname "br-agent-fetch" reject with icmp port-unreachable`, while still requiring the exact bridge match, required deny sets, hook/priority/policy, and a reject verdict immediately after the expected match. Do not compensate for PRoot issues by using `privileged`, Docker `seccomp=unconfined`, AppArmor unconfined, or `SYS_PTRACE` unless that risk is separately accepted. Before enabling production Fetch, obtain and retain a complete receipt for the version being deployed on the target native Linux host, then obtain operations approval. Documentation and local fixtures don't establish production acceptance. See the [Agent Runtime Fetch Egress design](docs/superpowers/specs/2026-08-25-agent-runtime-fetch-egress-design.md) for the full threat model and deployment contract.
 
-The Agent Runtime workflow publishes `ghcr.io/csusters/agent-runtime:<tag>` and `ghcr.io/csusters/agent-fetch-broker:<tag>`. The `dev` branch publishes `dev` and `latest-dev`; a published release publishes its release tag and `latest`.
+The standalone [`CSUSTers/agent-runtime`](https://github.com/CSUSTers/agent-runtime) repository (checked out as the `agent-runtime` git submodule) publishes `ghcr.io/csusters/agent-runtime:<tag>` and `ghcr.io/csusters/agent-fetch-broker:<tag>`. Branch pushes publish `<branch>` and `latest-<branch>` (for example, `master` and `latest-master`); a published release publishes its release tag and `latest`.
 
 ### Skills, native SearXNG, and Fetch User-Agent
 

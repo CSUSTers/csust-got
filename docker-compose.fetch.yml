@@ -25,8 +25,8 @@ services:
 
   agent-fetch-broker:
     build:
-      context: .
-      dockerfile: agent-runtime/Dockerfile
+      context: ./agent-runtime
+      dockerfile: Dockerfile
       target: broker
     container_name: agent-fetch-broker
     restart: always
