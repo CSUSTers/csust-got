@@ -66,6 +66,30 @@ func TestAgentV3BashEnvLayersAreTurnLocalAndOrdered(t *testing.T) {
 	assert.NotContains(t, string(requests[0]["skill_env"]), "virtual_path")
 }
 
+func TestRemoteRuntimeStatusParsesAllFields(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		assert.Equal(t, "/v1/status", r.URL.Path)
+		_, _ = w.Write([]byte(`{"runtime_env":true,"bash_env_version":1,"ok":true,"version":"v1","workspace_root":"/workspace","skills_root":"/skills","bash_sandbox":"proot","bash_ready":true,"fetch_enabled":true,"fetch_ready":false,"supervisor_dumpable":false,"policy_version":"policy-v1","readiness_error":"fetch broker unavailable"}`))
+	}))
+	defer srv.Close()
+
+	status, err := (&RemoteRuntimeClient{Endpoint: srv.URL, HTTPClient: srv.Client()}).Status(t.Context())
+	require.NoError(t, err)
+	assert.True(t, status.RuntimeEnv)
+	assert.Equal(t, 1, status.BashEnvVersion)
+	assert.True(t, status.OK)
+	assert.Equal(t, "v1", status.Version)
+	assert.Equal(t, "/workspace", status.WorkspaceRoot)
+	assert.Equal(t, "/skills", status.SkillsRoot)
+	assert.Equal(t, "proot", status.BashSandbox)
+	assert.True(t, status.BashReady)
+	assert.True(t, status.FetchEnabled)
+	assert.False(t, status.FetchReady)
+	assert.False(t, status.SupervisorDumpable)
+	assert.Equal(t, "policy-v1", status.PolicyVersion)
+	assert.Equal(t, "fetch broker unavailable", status.ReadinessError)
+}
+
 func mustSnapshot(t *testing.T, d agentV3SkillDescriptor) agentV3SkillSnapshot {
 	t.Helper()
 	snapshot, err := newAgentV3SkillSnapshot(d.Source, []agentV3SkillDescriptor{d})

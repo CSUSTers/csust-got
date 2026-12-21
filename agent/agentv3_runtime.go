@@ -161,14 +161,20 @@ type runtimeBashResponse struct {
 }
 
 type runtimeStatusResponse struct {
-	RuntimeEnv     bool   `json:"runtime_env"`
-	BashEnvVersion int    `json:"bash_env_version"`
-	OK             bool   `json:"ok"`
-	Version        string `json:"version,omitempty"`
-	WorkspaceRoot  string `json:"workspace_root,omitempty"`
-	SkillsRoot     string `json:"skills_root,omitempty"`
-	BashSandbox    string `json:"bash_sandbox,omitempty"`
-	Error          string `json:"error,omitempty"`
+	RuntimeEnv         bool   `json:"runtime_env"`
+	BashEnvVersion     int    `json:"bash_env_version"`
+	OK                 bool   `json:"ok"`
+	BashReady          bool   `json:"bash_ready"`
+	FetchEnabled       bool   `json:"fetch_enabled"`
+	FetchReady         bool   `json:"fetch_ready"`
+	SupervisorDumpable bool   `json:"supervisor_dumpable"`
+	PolicyVersion      string `json:"policy_version,omitempty"`
+	ReadinessError     string `json:"readiness_error,omitempty"`
+	Version            string `json:"version,omitempty"`
+	WorkspaceRoot      string `json:"workspace_root,omitempty"`
+	SkillsRoot         string `json:"skills_root,omitempty"`
+	BashSandbox        string `json:"bash_sandbox,omitempty"`
+	Error              string `json:"error,omitempty"`
 }
 
 type runtimeResetResponse struct {
