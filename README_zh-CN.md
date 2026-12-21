@@ -146,7 +146,7 @@ docker compose --profile agent-fetch -f docker-compose.yml -f docker-compose.fet
 
 Shell 的直接 IPv4 和 IPv6 访问会被拒绝，Bash CLI 通过继承的 Unix FD 访问 Runtime 代理；只有 Broker 可以公共出站，并执行 SSRF、DNS、重定向、预算和审计控制。
 
-PRoot 会创建并执行临时 loader，因此 Runtime 的 `/tmp` 必须可执行。基础 Compose 部署通过 `/tmp:rw,exec,nosuid,nodev,size=64m,mode=1777` 满足这一仅限部署的兼容性要求；它不会新增 Runtime readiness gate。
+Runtime 默认使用 `auto`，启动时探测 Linux 命名空间，不可用时回退到 PRoot。Compose 保留 PRoot 所需的可执行 `/tmp`。Seccomp、Ubuntu AppArmor、配置优先级、状态检查和回滚见 [Bash 沙箱：部署与配置](docs/deployment_checklist.md#bash-沙箱部署与配置)。
 
 在生产环境启用 Fetch 前，请在目标原生 Linux 主机上运行以下推荐的部署检查：
 
@@ -210,7 +210,7 @@ Bot-local skill 不会使 Bash 带 env；Runtime-global skill 的 `.env` 只有 
 可见，加载后总是需要版本 1。不要将一个 endpoint
 混合路由到新旧版本；保护 Bot 到 Runtime 的 HTTP 链路并禁止记录含密钥的请求体。
 尽管 Runtime 已在 `/v1/read` 与 `/v1/grep` 中禁止访问 `/skills/**/.env` 并在
-PRoot 中遮蔽已发现的 `/skills/<name>/.env`，`/skills` 下其余文件仍可读，且激
+两个 Bash 后端中遮蔽已发现的 `.env`，`/skills` 下其余文件仍可读，且激
 活后 Bash 输出及获许可的 Fetch 请求仍可能外发环境变量值。不要在共享 Runtime
 的目录放置需要对其他命令保密的凭据。仓库 Compose 不挂载 Bot-local root。
 

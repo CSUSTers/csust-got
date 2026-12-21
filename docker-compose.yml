@@ -49,6 +49,7 @@ services:
       - ALL
     security_opt:
       - no-new-privileges:true
+      - seccomp:./deploy/agent-runtime-seccomp.json
     ulimits:
       nofile:
         soft: 256
@@ -63,7 +64,11 @@ services:
       - AGENT_RUNTIME_LOG_FS_MAX_BYTES=${AGENT_RUNTIME_LOG_FS_MAX_BYTES:?Runtime log filesystem byte ceiling is required}
       - AGENT_RUNTIME_SKILLS_ROOT=/runtime/skills
       - AGENT_RUNTIME_TRACE_JSONL=/runtime/logs/runtime-traces.jsonl
-      - AGENT_RUNTIME_BASH_SANDBOX=proot
+      # Leave unset to use the JSON file or the Runtime's auto defaults.
+      - AGENT_RUNTIME_BASH_SANDBOX
+      - AGENT_RUNTIME_BASH_LANDLOCK
+      # Optional: mount ./config.json:/runtime/config.json:ro under volumes.
+      - AGENT_RUNTIME_CONFIG_FILE
       - AGENT_RUNTIME_CGROUP_AGGREGATE_ROOT=/sys/fs/cgroup/${AGENT_RUNTIME_CGROUP_PARENT}
       - AGENT_RUNTIME_CGROUP_ROOT=/sys/fs/cgroup/${AGENT_RUNTIME_CGROUP_PARENT}/commands
       - AGENT_RUNTIME_COMMAND_TIMEOUT_SECS=120

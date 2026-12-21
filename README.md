@@ -146,7 +146,7 @@ Model tools are direct model tool calls using registered schemas. Runtime Fetch 
 
 Shell direct IPv4 and IPv6 access is denied; the Bash CLI reaches the Runtime proxy through an inherited Unix FD, and the Broker alone has public egress, enforcing SSRF, DNS, redirect, budget, and audit controls.
 
-PRoot creates and executes a temporary loader, so the Runtime `/tmp` must be executable. The base Compose deployment supplies `/tmp:rw,exec,nosuid,nodev,size=64m,mode=1777` for this deployment-only compatibility requirement; it does not add a Runtime readiness gate.
+The Runtime defaults to `auto`: it probes Linux namespaces at startup and falls back to PRoot, which needs the executable `/tmp` supplied by Compose. See [Bash sandbox deployment](docs/deployment_checklist.md#bash-沙箱部署与配置) for the Seccomp and Ubuntu AppArmor profiles, configuration precedence, status checks and rollback.
 
 Before enabling Fetch in production, run these recommended deployment checks on the target native Linux host:
 
@@ -223,7 +223,7 @@ version 1 because only the Runtime can see its `.env`. Do not route one
 endpoint to mixed Runtime versions.
 Protect the Bot-to-Runtime HTTP link and disable logging of secret request
 bodies. Although Runtime blocks `/skills/**/.env` in `/v1/read` and `/v1/grep`
-and masks discovered `/skills/<name>/.env` files in PRoot, other files in
+and masks discovered `.env` entries in both Bash backends, other files in
 `/skills` remain readable, and once activated, Bash output or an allowed Fetch
 request can still expose loaded values. Do not place credentials there that must
 be hidden from other commands sharing that Runtime. No Bot-local root is mounted

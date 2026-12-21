@@ -206,6 +206,23 @@ check_base_json 'Runtime host binds require existing paths' '
 check_base_json 'base Compose has no SearXNG-specific environment variables' '
   all(.services[];
     [(.environment // {}) | keys[] | select(test("SEARXNG"; "i"))] | length == 0)'
+check_base_json 'Runtime uses the sandbox profile and a valid optional backend' '
+  .services["agent-runtime"] |
+  (.security_opt | index("seccomp:./deploy/agent-runtime-seccomp.json")) != null and
+  (.environment.AGENT_RUNTIME_BASH_SANDBOX | IN(null, "auto", "namespace", "proot"))'
+
+if jq -e '
+  .defaultAction == "SCMP_ACT_ERRNO" and
+  ([.syscalls[] | select(.action == "SCMP_ACT_ALLOW") | .names[]] as $allowed |
+    (["unshare", "mount", "umount2", "pivot_root", "mount_setattr", "landlock_create_ruleset",
+      "landlock_add_rule", "landlock_restrict_self"] - $allowed == []) and
+    all($allowed[]; IN("bpf", "kexec_load", "setns", "chroot", "io_uring_setup", "userfaultfd", "keyctl") | not))
+' "$REPO_ROOT/deploy/agent-runtime-seccomp.json" >/dev/null; then
+  printf 'ok - Runtime seccomp allows namespace setup without privileged syscalls\n'
+else
+  printf 'not ok - invalid Runtime seccomp profile\n' >&2
+  failures=$((failures + 1))
+fi
 
 check_json() {
   description=$1

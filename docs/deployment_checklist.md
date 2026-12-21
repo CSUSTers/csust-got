@@ -37,6 +37,29 @@
 
 - 回滚到旧版本镜像后，上述已移除键本就不生效，清理或保留均不影响旧版本。
 
+## Bash 沙箱：部署与配置
+
+| 键名 / 路径 | 类型 | 默认值 | 不配置时的行为 | 需要挂载 / 环境变量 / TZ |
+| --- | --- | --- | --- | --- |
+| `AGENT_RUNTIME_BASH_SANDBOX` | Runtime 环境变量 | `auto` | 启动探测 `namespace`，不可用时回退 `proot`。显式指定任一后端时不回退 | 可选 |
+| `AGENT_RUNTIME_BASH_LANDLOCK` | Runtime 环境变量 | `auto` | 在 `namespace` 中按探测结果启用 Landlock；`off` 关闭，`required` 要求两者均可用，禁止回退 | 可选 |
+| `AGENT_RUNTIME_CONFIG_FILE` | Runtime 环境变量 | 未设置 | 不读配置文件 | 可选，只读挂载 JSON，传容器内绝对路径 |
+| `agent_v3.runtime.required_bash_sandbox` | Bot 配置项 | `""` | 不限制后端；设为 `namespace` 或 `proot` 时，每次 Bash 前检查实际后端，不匹配则拒绝执行 | 无 |
+
+Runtime 启动时按内置默认值、JSON、显式环境变量的顺序逐项覆盖。使用文件时，在 `agent-runtime.volumes` 加 `./config.json:/runtime/config.json:ro`，设置 `AGENT_RUNTIME_CONFIG_FILE=/runtime/config.json`。文件须为不超过 64 KiB 的普通文件，仅支持 `{"bash_sandbox":"namespace","bash_landlock":"auto"}` 中的两个键。配置无效或 `proot` 搭配 `required` 会使启动失败。本功能不依赖 TZ，不改变 Redis 数据。
+
+### 升级与验收
+
+1. 更新 Runtime 子模块并保留 cgroup v2 委派。Compose 已为 UID 10001 的 Runtime 启用 [Seccomp 配置](../deploy/agent-runtime-seccomp.json)，保留 `cap_drop: [ALL]` 和 `no-new-privileges:true`。外层允许助手创建命名空间、挂载并切换根目录，保留 PRoot 所需的 `ptrace`；`namespace` 在执行命令前再次用 Seccomp 禁止跟踪、跨进程内存访问和挂载。
+2. Ubuntu 24.04+ 若 AppArmor 限制非特权用户命名空间，先执行 `sudo apparmor_parser -r deploy/apparmor/agent-runtime`，再向 `agent-runtime.security_opt` 追加 `apparmor=agent-runtime`。该[策略](../deploy/apparmor/agent-runtime)按默认挂载路径限制沙箱初始化；持久部署需将策略放入 `/etc/apparmor.d/` 随主机加载。
+3. 执行 `docker compose up -d --build agent-runtime`，通过控制网络鉴权请求 `GET /v1/status`，确认 `ok`、`bash_ready` 为真，再用 `POST /v1/bash` 执行 `pwd`，应返回 `/workspace`。后端不可用时 `bash_sandbox=unavailable`，检查 `readiness_error`。
+
+`bash_sandbox` 是实际后端；新增的 `bash_sandbox_configured` 是配置值，`bash_sandbox_fallback_reason` 说明回退原因。`bash_sandbox_landlock_policy`、`bash_sandbox_landlock_abi`（大于 0 表示启用）、`bash_sandbox_landlock_error` 报告 Landlock 探测结果。`bash_sandbox_ptrace_blocked` 在 `namespace` 下为真，在 `proot` 下为假。无回退或错误时省略相应原因字段；严格 JSON 客户端应允许未知字段。
+
+### 回滚到 PRoot
+
+默认策略下执行 `AGENT_RUNTIME_BASH_SANDBOX=proot docker compose up -d --force-recreate agent-runtime`，再验证状态和 `pwd`。若曾强制 Landlock，需同时设 `AGENT_RUNTIME_BASH_LANDLOCK=auto`；若 Bot 强制 `namespace`，先清空 `required_bash_sandbox` 并重启 Bot。启用 Fetch 的部署沿用原有 Compose 覆盖文件和 profile。
+
 ## PR 作者：改了部署面要做什么
 
 1. 在对应 `docs/<feature>.md` 增加或更新「部署与配置」段，使用下方模板。

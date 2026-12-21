@@ -1,0 +1,35 @@
+abi <abi/4.0>,
+
+@{PROBE}=/runtime/workspaces/.runtime-jails/.probe-*
+@{JAIL}=/runtime/workspaces/.runtime-jails/*/* @{PROBE}/.runtime-jails/workspace/probe
+
+profile agent-runtime flags=(attach_disconnected,mediate_deleted) {
+  file,
+  network inet stream,
+  network inet6 stream,
+  network unix,
+  signal (receive),
+  signal (send) peer=agent-runtime,
+  ptrace peer=agent-runtime,
+
+  userns,
+  # Only the new user namespace supplies this capability; Docker drops all.
+  capability sys_admin,
+  mount options=(rprivate) -> /,
+  mount options=(bind) @{JAIL}/ -> @{JAIL}/,
+  mount options=(rbind) /{bin,usr,usr/bin,lib,lib64,usr/lib,usr/lib64,etc}/ -> @{JAIL}/{bin,usr,lib,lib64,etc}/,
+  mount options=(bind) /runtime/workspaces/*/ -> @{JAIL}/workspace/,
+  mount options=(bind) @{PROBE}/workspace/ -> @{JAIL}/workspace/,
+  mount options=(bind) @{JAIL}/tmp/ -> @{JAIL}/tmp/,
+  mount options=(rbind) /runtime/skills/ -> @{JAIL}/skills/,
+  mount options=(rbind) @{PROBE}/skills/ -> @{JAIL}/skills/,
+  mount options=(bind) /dev/null -> @{JAIL}/skills/{,**/}.env,
+  mount options=(bind) @{JAIL}/.empty-dotenv-mask/ -> @{JAIL}/skills/{,**/}.env/,
+  mount options=(bind) /dev/{null,zero,random,urandom} -> @{JAIL}/dev/{null,zero,random,urandom},
+  mount fstype=proc options=(nosuid,noexec,nodev) -> @{JAIL}/proc/,
+  mount options in (remount, bind, ro, nosuid, nodev, noexec, noatime, nodiratime, relatime) -> @{JAIL}/{,**/},
+  mount options in (remount, bind, ro, nosuid, nodev, noexec, noatime, nodiratime, relatime) -> @{JAIL}/skills/{,**/}.env,
+  pivot_root oldroot=@{JAIL}/.old_root/ @{JAIL}/,
+  umount /.old_root/,
+  mount options in (remount, bind, ro, nosuid, nodev, noexec, noatime, nodiratime, relatime) -> /,
+}

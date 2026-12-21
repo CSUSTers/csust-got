@@ -1482,6 +1482,19 @@ deployed_aggregate_direct_children() {
 }
 case_run deployed-aggregate-direct-children 'the unique real agent-runtime PID and every active command are distinct direct aggregate children with exact controllers and limits' deployed_aggregate_direct_children || true
 
+if [ "$(jq -r '.bash_sandbox' <<<"$health")" = namespace ]; then
+  namespace_isolation() {
+    jq -e '.bash_sandbox_ptrace_blocked == true' <<<"$health" >/dev/null || return 1
+    assert_bash_success '
+      for syscall in ptrace process_vm_readv mount; do
+        test "$(agent-runtime-net-probe syscall "$syscall")" = errno=1 || exit 1
+      done
+      processes=$(ps -e -o comm=) && [[ "$processes" != *agent-runtime* ]]
+    ' task9-resource namespace-isolation 5s
+  }
+  case_run namespace-isolation 'namespace denies tracing and mounts and hides the Runtime supervisor' namespace_isolation || true
+fi
+
 actual_supervisor_nondumpable_attach_denied() {
   [[ "${runtime_supervisor_host_pid-}" =~ ^[1-9][0-9]*$ ]] || return 1
   status=$(runtime_get /v1/status) || return 1
