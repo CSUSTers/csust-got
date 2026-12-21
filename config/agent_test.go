@@ -376,12 +376,25 @@ func TestAgentV3RuntimeFetchEnabled(t *testing.T) {
 	assert.True(t, cfg.RuntimeFetchEnabled())
 }
 
+func TestAgentV3RuntimeRequiredBashSandbox(t *testing.T) {
+	for _, mode := range []string{"", "namespace", "proot"} {
+		cfg := &AgentV3Config{Runtime: AgentV3RuntimeConfig{RequiredBashSandbox: mode}}
+		cfg.checkConfig()
+		require.Equal(t, mode, cfg.Runtime.RequiredBashSandbox)
+	}
+	for _, mode := range []string{"auto", "none", "unavailable", " "} {
+		cfg := &AgentV3Config{Runtime: AgentV3RuntimeConfig{RequiredBashSandbox: mode}}
+		require.Panics(t, cfg.checkConfig, mode)
+	}
+}
+
 func TestAgentV3RuntimeEnvYAMLIsLiteral(t *testing.T) {
 	v := viper.New()
 	v.SetConfigType("yaml")
 	require.NoError(t, v.ReadConfig(strings.NewReader(`
 agent_v3:
   runtime:
+    required_bash_sandbox: namespace
     env:
       ApiToken: "${SECRET_TOKEN}"
       EMPTY: ""
@@ -390,6 +403,7 @@ agent_v3:
 
 	var cfg AgentV3Config
 	require.NoError(t, v.UnmarshalKey("agent_v3", &cfg, viper.DecodeHook(DispatchFor())))
+	require.Equal(t, "namespace", cfg.Runtime.RequiredBashSandbox)
 	require.Equal(t, map[string]string{
 		"apitoken":    "${SECRET_TOKEN}",
 		"empty":       "",

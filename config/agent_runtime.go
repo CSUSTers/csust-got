@@ -34,6 +34,7 @@ type AgentV3RuntimeConfig struct {
 	Mode                string            `mapstructure:"mode"`
 	Endpoint            string            `mapstructure:"endpoint"`
 	AuthTokenEnv        string            `mapstructure:"auth_token_env"`
+	RequiredBashSandbox string            `mapstructure:"required_bash_sandbox"`
 	Env                 map[string]string `mapstructure:"env"`
 	NamespaceScope      string            `mapstructure:"namespace_scope"`
 	CommandTimeout      string            `mapstructure:"command_timeout"`

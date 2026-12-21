@@ -44,12 +44,13 @@ const agentV3BashEnvVersion = 1
 
 // RemoteRuntimeClient calls the agent-v3 remote runtime service.
 type RemoteRuntimeClient struct {
-	Endpoint       string
-	AuthToken      string
-	HTTPClient     *http.Client
-	CommandTimeout time.Duration
-	MaxOutputChars int
-	envCapEndpoint atomic.Pointer[string]
+	Endpoint            string
+	AuthToken           string
+	HTTPClient          *http.Client
+	CommandTimeout      time.Duration
+	MaxOutputChars      int
+	requiredBashSandbox string
+	envCapEndpoint      atomic.Pointer[string]
 }
 
 type runtimeCommonRequest struct {
@@ -161,20 +162,26 @@ type runtimeBashResponse struct {
 }
 
 type runtimeStatusResponse struct {
-	RuntimeEnv         bool   `json:"runtime_env"`
-	BashEnvVersion     int    `json:"bash_env_version"`
-	OK                 bool   `json:"ok"`
-	BashReady          bool   `json:"bash_ready"`
-	FetchEnabled       bool   `json:"fetch_enabled"`
-	FetchReady         bool   `json:"fetch_ready"`
-	SupervisorDumpable bool   `json:"supervisor_dumpable"`
-	PolicyVersion      string `json:"policy_version,omitempty"`
-	ReadinessError     string `json:"readiness_error,omitempty"`
-	Version            string `json:"version,omitempty"`
-	WorkspaceRoot      string `json:"workspace_root,omitempty"`
-	SkillsRoot         string `json:"skills_root,omitempty"`
-	BashSandbox        string `json:"bash_sandbox,omitempty"`
-	Error              string `json:"error,omitempty"`
+	RuntimeEnv                bool   `json:"runtime_env"`
+	BashEnvVersion            int    `json:"bash_env_version"`
+	OK                        bool   `json:"ok"`
+	BashReady                 bool   `json:"bash_ready"`
+	FetchEnabled              bool   `json:"fetch_enabled"`
+	FetchReady                bool   `json:"fetch_ready"`
+	SupervisorDumpable        bool   `json:"supervisor_dumpable"`
+	PolicyVersion             string `json:"policy_version,omitempty"`
+	ReadinessError            string `json:"readiness_error,omitempty"`
+	Version                   string `json:"version,omitempty"`
+	WorkspaceRoot             string `json:"workspace_root,omitempty"`
+	SkillsRoot                string `json:"skills_root,omitempty"`
+	BashSandbox               string `json:"bash_sandbox,omitempty"`
+	BashSandboxConfigured     string `json:"bash_sandbox_configured,omitempty"`
+	BashSandboxLandlockPolicy string `json:"bash_sandbox_landlock_policy,omitempty"`
+	BashSandboxFallbackReason string `json:"bash_sandbox_fallback_reason,omitempty"`
+	BashSandboxLandlockABI    uint32 `json:"bash_sandbox_landlock_abi,omitempty"`
+	BashSandboxLandlockError  string `json:"bash_sandbox_landlock_error,omitempty"`
+	BashSandboxPtraceBlocked  bool   `json:"bash_sandbox_ptrace_blocked,omitempty"`
+	Error                     string `json:"error,omitempty"`
 }
 
 type runtimeResetResponse struct {
@@ -188,12 +195,14 @@ type runtimeResetResponse struct {
 func NewRemoteRuntimeClient(cfg *config.AgentV3RuntimeConfig, commandTimeout, requestTimeout time.Duration) *RemoteRuntimeClient {
 	endpoint := "http://agent-runtime:8080"
 	authEnv := ""
+	requiredBashSandbox := ""
 	maxOutput := 12000
 	if cfg != nil {
 		if cfg.Endpoint != "" {
 			endpoint = cfg.Endpoint
 		}
 		authEnv = cfg.AuthTokenEnv
+		requiredBashSandbox = cfg.RequiredBashSandbox
 		if cfg.MaxOutputChars > 0 {
 			maxOutput = cfg.MaxOutputChars
 		}
@@ -209,11 +218,12 @@ func NewRemoteRuntimeClient(cfg *config.AgentV3RuntimeConfig, commandTimeout, re
 		token = os.Getenv(authEnv)
 	}
 	return &RemoteRuntimeClient{
-		Endpoint:       strings.TrimRight(endpoint, "/"),
-		AuthToken:      token,
-		HTTPClient:     &http.Client{Timeout: requestTimeout},
-		CommandTimeout: commandTimeout,
-		MaxOutputChars: maxOutput,
+		Endpoint:            strings.TrimRight(endpoint, "/"),
+		AuthToken:           token,
+		HTTPClient:          &http.Client{Timeout: requestTimeout},
+		CommandTimeout:      commandTimeout,
+		MaxOutputChars:      maxOutput,
+		requiredBashSandbox: requiredBashSandbox,
 	}
 }
 
@@ -409,6 +419,9 @@ func (c *RemoteRuntimeClient) Bash(ctx context.Context, req runtimeBashRequest) 
 		if len(req.SkillEnv) > 128 || config.ValidateAgentV3RuntimeEnvLayers(knownLayers...) != nil {
 			return out, errRuntimeEnvResponse
 		}
+	}
+	checkCapability := protected || c != nil && c.requiredBashSandbox != ""
+	if checkCapability {
 		if err := c.checkRuntimeEnvCapability(ctx); err != nil {
 			return out, err
 		}
@@ -435,7 +448,7 @@ func (c *RemoteRuntimeClient) checkRuntimeEnvCapability(ctx context.Context) err
 	if c == nil || c.Endpoint == "" {
 		return errRuntimeEnvCapability
 	}
-	if verified := c.envCapEndpoint.Load(); verified != nil && *verified == c.Endpoint {
+	if verified := c.envCapEndpoint.Load(); c.requiredBashSandbox == "" && verified != nil && *verified == c.Endpoint {
 		return nil
 	}
 	u, err := url.JoinPath(c.Endpoint, "v1/status")
@@ -468,11 +481,19 @@ func (c *RemoteRuntimeClient) checkRuntimeEnvCapability(ctx context.Context) err
 		return errRuntimeEnvCapability
 	}
 	var status runtimeStatusResponse
-	if err := json.Unmarshal(body, &status); err != nil || !status.OK || !status.RuntimeEnv || status.BashEnvVersion != agentV3BashEnvVersion {
+	if err := json.Unmarshal(body, &status); err != nil {
 		return errRuntimeEnvCapability
 	}
-	endpoint := c.Endpoint
-	c.envCapEndpoint.Store(&endpoint)
+	if c.requiredBashSandbox != "" && status.BashSandbox != c.requiredBashSandbox {
+		return fmt.Errorf("agent v3 runtime does not provide required Bash sandbox %q", c.requiredBashSandbox)
+	}
+	if !status.OK || !status.RuntimeEnv || status.BashEnvVersion != agentV3BashEnvVersion {
+		return errRuntimeEnvCapability
+	}
+	if c.requiredBashSandbox == "" {
+		endpoint := c.Endpoint
+		c.envCapEndpoint.Store(&endpoint)
+	}
 	return nil
 }
 

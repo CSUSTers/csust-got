@@ -211,6 +211,11 @@ func (c *AgentV3Config) checkConfig() {
 	if c.Runtime.Endpoint == "" {
 		c.Runtime.Endpoint = agentV3DefaultRuntimeEndpoint
 	}
+	switch c.Runtime.RequiredBashSandbox {
+	case "", "namespace", "proot":
+	default:
+		zap.L().Panic("agent_v3.runtime.required_bash_sandbox must be empty, namespace or proot")
+	}
 	if c.Runtime.NamespaceScope == "" {
 		c.Runtime.NamespaceScope = agentV3DefaultScope
 	}
