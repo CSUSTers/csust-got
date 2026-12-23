@@ -79,6 +79,7 @@ func Init(ctx context.Context) error {
 		)
 	}
 
+	tokenUsageSaves.Store(newInflightTurns())
 	initCronService()
 	return initAgentV3SessionService(ctx)
 }
@@ -151,6 +152,7 @@ func Close() {
 	}
 	closeAgentV3TraceWriter(context.Background())
 	closeAgentV3SessionService()
+	closeTokenUsageSaves()
 	closeTelegramPhotoDownloaders()
 	closeSharedBotHTTPTransport()
 }

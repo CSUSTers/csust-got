@@ -518,23 +518,18 @@ func (a *CustomAgent) streamOneTurn(
 		}
 		return nil, nil, fmt.Errorf("concat turn chunks: %w", err)
 	}
-	if tc := GetTurnContext(ctx); tc != nil && tc.V3 != nil && tc.V3.Trace != nil {
-		tc.V3.Trace.RecordUsage(merged)
-		if finishSpan != nil {
-			attrs := map[string]any{}
-			if merged.ResponseMeta != nil && merged.ResponseMeta.Usage != nil {
-				attrs["prompt_tokens"] = merged.ResponseMeta.Usage.PromptTokens
-				attrs["cached_tokens"] = merged.ResponseMeta.Usage.PromptTokenDetails.CachedTokens
-			}
-			if !tc.Background && !isSubAgent(ctx) {
-				if preview, ok := agentV3TracePreview(merged.Content); ok {
-					attrs["output_preview"] = preview
-				}
-			}
-			finishSpan(nil, attrs)
+	if tc := GetTurnContext(ctx); finishSpan != nil {
+		attrs := map[string]any{}
+		if merged.ResponseMeta != nil && merged.ResponseMeta.Usage != nil {
+			attrs["prompt_tokens"] = merged.ResponseMeta.Usage.PromptTokens
+			attrs["cached_tokens"] = merged.ResponseMeta.Usage.PromptTokenDetails.CachedTokens
 		}
-	} else if finishSpan != nil {
-		finishSpan(nil, nil)
+		if !tc.Background && !isSubAgent(ctx) {
+			if preview, ok := agentV3TracePreview(merged.Content); ok {
+				attrs["output_preview"] = preview
+			}
+		}
+		finishSpan(nil, attrs)
 	}
 	return merged, reasoningChunks, nil
 }

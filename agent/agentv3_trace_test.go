@@ -419,10 +419,12 @@ func TestAgentV3TracePreviewCompactionUsageAndDetachedContext(t *testing.T) {
 	assert.Equal(t, "failed", spans[1].Error)
 
 	trace := NewAgentV3Trace("run_test", -100, 1)
-	trace.RecordUsage(&schema.Message{ResponseMeta: &schema.ResponseMeta{Usage: &schema.TokenUsage{PromptTokens: 10, PromptTokenDetails: schema.PromptTokenDetails{CachedTokens: 4}}}})
-	trace.RecordUsage(&schema.Message{ResponseMeta: &schema.ResponseMeta{Usage: &schema.TokenUsage{PromptTokens: 7, PromptTokenDetails: schema.PromptTokenDetails{CachedTokens: 2}}}})
+	trace.RecordUsage(orm.AgentV3TokenUsage{Prompt: 10, Cached: 4, Completion: 3, Reasoning: 1})
+	trace.RecordUsage(orm.AgentV3TokenUsage{Prompt: 7, Cached: 2, Completion: 5, Reasoning: 2})
 	assert.Equal(t, 17, trace.PromptTokens)
 	assert.Equal(t, 6, trace.CachedTokens)
+	assert.Equal(t, 8, trace.CompletionTokens)
+	assert.Equal(t, 3, trace.ReasoningTokens)
 
 	type ctxKey struct{}
 	parent, cancelParent := context.WithTimeout(context.WithValue(t.Context(), ctxKey{}, "trace-value"), time.Minute)

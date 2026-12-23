@@ -24,6 +24,7 @@ const (
 	agentV3DefaultShutdownGrace           = 60 * time.Second
 	agentV3DefaultCaptureContent          = "preview"
 	agentV3DefaultContextCacheRedisTTL    = "30d"
+	agentV3DefaultTokenUsageRetentionDays = 90
 )
 
 var agentV3FixedTools = []string{"read", "grep", "write", "edit", "bash"}
@@ -43,6 +44,8 @@ type AgentV3Config struct {
 	Observability AgentV3ObservabilityConfig `mapstructure:"observability"`
 	ShutdownGrace string                     `mapstructure:"shutdown_grace"`
 	Concurrency   AgentV3ConcurrencyConfig   `mapstructure:"concurrency"`
+
+	TokenUsageRetentionDays int `mapstructure:"token_usage_retention_days"`
 }
 
 // AgentV3ConcurrencyConfig bounds concurrent agent runs and model calls process-wide; 0 means unlimited.
@@ -342,6 +345,14 @@ func (c *AgentV3Config) ContextCacheTTL() time.Duration {
 		return 30 * 24 * time.Hour
 	}
 	return parseFlexibleDuration(c.ContextCache.RedisTTL, 30*24*time.Hour)
+}
+
+// EffectiveTokenUsageRetentionDays returns how many days the daily token counters are kept, defaulting to 90.
+func (c *AgentV3Config) EffectiveTokenUsageRetentionDays() int {
+	if c == nil || c.TokenUsageRetentionDays <= 0 {
+		return agentV3DefaultTokenUsageRetentionDays
+	}
+	return c.TokenUsageRetentionDays
 }
 
 // EffectiveModel returns the agent-v3 model override or the chat fallback.

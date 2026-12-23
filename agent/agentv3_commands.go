@@ -158,6 +158,8 @@ func agentV3CommandErrorMessage(operation string) string {
 		return "读取 trace 失败，请稍后重试。"
 	case "context_cache":
 		return "读取 context cache 失败，请稍后重试。"
+	case "token_usage":
+		return "读取 token 用量失败，请稍后重试。"
 	case "runtime_status":
 		return "runtime 不可用，请稍后重试。"
 	case "runtime_reset":

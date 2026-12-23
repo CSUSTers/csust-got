@@ -16,6 +16,7 @@ import (
 	"github.com/cloudwego/eino/components/model"
 	"github.com/cloudwego/eino/schema"
 	"go.uber.org/zap"
+	tb "gopkg.in/telebot.v3"
 )
 
 const (
@@ -224,7 +225,7 @@ func (c *agentV3SessionCompactor) compact(ctx context.Context, job agentV3Sessio
 	if modelCfg == nil {
 		return session.Node{}, errAgentV3SessionCompactNoModel
 	}
-	ctx = WithTurnContext(ctx, &TurnContext{Background: true, SessionID: job.sessionID})
+	ctx = WithTurnContext(ctx, &TurnContext{Background: true, SessionID: job.sessionID, ChatID: job.scope.ChatID, BotUser: &tb.User{Username: job.scope.Bot}})
 	mdl, err := c.newModel(ctx, modelCfg)
 	if err != nil {
 		return session.Node{}, err

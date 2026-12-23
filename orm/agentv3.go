@@ -85,6 +85,8 @@ type AgentV3TraceSummary struct {
 	PromptCacheKeyHash      string                    `json:"prompt_cache_key_hash"`
 	PromptTokens            int                       `json:"prompt_tokens"`
 	CachedTokens            int                       `json:"cached_tokens"`
+	CompletionTokens        int                       `json:"completion_tokens"`
+	ReasoningTokens         int                       `json:"reasoning_tokens"`
 	SummaryVersion          int64                     `json:"summary_version"`
 	RawTurnCount            int                       `json:"raw_turn_count"`
 	ToolCallCount           int                       `json:"tool_call_count"`
@@ -291,6 +293,10 @@ func AgentV3GetTraceSummary(ctx context.Context, scope AgentV3Scope) (*AgentV3Tr
 }
 
 func agentV3BaseKey(scope AgentV3Scope) string {
+	return fmt.Sprintf("%s:%d", agentV3BotKey(scope), scope.ChatID)
+}
+
+func agentV3BotKey(scope AgentV3Scope) string {
 	bot := scope.Bot
 	if bot == "" {
 		bot = "bot"
@@ -299,7 +305,7 @@ func agentV3BaseKey(scope AgentV3Scope) string {
 	if platform == "" {
 		platform = "tg"
 	}
-	return wrapKey(fmt.Sprintf("agentv3:%s:%s:%d", bot, platform, scope.ChatID))
+	return wrapKey(fmt.Sprintf("agentv3:%s:%s", bot, platform))
 }
 
 func decodeAgentV3Turns(items []string) []AgentV3Turn {

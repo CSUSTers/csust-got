@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"csust-got/config"
+	"csust-got/orm"
 
 	einoopenai "github.com/cloudwego/eino-ext/components/model/openai"
 	"github.com/cloudwego/eino/components/model"
@@ -32,6 +33,7 @@ type retrySleepFunc func(context.Context, time.Duration) error
 
 type retryingChatModel struct {
 	inner        model.ToolCallingChatModel
+	modelID      string
 	retries      int
 	initialDelay time.Duration
 	idleTimeout  time.Duration
@@ -44,6 +46,7 @@ func newRetryingChatModel(inner model.ToolCallingChatModel, cfg *config.Model) m
 	}
 	return &retryingChatModel{
 		inner:        inner,
+		modelID:      cfg.Model,
 		retries:      cfg.RetryCount(),
 		initialDelay: cfg.RetryInitialDelay(),
 		idleTimeout:  cfg.StreamIdleTimeoutDuration(),
@@ -59,6 +62,7 @@ const (
 // streamAttempt is one upstream stream whose context can be cancelled by the idle watchdog.
 type streamAttempt struct {
 	reader   *schema.StreamReader[*schema.Message]
+	usage    orm.AgentV3TokenUsage
 	cancel   context.CancelFunc
 	timer    *time.Timer
 	timeout  time.Duration
@@ -160,7 +164,13 @@ func (m *retryingChatModel) Generate(ctx context.Context, input []*schema.Messag
 			return nil, err
 		}
 		defer limiter.release()
-		return m.inner.Generate(ctx, input, opts...)
+		msg, err := m.inner.Generate(ctx, input, opts...)
+		if err == nil {
+			var usage orm.AgentV3TokenUsage
+			mergeTokenUsage(&usage, msg)
+			recordTokenUsage(ctx, m.modelID, usage)
+		}
+		return msg, err
 	})
 }
 
@@ -191,13 +201,9 @@ func (m *retryingChatModel) WithTools(tools []*schema.ToolInfo) (model.ToolCalli
 	if err != nil {
 		return nil, err
 	}
-	return &retryingChatModel{
-		inner:        withTools,
-		retries:      m.retries,
-		initialDelay: m.initialDelay,
-		idleTimeout:  m.idleTimeout,
-		sleep:        m.sleep,
-	}, nil
+	bound := *m
+	bound.inner = withTools
+	return &bound, nil
 }
 
 func retryModelCall[T any](ctx context.Context, m *retryingChatModel, op string, run func() (T, error)) (T, error) {
@@ -273,6 +279,7 @@ func (m *retryingChatModel) forwardStreamWithRetry(ctx context.Context, input []
 	closeCurrent := func() {
 		if current != nil {
 			current.close()
+			recordTokenUsage(ctx, m.modelID, current.usage)
 			current = nil
 		}
 		if currentLimiter != nil {
@@ -322,6 +329,7 @@ func (m *retryingChatModel) forwardStreamWithRetry(ctx context.Context, input []
 			continue
 		}
 		current.touch()
+		mergeTokenUsage(&current.usage, chunk)
 		if closed := out.Send(chunk, nil); closed {
 			return
 		}

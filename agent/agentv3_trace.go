@@ -17,7 +17,6 @@ import (
 	"csust-got/config"
 	"csust-got/orm"
 
-	"github.com/cloudwego/eino/schema"
 	"go.uber.org/zap"
 	"gopkg.in/natefinch/lumberjack.v2"
 )
@@ -52,6 +51,8 @@ type AgentV3Trace struct {
 	PromptCacheKeyHash      string             `json:"prompt_cache_key_hash"`
 	PromptTokens            int                `json:"prompt_tokens"`
 	CachedTokens            int                `json:"cached_tokens"`
+	CompletionTokens        int                `json:"completion_tokens"`
+	ReasoningTokens         int                `json:"reasoning_tokens"`
 	SummaryVersion          int64              `json:"summary_version"`
 	RawTurnCount            int                `json:"raw_turn_count"`
 	ToolCallCount           int                `json:"tool_call_count"`
@@ -130,14 +131,15 @@ func (t *AgentV3Trace) StartSpan(ctx context.Context, name string, attrs map[str
 }
 
 // RecordUsage adds model token usage to the trace.
-func (t *AgentV3Trace) RecordUsage(msg *schema.Message) {
-	if t == nil || msg == nil || msg.ResponseMeta == nil || msg.ResponseMeta.Usage == nil {
+func (t *AgentV3Trace) RecordUsage(usage orm.AgentV3TokenUsage) {
+	if t == nil {
 		return
 	}
-	usage := msg.ResponseMeta.Usage
 	t.mu.Lock()
-	t.PromptTokens += usage.PromptTokens
-	t.CachedTokens += usage.PromptTokenDetails.CachedTokens
+	t.PromptTokens += int(usage.Prompt)
+	t.CachedTokens += int(usage.Cached)
+	t.CompletionTokens += int(usage.Completion)
+	t.ReasoningTokens += int(usage.Reasoning)
 	t.mu.Unlock()
 }
 
@@ -222,6 +224,8 @@ func (t *AgentV3Trace) finish(saveCtx context.Context, scope orm.AgentV3Scope) {
 		PromptCacheKeyHash:      t.PromptCacheKeyHash,
 		PromptTokens:            t.PromptTokens,
 		CachedTokens:            t.CachedTokens,
+		CompletionTokens:        t.CompletionTokens,
+		ReasoningTokens:         t.ReasoningTokens,
 		SummaryVersion:          t.SummaryVersion,
 		RawTurnCount:            t.RawTurnCount,
 		ToolCallCount:           t.ToolCallCount,

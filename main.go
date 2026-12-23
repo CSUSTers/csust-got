@@ -212,6 +212,7 @@ func registerBaseHandler(bot *Bot) {
 
 	bot.Handle("/getvoice", base.GetVoice)
 	bot.Handle("/trace_last", agentv3.TraceLastCommand)
+	bot.Handle("/token_usage", agentv3.TokenUsageCommand)
 	bot.Handle("/context_cache", agentv3.ContextCacheCommand)
 	bot.Handle("/runtime_status", agentv3.RuntimeStatusCommand)
 	bot.Handle("/runtime_reset", agentv3.RuntimeResetCommand)

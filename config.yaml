@@ -164,6 +164,7 @@ agent_v3:
     trace_max_backups: 5
     trace_queue: 256 # 异步写入队列长度, 满则丢弃并计数
   shutdown_grace: "60s" # 收到退出信号后等待进行中对话轮次完成的最长时间
+  token_usage_retention_days: 90 # /token_usage 的每日 token 用量在 Redis 中保留的天数; 详见 docs/agent_token_usage.md
   # 进程级并发上限, 0 或省略表示不限制; 详见 docs/agent_loop.md
   concurrency:
     max_runs: 0 # 同时运行的 agent 轮次数, 超出时直接回复 busy_message 不排队
