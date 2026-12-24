@@ -314,7 +314,7 @@ whatis - <text> 简明解释一个概念（也支持正则触发）
 think - <text> 深度思考模式
 summary - 总结回复的内容（需要回复消息使用）
 trace_last - 查看最近一次 Agent v3 trace 摘要【Admin】
-token_usage - 查看本聊天各模型的 token 用量；回复 agent 的回答时查看该对话串的用量【Admin】
+token_usage - 查看本聊天各模型的 token 用量；回复 agent 的回答时查看该对话串的用量
 context_cache - 查看最近一次 Agent v3 上下文缓存摘要【Admin】
 runtime_status - 查看远程 Agent Runtime 状态【Admin】
 runtime_reset - confirm 重置本聊天的 Agent Runtime 工作区【Admin】

@@ -1,6 +1,6 @@
 # Agent token 用量统计
 
-Bot 记录每次模型调用的 token 用量，按聊天和按对话串分别累计，用 `/token_usage` 查看，也可以让 agent 回答一个对话串用了多少。数字取自模型服务商随响应返回的 `usage`，Bot 不自行估算；agent-runtime 不经手模型调用，不参与统计。
+Bot 记录每次模型调用的 token 用量，按聊天和按对话串分别累计，所有人都可以用 `/token_usage` 查看，也可以直接问 agent。数字取自模型服务商随响应返回的 `usage`，Bot 不自行估算；agent-runtime 不经手模型调用，不参与统计。
 
 **费用以服务商账单为准。** 这里的数字只用来了解用量和分布，不含价格。
 
@@ -23,7 +23,6 @@ Bot 记录每次模型调用的 token 用量，按聊天和按对话串分别累
 |:--|--:|--:|--:|--:|--:|
 | `qwen-xxx` | 12（2 次无数据） | 45.2万 | 63% | 8210 | 5120 |
 
-- 权限与 `/trace_last` 相同：群内仅管理员（按 Telegram「可限制成员」权限判定），私聊不限。
 - 合计是输入加输出。输入包含命中缓存的部分，「缓存」是它占输入的比例；输出包含「推理」。
 - 表格通过 Telegram 富文本接口 `sendRichMessage` 发送。接口拒绝时记录 warning `agentv3: failed to send token usage as a rich message, falling back to plain text`，改发同样内容的纯文本。
 - 模型按 `model.model`（发给服务商的模型 ID）区分，不同服务商的同名模型合并计算。
@@ -31,20 +30,19 @@ Bot 记录每次模型调用的 token 用量，按聊天和按对话串分别累
 
 ## 查看一个对话串
 
-一次提问和之后续接它的所有轮次（`session.load_context: true` 时包括后续命令）是一个对话串，同一条回答下的不同分支合并计算。有两种问法，都要**回复 agent 在这个对话串里的回答**，最好是最近的一条：
-
-| 问法 | 权限 | 结果 |
-| --- | --- | --- |
-| 发送 `/token_usage` | 与上面相同 | 直接读取记录，不调用模型 |
-| 用自然语言提问，例如「这轮对话一共用了多少 token」 | 能与该 agent 对话的成员都可以问 | agent 加载内置 skill `token-usage` 后回答，数字不含这次提问 |
-
-模型用 `load_skill` 加载 `token-usage` 时，Bot 在说明后面附上当前的用量表。它不跨轮恢复，每次提问都重新加载，所以数字总是最新的。
-
-这样的提问是一轮普通的续聊，模型会重新读取整段上下文，本身也消耗 token；只想看数字时用命令更省。
+一次提问和之后续接它的所有轮次（`session.load_context: true` 时包括后续命令）是一个对话串，同一条回答下的不同分支合并计算。用 `/token_usage` **回复 agent 在这个对话串里的回答**即可查看，最好回复最近的一条。
 
 - 统计覆盖该对话串的所有模型调用，包括失败的轮次和后台压缩。上下文超限后重建的对话仍算同一个对话串。
-- 能查询的前提是[会话归档](agent_session_context.md)还在：闲置超过 `agent_v3.session.ttl`（默认 24h）后，归档在每日清理时删除，之后查不到这个对话串；再回复它时按新的对话串计算。`agent_v3.session.enable: false` 时查不到对话串的用量，也不提供 `token-usage`。
+- 能查询的前提是[会话归档](agent_session_context.md)还在：闲置超过 `agent_v3.session.ttl`（默认 24h）后，归档在每日清理时删除，之后查不到这个对话串；再回复它时按新的对话串计算。`agent_v3.session.enable: false` 时查不到对话串的用量。
 - 回复用户自己的提问、进度消息、错误提示，或没有归档的回答（例如被输出上限截断，或 `session.save_context: false` 时的首次回答）时找不到对话串，命令会提示改为回复 agent 的回答。接着这些消息提问会开始新的对话串，不含之前的用量。
+
+## 直接问 agent
+
+也可以用自然语言问 agent，例如「今天用了多少 token」或「这轮对话一共用了多少 token」；问对话串时，同样要回复 agent 在其中的回答。
+
+模型用 `load_skill` 加载内置 skill `token-usage` 时，Bot 在说明后面附上该对话串（不含这次提问）和整个聊天的用量表。它不跨轮恢复，每次提问都重新加载，所以数字总是最新的。
+
+这样的提问是一轮普通的对话，本身也消耗 token；只想看数字时用命令更省。
 
 ## 写入与关停
 
@@ -56,7 +54,7 @@ Bot 记录每次模型调用的 token 用量，按聊天和按对话串分别累
 
 | 键名 / 路径 | 类型 | 默认值 | 不配置时的行为 | 需要挂载 / 环境变量 / TZ |
 | --- | --- | --- | --- | --- |
-| `agent_v3.token_usage_retention_days` | 配置项 | `90` | 每日统计保留 90 天；小于等于零同样按 90 处理。小于 30 时 `/token_usage` 只显示保留期内的天数 | 无 |
+| `agent_v3.token_usage_retention_days` | 配置项 | `90` | 每日统计保留 90 天；小于等于零同样按 90 处理。小于 30 时只显示保留期内的天数 | 无 |
 | `agent_v3.skills.inject_builtin` | 已有配置项 | `true` | 所有主 agent 都有 `token-usage`；设为 `false` 时它和其他内置 skill 一起关闭，`/token_usage` 不受影响 | 无 |
 
 Redis key，均为 Hash：
@@ -66,7 +64,7 @@ Redis key，均为 Hash：
 | `<prefix>:agentv3:<bot>:tg:token_usage:<YYYY-MM-DD>` | `<chatID>:<model>:<counter>` | 当天最后一次写入后 `token_usage_retention_days` 天，修改该值不影响往日的 key |
 | `<prefix>:agentv3:<bot>:tg:<chatID>:token_usage:<会话 ID>` | `<run ID>:<model>:<counter>`；后台压缩的 run ID 为空 | 最后一次写入后 `agent_v3.session.ttl` 加 48 小时 |
 
-`counter` 是 `calls`、`unreported`、`prompt`、`cached`、`completion` 或 `reasoning`，为零的不写入。现有 [Redis 配置](../redis.conf) 使用 `allkeys-lfu`，内存不足时旧统计可能提前被淘汰。
+`counter` 是 `calls`、`unreported`、`prompt`、`cached`、`completion` 或 `reasoning`，为零的不写入。现有 [Redis 配置](../redis.conf) 开启了 AOF 落盘，重启后统计仍在；没有设置 `maxmemory`，因此不会淘汰数据。部署时若设了上限，`allkeys-lfu` 可能提前淘汰旧统计。
 
 时区：不依赖 `TZ`，固定按北京时间分天。
 

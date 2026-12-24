@@ -98,15 +98,14 @@ func closeTokenUsageSaves() {
 
 // TokenUsageCommand shows the token usage of this chat per model, or of one conversation as a reply to one of its answers.
 func TokenUsageCommand(ctx tb.Context) error {
-	if !canManageAgentV3Memory(ctx) {
-		return ctx.Reply("只有管理员可以查看 token 用量。")
-	}
-	report := chatTokenUsage
+	var text string
+	var err error
 	// Without a reply of its own, a message in a forum topic replies to the creation of the topic.
 	if reply := ctx.Message().ReplyTo; reply != nil && reply.TopicCreated == nil {
-		report = conversationTokenUsage
+		text, err = conversationTokenUsage(ctx)
+	} else {
+		text, err = chatTokenUsage(context.Background(), agentV3ScopeFromContext(ctx))
 	}
-	text, err := report(ctx)
 	if errors.Is(err, session.ErrMiss) {
 		return ctx.Reply("没有找到这条消息所在的对话串。请回复 agent 的回答；对话停止一段时间后，记录会被清理。")
 	}
@@ -123,9 +122,9 @@ func TokenUsageCommand(ctx tb.Context) error {
 	return orm.StoreBotMessageLifecycle(sent, ctx.Bot().Me.ID, true)
 }
 
-func chatTokenUsage(ctx tb.Context) (string, error) {
+func chatTokenUsage(ctx context.Context, scope orm.AgentV3Scope) (string, error) {
 	days := min(agentV3TokenUsageDays, config.BotConfig.AgentV3.EffectiveTokenUsageRetentionDays())
-	usage, err := orm.AgentV3GetTokenUsage(context.Background(), agentV3ScopeFromContext(ctx), beijingNow(), days)
+	usage, err := orm.AgentV3GetTokenUsage(ctx, scope, beijingNow(), days)
 	return formatTokenUsage(usage), err
 }
 
@@ -150,11 +149,12 @@ func conversationTokenUsage(ctx tb.Context) (string, error) {
 	return tokenUsageTable("这个对话串", usage), err
 }
 
-// turnTokenUsage tells the model what its conversation has used before the current question.
+// turnTokenUsage tells the model what its conversation has used before the current question, and what the chat has used.
 func turnTokenUsage(ctx context.Context) (string, error) {
 	tc := GetTurnContext(ctx)
-	usage, err := orm.AgentV3GetSessionTokenUsage(ctx, tc.V3.Scope, tc.SessionID, tc.RunID)
-	return tokenUsageTable("这个对话串（不含这次提问）", usage), err
+	conversation, err := orm.AgentV3GetSessionTokenUsage(ctx, tc.V3.Scope, tc.SessionID, tc.RunID)
+	chat, chatErr := chatTokenUsage(ctx, tc.V3.Scope)
+	return tokenUsageTable("这个对话串（不含这次提问）", conversation) + "\n\n" + chat, errors.Join(err, chatErr)
 }
 
 // formatTokenUsage reports the sums of today, of 7 days and of all given days; days starts with today.

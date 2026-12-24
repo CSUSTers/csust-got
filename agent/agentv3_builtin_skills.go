@@ -29,17 +29,12 @@ func buildAgentV3BuiltinSkillSnapshot(chatCfg *config.AgentConfig, cfg *config.A
 			Content:     agentV3SearXNGSkillContract(),
 		})
 	}
-	if cfg.Session.Enabled() {
-		descriptors = append(descriptors, agentV3SkillDescriptor{
-			Name:        "token-usage",
-			Description: "Tell how many tokens this conversation has used. Must be explicitly loaded via load_skill for every such question (never auto-restored); the current numbers come with it.",
-			Content:     agentV3TokenUsageSkillContract,
-			live:        turnTokenUsage,
-		})
-	}
-	if len(descriptors) == 0 {
-		return emptyAgentV3SkillSnapshot(agentV3SkillSourceBuiltin)
-	}
+	descriptors = append(descriptors, agentV3SkillDescriptor{
+		Name:        "token-usage",
+		Description: "Tell how many tokens this conversation or the whole chat has used. Must be explicitly loaded via load_skill for every such question (never auto-restored); the current numbers come with it.",
+		Content:     agentV3TokenUsageSkillContract,
+		live:        turnTokenUsage,
+	})
 
 	snapshot, err := newAgentV3SkillSnapshot(agentV3SkillSourceBuiltin, descriptors)
 	if err != nil {
@@ -50,13 +45,11 @@ func buildAgentV3BuiltinSkillSnapshot(chatCfg *config.AgentConfig, cfg *config.A
 
 const agentV3TokenUsageSkillContract = `# Token usage
 
-The table below shows the tokens that this conversation has used per model, without the current question. 缓存 is the share of 输入 that came from the cache; 推理 is part of 输出.
+The first table below shows the tokens that this conversation has used per model, without the current question. The tables after it show the whole chat. 缓存 is the share of 输入 that came from the cache; 推理 is part of 输出.
 
-Answer from this table. Tables of earlier turns are outdated.
+Answer from the table that fits the question and say what it covers. Tables of earlier turns are outdated.
 
-If there is no record, either the question is not a reply to an answer of that conversation, or the conversation ended too long ago and its record was deleted: tell the user both.
-
-The command /token_usage shows the usage of the whole chat if it is not sent as a reply; in groups only administrators can use it.
+If the user asks about the conversation and there is no record of it, either the question is not a reply to an answer of that conversation, or its record is not kept: tell the user both.
 `
 
 func agentV3SearXNGSkillContract() string {

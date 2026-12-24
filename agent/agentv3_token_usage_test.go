@@ -358,15 +358,15 @@ func TestTokenUsageOfBackgroundCallsBelongsToTheChat(t *testing.T) {
 		c := attachCompactor(t, f, config.AgentV3SessionCompactConfig{Enable: true, ThresholdTokens: 1, KeepRecentTurns: 2}, reporting("summarizer"))
 		_, _, last := compactChatChain(t, f, cfg, c)
 		requireTokenUsage(t, "sessionbot", map[string]orm.AgentV3TokenUsage{"summarizer": usage})
-		require.Equal(t, tokenUsageTable("这个对话串", map[string]orm.AgentV3TokenUsage{"summarizer": usage}), f.askTokenUsage(t, tb.ChatPrivate, &tb.Message{ID: last}))
+		require.Equal(t, tokenUsageTable("这个对话串", map[string]orm.AgentV3TokenUsage{"summarizer": usage}), f.askTokenUsage(t, &tb.Message{ID: last}))
 	})
 }
 
 // askTokenUsage sends /token_usage as a reply to replyTo and returns the only answer: the Markdown of a rich message or a plain text.
-func (f *agentSessionFixture) askTokenUsage(t *testing.T, chatType tb.ChatType, replyTo *tb.Message) string {
+func (f *agentSessionFixture) askTokenUsage(t *testing.T, replyTo *tb.Message) string {
 	t.Helper()
 	message := sessionMessage(10, 7, 0, "/token_usage")
-	message.Chat.Type, message.ReplyTo = chatType, replyTo
+	message.ReplyTo = replyTo
 	ctx := &replyCaptureContext{Context: f.bot.NewContext(tb.Update{Message: message})}
 	transport := f.telegramClient.Transport
 	defer func() { f.telegramClient.Transport = transport }()
@@ -395,9 +395,8 @@ func (f *agentSessionFixture) askTokenUsage(t *testing.T, chatType tb.ChatType, 
 func TestTokenUsageCommand(t *testing.T) {
 	avoidMidnight()
 	f := newAgentSessionFixture(t)
-	run := func(chatType tb.ChatType) string { return f.askTokenUsage(t, chatType, nil) }
-	require.Equal(t, "只有管理员可以查看 token 用量。", run(tb.ChatSuperGroup))
-	require.Equal(t, "**本聊天的 token 用量**\n\n**今天**：没有记录\n\n**近 7 天**：没有记录\n\n**近 30 天**：没有记录", run(tb.ChatPrivate))
+	run := func() string { return f.askTokenUsage(t, nil) }
+	require.Equal(t, "**本聊天的 token 用量**\n\n**今天**：没有记录\n\n**近 7 天**：没有记录\n\n**近 30 天**：没有记录", run())
 
 	scope := agentV3ScopeFromContext(f.bot.NewContext(tb.Update{Message: sessionMessage(10, 7, 0, "")}))
 	otherChat := scope
@@ -427,20 +426,20 @@ func TestTokenUsageCommand(t *testing.T) {
 		today  = "**本聊天的 token 用量**\n\n**今天**：共 46.0万 token" + header + main + silent
 	)
 	require.Equal(t, today+"\n\n**近 7 天**：共 47.3万 token"+header+main+silent+vision+
-		"\n\n**近 30 天**：共 1.20亿 token"+header+"\n| `main` | 14（2 次无数据） | 1.20亿 | 0% | 8311 | 5120 |"+silent+vision, run(tb.ChatPrivate))
+		"\n\n**近 30 天**：共 1.20亿 token"+header+"\n| `main` | 14（2 次无数据） | 1.20亿 | 0% | 8311 | 5120 |"+silent+vision, run())
 
 	config.BotConfig.AgentV3.TokenUsageRetentionDays = 3
 	threeDays := today + "\n\n**近 3 天**：共 46.0万 token" + header + main + silent
-	require.Equal(t, threeDays, run(tb.ChatPrivate))
+	require.Equal(t, threeDays, run())
 	stored, err := orm.GetBotMessageLifecycle(t.Context(), scope.ChatID, f.finalID)
 	require.NoError(t, err)
 	require.Equal(t, threeDays, stored.Message.Text)
 
 	f.failDelivery = true
-	require.Equal(t, strings.NewReplacer("**", "", "`", "").Replace(threeDays), run(tb.ChatPrivate), "Telegram refused the rich message")
+	require.Equal(t, strings.NewReplacer("**", "", "`", "").Replace(threeDays), run(), "Telegram refused the rich message")
 
 	f.mini.SetError("ERR fixture failure")
-	require.Equal(t, "读取 token 用量失败，请稍后重试。", run(tb.ChatPrivate))
+	require.Equal(t, "读取 token 用量失败，请稍后重试。", run())
 }
 
 func TestTokenUsageOfAConversation(t *testing.T) {
@@ -469,13 +468,14 @@ func TestTokenUsageOfAConversation(t *testing.T) {
 		require.NoError(t, tokenUsageSaves.Load().wait(t.Context()))
 		return id
 	}
-	table := func(title string, calls int) string {
+	used := func(calls int) map[string]orm.AgentV3TokenUsage {
 		usage := perCall
 		for range calls - 1 {
 			usage = usage.Add(perCall)
 		}
-		return tokenUsageTable(title, map[string]orm.AgentV3TokenUsage{"main": usage})
+		return map[string]orm.AgentV3TokenUsage{"main": usage}
 	}
+	table := func(title string, calls int) string { return tokenUsageTable(title, used(calls)) }
 
 	first := chat("first question", 0)
 	chat("another conversation", 0)
@@ -483,36 +483,40 @@ func TestTokenUsageOfAConversation(t *testing.T) {
 	third := chat("how many tokens did we use?", second)
 	fourth := chat("and now?", third)
 	results := lo.FilterMap(stub.capturedInputs()[6], func(msg *schema.Message, _ int) (string, bool) { return msg.Content, msg.Role == schema.Tool })
-	loaded := agentV3LoadedSkillResponse(skills.Skills[0]) + "\n\n"
-	require.Equal(t, []string{loaded + table("这个对话串（不含这次提问）", 2), loaded + table("这个对话串（不含这次提问）", 4)}, results)
+	loaded := func(conversation, chat int) string {
+		days := make([]map[string]orm.AgentV3TokenUsage, agentV3TokenUsageDays)
+		days[0] = used(chat)
+		return agentV3LoadedSkillResponse(skills.Skills[0]) + "\n\n" + table("这个对话串（不含这次提问）", conversation) + "\n\n" + formatTokenUsage(days)
+	}
+	require.Equal(t, []string{loaded(2, 4), loaded(4, 6)}, results)
 	for _, id := range []int{first, second, third, fourth} {
-		require.Equal(t, table("这个对话串", 6), f.askTokenUsage(t, tb.ChatPrivate, &tb.Message{ID: id}))
+		require.Equal(t, table("这个对话串", 6), f.askTokenUsage(t, &tb.Message{ID: id}))
 	}
 
 	config.BotConfig.AgentV3.Session.ContextOverflow.MaxTokens = 1
 	rebuilt := chat("too long for the context", fourth)
 	require.Nil(t, f.node(t, rebuilt).Parent)
-	require.Equal(t, table("这个对话串", 7), f.askTokenUsage(t, tb.ChatPrivate, &tb.Message{ID: rebuilt}))
+	require.Equal(t, table("这个对话串", 7), f.askTokenUsage(t, &tb.Message{ID: rebuilt}))
 	config.BotConfig.AgentV3.Session.ContextOverflow.MaxTokens = 0
 	require.NoError(t, f.repo.RejectContext(t.Context(), f.scope(), f.node(t, rebuilt).Ref, agentV3SessionContextKey(cfg)))
 	rebuilt = chat("refused by the provider", rebuilt)
 	require.Nil(t, f.node(t, rebuilt).Parent)
-	require.Equal(t, table("这个对话串", 8), f.askTokenUsage(t, tb.ChatPrivate, &tb.Message{ID: rebuilt}))
+	require.Equal(t, table("这个对话串", 8), f.askTokenUsage(t, &tb.Message{ID: rebuilt}))
 
 	const unknown = "没有找到这条消息所在的对话串。请回复 agent 的回答；对话停止一段时间后，记录会被清理。"
-	require.Equal(t, unknown, f.askTokenUsage(t, tb.ChatPrivate, &tb.Message{ID: 9}))
-	require.Equal(t, "只有管理员可以查看 token 用量。", f.askTokenUsage(t, tb.ChatSuperGroup, &tb.Message{ID: first}))
+	require.Equal(t, unknown, f.askTokenUsage(t, &tb.Message{ID: 9}))
+
 	topic := &tb.Message{ID: 9, TopicCreated: &tb.Topic{Name: "topic"}}
-	require.Contains(t, f.askTokenUsage(t, tb.ChatPrivate, topic), table("近 30 天", 9))
+	require.Contains(t, f.askTokenUsage(t, topic), table("近 30 天", 9))
 	f.mini.SetTime(time.Now().Add(2 * time.Hour))
-	require.Equal(t, table("这个对话串", 8), f.askTokenUsage(t, tb.ChatPrivate, &tb.Message{ID: rebuilt}))
+	require.Equal(t, table("这个对话串", 8), f.askTokenUsage(t, &tb.Message{ID: rebuilt}))
 	require.NoError(t, f.service.Collect(t.Context()))
-	require.Equal(t, unknown, f.askTokenUsage(t, tb.ChatPrivate, &tb.Message{ID: rebuilt}), "a lookup does not keep the archive")
+	require.Equal(t, unknown, f.askTokenUsage(t, &tb.Message{ID: rebuilt}), "a lookup does not keep the archive")
 	f.mini.SetError("ERR fixture failure")
-	require.Equal(t, "读取 token 用量失败，请稍后重试。", f.askTokenUsage(t, tb.ChatPrivate, &tb.Message{ID: first}))
+	require.Equal(t, "读取 token 用量失败，请稍后重试。", f.askTokenUsage(t, &tb.Message{ID: first}))
 	turn := &TurnContext{V3: &AgentV3TurnState{SkillCatalog: mustAgentV3SkillCatalog(t, agentV3SkillSourceBuiltin, skills.Skills[0])}}
 	_, err := (&loadSkillTool{}).InvokableRun(WithTurnContext(t.Context(), turn), `{"name":"token-usage"}`)
-	require.ErrorContains(t, err, "fixture failure")
+	require.EqualError(t, err, "ERR fixture failure\nERR fixture failure")
 	agentSessionService.Store(nil)
-	require.Equal(t, unknown, f.askTokenUsage(t, tb.ChatPrivate, &tb.Message{ID: first}))
+	require.Equal(t, unknown, f.askTokenUsage(t, &tb.Message{ID: first}))
 }

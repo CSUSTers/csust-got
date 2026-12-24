@@ -39,13 +39,9 @@ func TestSearXNGNativeToolSchemasAreExactAndDefaultOff(t *testing.T) {
 }
 
 func TestSearXNGBuiltinRequiresEnableAndBuiltinInjection(t *testing.T) {
-	disabled := false
-	cfg := &config.AgentV3Config{
-		Skills:  config.AgentV3SkillsConfig{SearXNG: testSearXNGConfig("https://search.example.org")},
-		Session: config.AgentV3SessionConfig{Enable: &disabled},
-	}
+	cfg := &config.AgentV3Config{Skills: config.AgentV3SkillsConfig{SearXNG: testSearXNGConfig("https://search.example.org")}}
 	snapshot := buildAgentV3BuiltinSkillSnapshot(nonRichAgentV3ChatConfig(), cfg)
-	require.Len(t, snapshot.Skills, 1)
+	require.Len(t, snapshot.Skills, 2)
 	skill := snapshot.Skills[0]
 	assert.Equal(t, "searxng", skill.Name)
 	assert.Equal(t, agentV3SkillSourceBuiltin, skill.Source)
@@ -54,12 +50,13 @@ func TestSearXNGBuiltinRequiresEnableAndBuiltinInjection(t *testing.T) {
 		assert.Contains(t, skill.Content, want)
 	}
 
+	disabled := false
 	noInjection := *cfg
 	noInjection.Skills.InjectBuiltin = &disabled
 	assert.Empty(t, buildAgentV3BuiltinSkillSnapshot(nonRichAgentV3ChatConfig(), &noInjection).Skills)
 	noEnable := *cfg
 	noEnable.Skills.SearXNG.Enable = false
-	assert.Empty(t, buildAgentV3BuiltinSkillSnapshot(nonRichAgentV3ChatConfig(), &noEnable).Skills)
+	assert.Len(t, buildAgentV3BuiltinSkillSnapshot(nonRichAgentV3ChatConfig(), &noEnable).Skills, 1)
 
 	startup, err := loadAgentV3StartupSkillSnapshots(t.Context(), cfg, nil)
 	require.NoError(t, err)

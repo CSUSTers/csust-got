@@ -336,7 +336,7 @@ whatis - <text> Concisely explain a concept (also regex-triggered)
 think - <text> Deep thinking mode
 summary - Summarize replied content (reply to a message)
 trace_last - Show the latest Agent v3 trace summary [Admin]
-token_usage - Show this chat's token usage per model; as a reply to an agent's answer, that conversation's usage [Admin]
+token_usage - Show this chat's token usage per model; as a reply to an agent's answer, that conversation's usage
 context_cache - Show the latest Agent v3 context cache summary [Admin]
 runtime_status - Show remote Agent Runtime status [Admin]
 runtime_reset - confirm Reset this chat's Agent Runtime workspace [Admin]

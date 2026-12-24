@@ -623,10 +623,8 @@ func TestBuildAgentV3BuiltinSkillsAndPromptBlock(t *testing.T) {
 	assert.Contains(t, skills[0].Content, "telegram_rich_message")
 	assert.Equal(t, "token-usage", skills[1].Name)
 	disabled := false
-	noSessions := &config.AgentV3Config{Session: config.AgentV3SessionConfig{Enable: &disabled}}
-	assert.Len(t, buildAgentV3BuiltinSkillSnapshot(richAgentV3ChatConfig(), noSessions).Skills, 1)
-	assert.Empty(t, buildAgentV3BuiltinSkillSnapshot(nonRichAgentV3ChatConfig(), noSessions).Skills)
-	assert.Empty(t, buildAgentV3BuiltinSkillSnapshot(nil, noSessions).Skills)
+	assert.Len(t, buildAgentV3BuiltinSkillSnapshot(nonRichAgentV3ChatConfig(), &config.AgentV3Config{}).Skills, 1)
+	assert.Len(t, buildAgentV3BuiltinSkillSnapshot(nil, &config.AgentV3Config{Session: config.AgentV3SessionConfig{Enable: &disabled}}).Skills, 1)
 	assert.Empty(t, buildAgentV3BuiltinSkillSnapshot(richAgentV3ChatConfig(), &config.AgentV3Config{Skills: config.AgentV3SkillsConfig{InjectBuiltin: &disabled}}).Skills)
 
 	assert.Empty(t, buildAgentV3SkillPromptBlock(nil))
