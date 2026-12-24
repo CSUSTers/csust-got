@@ -160,7 +160,7 @@ func TestSendTelegramFileToolSuccessAndLimits(t *testing.T) {
 	tc := &TurnContext{
 		ChatID:        -100500,
 		Bot:           bot,
-		Message:       &tb.Message{ID: 42, ThreadID: 9, Chat: &tb.Chat{ID: -100500}},
+		Message:       &tb.Message{ID: 42, ThreadID: 9, TopicMessage: true, Chat: &tb.Chat{ID: -100500}},
 		RuntimeClient: rt.client("rt-send-secret"),
 		V3:            &AgentV3TurnState{},
 	}
@@ -205,8 +205,10 @@ func TestSendTelegramFileToolSuccessAndLimits(t *testing.T) {
 	// 3. Remaining 2 slots succeed (default max_send_files_per_turn = 3), 4th is rejected.
 	_, err = tool.InvokableRun(ctx, `{"path":"/workspace/crypto_crisis.srt"}`)
 	require.NoError(t, err)
+	tc.Message.TopicMessage = false
 	_, err = tool.InvokableRun(ctx, `{"path":"/workspace/crypto_crisis.srt"}`)
 	require.NoError(t, err)
+	assert.Empty(t, lastThreadID, "a chain of replies in an ordinary group is no topic")
 	_, err = tool.InvokableRun(ctx, `{"path":"/workspace/crypto_crisis.srt"}`)
 	assert.ErrorIs(t, err, errSendFileTurnLimit)
 	assert.Equal(t, 3, sentCount)

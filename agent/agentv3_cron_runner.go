@@ -39,7 +39,7 @@ func (s *agentCronService) generate(ctx context.Context, lease cronjob.Lease) (r
 	defer cancel()
 	task := lease.Task
 	tc := &TurnContext{Bot: s.bot, BotUser: s.bot.Me, ChatID: task.Scope.ChatID, Config: compiled.Config, Background: true, RunID: lease.RunID,
-		Message: &tb.Message{Text: task.Prompt, Unixtime: s.now().Unix(), ThreadID: int(task.ThreadID), Sender: &tb.User{ID: task.CreatorID}, Chat: &tb.Chat{ID: task.Scope.ChatID, Type: tb.ChatType(task.ChatType)}}}
+		Message: &tb.Message{Text: task.Prompt, Unixtime: s.now().Unix(), ThreadID: int(task.ThreadID), TopicMessage: task.ThreadID != 0, Sender: &tb.User{ID: task.CreatorID}, Chat: &tb.Chat{ID: task.Scope.ChatID, Type: tb.ChatType(task.ChatType)}}}
 	ctx = WithTurnContext(ctx, tc)
 	messages, err := prepareAgentV3Turn(ctx, compiled, tc, &RichHistory{})
 	if tc.V3 != nil && tc.V3.Trace != nil {

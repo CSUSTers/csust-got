@@ -164,7 +164,7 @@ func runCronDelegate(ctx context.Context, s *agentCronService, tc *TurnContext, 
 			return cronToolError(err)
 		}
 	}
-	result, err := s.store.Create(ctx, cronjob.CreateRequest{Actor: actor, SourceAgent: tc.Config.Name, ChatType: string(tc.Message.Chat.Type), ThreadID: int64(tc.Message.ThreadID), SourceMessageID: tc.Message.ID, Cron: schedule.Expression(), Timezone: schedule.Timezone(), Prompt: strings.TrimSpace(*args.Prompt), NextRunAt: next, Until: until, Now: now, MaxTasksPerChat: s.cfg.MaxTasksPerChat})
+	result, err := s.store.Create(ctx, cronjob.CreateRequest{Actor: actor, SourceAgent: tc.Config.Name, ChatType: string(tc.Message.Chat.Type), ThreadID: int64(telegramTopicID(tc.Message)), SourceMessageID: tc.Message.ID, Cron: schedule.Expression(), Timezone: schedule.Timezone(), Prompt: strings.TrimSpace(*args.Prompt), NextRunAt: next, Until: until, Now: now, MaxTasksPerChat: s.cfg.MaxTasksPerChat})
 	if err != nil {
 		return cronToolError(err)
 	}

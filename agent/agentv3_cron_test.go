@@ -68,7 +68,7 @@ func newCronFixture(t *testing.T) *cronFixture {
 	s := &agentCronService{cfg: config.BotConfig.AgentV3.CronConfig(), store: orm.NewAgentCronStore(), bot: bot, coordinator: cronjob.Coordinator{Bot: "cronbot", Platform: "tg"}, policy: orm.AgentCronPolicy, now: func() time.Time { return f.now }}
 	s.run, s.report = s.generate, s.sendReport
 	f.s = s
-	f.tc = &TurnContext{Bot: bot, BotUser: bot.Me, ChatID: -100, Config: source, Message: &tb.Message{ID: 50, ThreadID: 77, Chat: &tb.Chat{ID: -100, Type: tb.ChatSuperGroup}, Sender: &tb.User{ID: 7}}}
+	f.tc = &TurnContext{Bot: bot, BotUser: bot.Me, ChatID: -100, Config: source, Message: &tb.Message{ID: 50, ThreadID: 77, TopicMessage: true, Chat: &tb.Chat{ID: -100, Type: tb.ChatSuperGroup}, Sender: &tb.User{ID: 7}}}
 	compiledAgents.Store("source", &CompiledAgent{Name: "source", Config: source})
 	compiledAgents.Store("runner", &CompiledAgent{Name: "runner", Config: cc, PromptTemplate: template.Must(template.New("prompt").Parse("runner template"))})
 	cronService.Store(s)

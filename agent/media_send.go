@@ -236,8 +236,8 @@ func sendTelegramWorkspaceFileAttempt(
 	fields := map[string]string{
 		telegramFieldChatID: strconv.FormatInt(tc.ChatID, 10),
 	}
-	if tc.Message != nil && tc.Message.ThreadID != 0 {
-		fields[telegramFieldMessageThreadID] = strconv.Itoa(tc.Message.ThreadID)
+	if topic := telegramTopicID(tc.Message); topic != 0 {
+		fields[telegramFieldMessageThreadID] = strconv.Itoa(topic)
 	}
 	if tc.Message != nil && tc.Message.ID > 0 {
 		replyJSON, marshalErr := json.Marshal(telegramReplyParameters{
@@ -277,6 +277,15 @@ func sendTelegramWorkspaceFileAttempt(
 		return nil, telegramMultipartStreamResult{}, err
 	}
 	return msg, res, nil
+}
+
+// telegramTopicID returns the forum topic of the message or 0. Replies in ordinary groups carry a thread ID, too,
+// but Telegram accepts it only for topics.
+func telegramTopicID(message *tb.Message) int {
+	if message == nil || !message.TopicMessage {
+		return 0
+	}
+	return message.ThreadID
 }
 
 func resolveSendTelegramMethod(sendAs, ext string) (string, string, bool, error) {
