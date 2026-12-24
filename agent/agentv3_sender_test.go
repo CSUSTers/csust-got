@@ -54,7 +54,7 @@ func TestBuildAgentV3UserMessageNamesCurrentSender(t *testing.T) {
 		{
 			name:     "last speaker in context is not the sender",
 			cc:       templated,
-			tc:       &TurnContext{Message: &tb.Message{ID: 30, Payload: "who am I", Sender: alice}, Trigger: &config.AgentTrigger{Command: "chat"}},
+			tc:       &TurnContext{Message: &tb.Message{ID: 30, Text: "/chat who am I", Sender: alice}},
 			history:  history,
 			contains: []string{aliceBlock, `username="bob"`, `<USER_INPUT from="Alice &lt;A&amp;B&gt;" username="alice">who am I</USER_INPUT>`},
 		},

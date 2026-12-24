@@ -182,7 +182,7 @@ func Chat(tbCtx tb.Context, agentConfig *config.AgentConfig, trigger *config.Age
 	}
 
 	// Extract user input
-	input := extractInput(msg, trigger)
+	input := extractInput(msg)
 	if input == "" {
 		return nil
 	}
@@ -392,7 +392,7 @@ func saveAgentV3Delivery(ctx context.Context, tbCtx tb.Context, tc *TurnContext,
 		sent.Text = response
 		_ = SaveResponse(sent, tbCtx.Message())
 	}
-	if err := saveAgentV3TurnPair(ctx, tc, extractInput(tbCtx.Message(), tc.Trigger), response, sent.ID); err != nil {
+	if err := saveAgentV3TurnPair(ctx, tc, extractInput(tbCtx.Message()), response, sent.ID); err != nil {
 		if tc != nil && tc.V3 != nil && tc.V3.Trace != nil {
 			tc.V3.Trace.SetError(err)
 		}

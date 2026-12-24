@@ -14,19 +14,11 @@ import (
 )
 
 var (
-	captionCommandRegex = regexp.MustCompile(`^/([0-9a-zA-Z_]+)(?:@([^\s@]+))?(?:\s+([\s\S]*))?$`)
+	captionCommandRegex = regexp.MustCompile(`^/([0-9a-zA-Z_]+)(?:@([^\s@]+))?(?:\s|$)`)
 	regexHandlers       []struct {
 		Regex *regexp.Regexp
 		Func  func(Context) error
 	}
-)
-
-type agentTriggerKind uint8
-
-const (
-	agentTriggerCommand agentTriggerKind = iota
-	agentTriggerRegex
-	agentTriggerReply
 )
 
 func handleAgentConfig(ctx Context, agentConfig *config.AgentConfig, trigger *config.AgentTrigger) error {
@@ -56,7 +48,7 @@ func dispatchCaptionCommand(ctx Context) (bool, error) {
 	if len(match) == 0 {
 		return false, nil
 	}
-	cmdName, botName, payload := match[1], match[2], strings.TrimSpace(match[3])
+	cmdName, botName := match[1], match[2]
 	if botName != "" && (ctx.Bot() == nil || ctx.Bot().Me == nil || !strings.EqualFold(ctx.Bot().Me.Username, botName)) {
 		return true, nil
 	}
@@ -69,8 +61,7 @@ func dispatchCaptionCommand(ctx Context) (bool, error) {
 		}
 		for _, trigger := range agentConfig.Trigger {
 			if trigger != nil && trigger.Command == cmdName {
-				msg.Payload = payload
-				return true, handleAgentConfig(ctx, agentConfig, agentInvocationTrigger(trigger, agentTriggerCommand))
+				return true, handleAgentConfig(ctx, agentConfig, agentInvocationTrigger(trigger, false))
 			}
 		}
 	}
@@ -114,7 +105,7 @@ func customHandler(ctx Context) error {
 					continue
 				}
 				if trigger, ok := agentConfig.TriggerOnReply(); ok {
-					return handleAgentConfig(ctx, agentConfig, agentInvocationTrigger(trigger, agentTriggerReply))
+					return handleAgentConfig(ctx, agentConfig, agentInvocationTrigger(trigger, true))
 				}
 			}
 		}
@@ -136,23 +127,14 @@ func registerAgentConfigHandler(bot *Bot) {
 				continue
 			}
 			bot.Handle("/"+trigger.Command, func(ctx Context) error {
-				return handleAgentConfig(ctx, agentConfig, agentInvocationTrigger(trigger, agentTriggerCommand))
+				return handleAgentConfig(ctx, agentConfig, agentInvocationTrigger(trigger, false))
 			})
 		}
 	}
 }
 
-func agentInvocationTrigger(trigger *config.AgentTrigger, kind agentTriggerKind) *config.AgentTrigger {
-	switch kind {
-	case agentTriggerCommand:
-		return &config.AgentTrigger{Command: trigger.Command, Hint: trigger.Hint}
-	case agentTriggerRegex:
-		return &config.AgentTrigger{Regex: trigger.Regex, Hint: trigger.Hint}
-	case agentTriggerReply:
-		return &config.AgentTrigger{Reply: true, Hint: trigger.Hint}
-	default:
-		return &config.AgentTrigger{}
-	}
+func agentInvocationTrigger(trigger *config.AgentTrigger, reply bool) *config.AgentTrigger {
+	return &config.AgentTrigger{Reply: reply, Hint: trigger.Hint}
 }
 
 func initAgentRegexHandlers(agents config.AgentV3Configs) {
@@ -174,7 +156,7 @@ func initAgentRegexHandlers(agents config.AgentV3Configs) {
 				Regex *regexp.Regexp
 				Func  func(Context) error
 			}{Regex: re, Func: func(ctx Context) error {
-				return handleAgentConfig(ctx, agentConfig, agentInvocationTrigger(trigger, agentTriggerRegex))
+				return handleAgentConfig(ctx, agentConfig, agentInvocationTrigger(trigger, false))
 			}})
 		}
 	}

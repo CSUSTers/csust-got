@@ -34,29 +34,12 @@ agents:
 	require.Len(t, agents, 1)
 	cfg := agents[0]
 	require.Len(t, cfg.Trigger, 1)
-	source := cfg.Trigger[0]
-	original := *source
-	tests := []struct {
-		name string
-		kind agentTriggerKind
-		want config.AgentTrigger
-	}{
-		{name: "command", kind: agentTriggerCommand, want: config.AgentTrigger{Command: "chat", Hint: "search first"}},
-		{name: "regex", kind: agentTriggerRegex, want: config.AgentTrigger{Regex: "^hello$", Hint: "search first"}},
-		{name: "reply", kind: agentTriggerReply, want: config.AgentTrigger{Reply: true, Hint: "search first"}},
-	}
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			trigger := agentInvocationTrigger(source, tt.kind)
-			require.Equal(t, tt.want, *trigger)
-			require.NotSame(t, source, trigger)
-			require.NotSame(t, trigger, agentInvocationTrigger(source, tt.kind))
-			save, load := cfg.EffectiveSessionSettings(trigger)
-			require.Equal(t, tt.want.Reply, save)
-			require.Equal(t, tt.want.Reply, load)
-			trigger.Command, trigger.Regex, trigger.Reply = "changed", "changed", false
-			require.Equal(t, original, *source)
-		})
+	for _, reply := range []bool{false, true} {
+		trigger := agentInvocationTrigger(cfg.Trigger[0], reply)
+		require.Equal(t, config.AgentTrigger{Reply: reply, Hint: "search first"}, *trigger)
+		save, load := cfg.EffectiveSessionSettings(trigger)
+		require.Equal(t, reply, save)
+		require.Equal(t, reply, load)
 	}
 }
 

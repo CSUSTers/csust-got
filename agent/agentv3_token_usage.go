@@ -59,7 +59,7 @@ func recordTokenUsage(ctx context.Context, model string, usage orm.AgentV3TokenU
 	if tc.Message != nil { // The compaction of a session answers no question.
 		sender, _ := agentV3MessageSender(tc.Message)
 		// Only the message of a scheduled task has a sender without a name, and its context stands between these headings.
-		question, _, _ := strings.Cut(strings.TrimPrefix(extractInput(tc.Message, tc.Trigger), "## Context\n"), "\n## Steps")
+		question, _, _ := strings.Cut(strings.TrimPrefix(extractInput(tc.Message), "## Context\n"), "\n## Steps")
 		usage.Question = truncateStageText(compactAgentV3Text(cmp.Or(sender.ShowName, "定时任务")+"："+question), 40)
 	}
 	go func() {

@@ -363,22 +363,16 @@ func TestMediaEventHandlersAndTriggerFiltering(t *testing.T) {
 
 	t.Run("caption command is dispatched or ignored without falling through to regex", func(t *testing.T) {
 		before := regexCalls
-		msg := &Message{
-			ID: 20, Chat: &Chat{ID: -1}, Sender: &User{ID: 2},
-			Caption: "/chat@test_bot 帮我转写这段视频",
-			Video:   &Video{File: File{FileID: "vid2"}},
+		core, logs := observer.New(zap.InfoLevel)
+		t.Cleanup(zap.ReplaceGlobals(zap.New(core)))
+		config.BotConfig.WhiteListConfig.Enabled = true // The agent that gets the command reports that this chat is not on the list.
+		dispatched := func(caption string) int {
+			msg := &Message{ID: 20, Chat: &Chat{ID: -1}, Sender: &User{ID: 2}, Caption: caption, Video: &Video{File: File{FileID: "vid2"}}}
+			require.NoError(t, customHandler(&mainTestContext{msg: msg, bot: bot}))
+			return len(logs.TakeAll())
 		}
-		require.NoError(t, customHandler(&mainTestContext{msg: msg, bot: bot}))
-		require.Equal(t, "帮我转写这段视频", msg.Payload)
-		require.Equal(t, before, regexCalls)
-
-		otherBotMsg := &Message{
-			ID: 21, Chat: &Chat{ID: -1}, Sender: &User{ID: 2},
-			Caption: "/chat@other_bot 忽略我",
-			Audio:   &Audio{File: File{FileID: "a2"}},
-		}
-		require.NoError(t, customHandler(&mainTestContext{msg: otherBotMsg, bot: bot}))
-		require.Empty(t, otherBotMsg.Payload)
+		require.Equal(t, 1, dispatched("/chat@test_bot\n帮我转写这段视频"))
+		require.Zero(t, dispatched("/chat@other_bot 忽略我"))
 		require.Equal(t, before, regexCalls)
 	})
 }

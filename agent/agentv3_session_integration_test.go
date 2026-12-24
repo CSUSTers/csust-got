@@ -129,16 +129,13 @@ func (f *agentSessionFixture) compile(t *testing.T, cfg *config.AgentConfig, mdl
 
 func (f *agentSessionFixture) chat(t *testing.T, cfg *config.AgentConfig, message *tb.Message, trigger *config.AgentTrigger) int {
 	t.Helper()
-	if trigger != nil && trigger.Command != "" {
-		message.Payload = message.Text
-	}
 	f.mu.Lock()
 	if message.ID <= f.nextID {
 		message.ID = f.nextID + 100
 	}
 	f.nextID = message.ID
 	f.mu.Unlock()
-	require.NotEmpty(t, extractInput(message, trigger))
+	require.NotEmpty(t, extractInput(message))
 	require.NoError(t, Chat(f.bot.NewContext(tb.Update{Message: message}), cfg, trigger))
 	f.mu.Lock()
 	defer f.mu.Unlock()
