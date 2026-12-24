@@ -74,30 +74,6 @@ func TestAgentV3ConcurrencyConfigUnmarshal(t *testing.T) {
 	}
 }
 
-func TestAgentV3TokenUsageRetentionDays(t *testing.T) {
-	require.Equal(t, 90, (*AgentV3Config)(nil).EffectiveTokenUsageRetentionDays())
-	tests := []struct {
-		name string
-		raw  string
-		want int
-	}{
-		{"omitted", "agent_v3:\n  enable: true\n", 90},
-		{"zero uses default", "agent_v3:\n  token_usage_retention_days: 0\n", 90},
-		{"negative uses default", "agent_v3:\n  token_usage_retention_days: -1\n", 90},
-		{"configured", "agent_v3:\n  token_usage_retention_days: 400\n", 400},
-	}
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			v := viper.New()
-			v.SetConfigType("yaml")
-			require.NoError(t, v.ReadConfig(strings.NewReader(tt.raw)))
-			var cfg AgentV3Config
-			require.NoError(t, v.UnmarshalKey("agent_v3", &cfg, viper.DecodeHook(DispatchFor())))
-			require.Equal(t, tt.want, cfg.EffectiveTokenUsageRetentionDays())
-		})
-	}
-}
-
 func TestModelAndAgentLoopKeysUnmarshal(t *testing.T) {
 	raw := "agents:\n  - name: a\n    model:\n      name: m\n      request_timeout: 3m\n      stream_idle_timeout: 20s\n    agent:\n      enable: true\n      max_steps: 8\n      final_reserve: 45s\n"
 	v := viper.New()

@@ -1,6 +1,7 @@
 package agentv3
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -12,22 +13,17 @@ import (
 	"time"
 
 	"csust-got/agent/session"
-	"csust-got/config"
 	"csust-got/orm"
 
 	"github.com/cloudwego/eino/schema"
+	"github.com/samber/lo"
 	"go.uber.org/zap"
 	tb "gopkg.in/telebot.v3"
 )
 
-const (
-	agentV3TokenUsageDays = 30
-	// agentV3SessionTokenUsageExtra keeps the counters of a conversation longer than its archive,
-	// which outlives its TTL until the next daily collection.
-	agentV3SessionTokenUsageExtra = 48 * time.Hour
-)
+const errTokenUsageDay safeDomainError = "args must be a day such as 2026-12-24"
 
-// tokenUsageSaves tracks the background writes of the counters. Init sets it, Close waits for them and clears it.
+// tokenUsageSaves tracks the background writes of the model calls. Init sets it, Close waits for them and clears it.
 var tokenUsageSaves atomic.Pointer[inflightTurns]
 
 // mergeTokenUsage raises usage to the numbers in msg. A stream can repeat its usage in several chunks,
@@ -43,17 +39,13 @@ func mergeTokenUsage(usage *orm.AgentV3TokenUsage, msg *schema.Message) {
 	usage.Reasoning = max(usage.Reasoning, int64(got.CompletionTokensDetails.ReasoningTokens))
 }
 
-// recordTokenUsage counts one finished model call for the run, the conversation and the chat of the turn in ctx.
+// recordTokenUsage stores one finished model call with the question and the conversation of the turn in ctx.
 // Redis is written in the background and without the cancellation of ctx: it must not delay the answer,
 // and an aborted turn has used its tokens too.
 func recordTokenUsage(ctx context.Context, model string, usage orm.AgentV3TokenUsage) {
 	tc := GetTurnContext(ctx)
 	if tc == nil {
 		return
-	}
-	usage.Calls = 1
-	if usage.Prompt == 0 && usage.Completion == 0 {
-		usage.Unreported = 1
 	}
 	if tc.V3 != nil {
 		tc.V3.Trace.RecordUsage(usage)
@@ -63,17 +55,18 @@ func recordTokenUsage(ctx context.Context, model string, usage orm.AgentV3TokenU
 		return
 	}
 	scope := orm.AgentV3Scope{Bot: agentV3BotName(tc), Platform: agentV3Platform, ChatID: tc.ChatID}
-	now, keepDays := beijingNow(), config.BotConfig.AgentV3.EffectiveTokenUsageRetentionDays()
-	keepSession := config.BotConfig.AgentV3.Session.IdleTTL() + agentV3SessionTokenUsageExtra
+	usage.AskedAt, usage.SessionID, usage.Model = agentV3FrameTime(tc), tc.SessionID, model
+	if tc.Message != nil { // The compaction of a session answers no question.
+		sender, _ := agentV3MessageSender(tc.Message)
+		// Only the message of a scheduled task has a sender without a name, and its context stands between these headings.
+		question, _, _ := strings.Cut(strings.TrimPrefix(extractInput(tc.Message, tc.Trigger), "## Context\n"), "\n## Steps")
+		usage.Question = truncateStageText(compactAgentV3Text(cmp.Or(sender.ShowName, "定时任务")+"："+question), 40)
+	}
 	go func() {
 		defer saves.end()
 		saveCtx, cancelSave := agentV3TraceSaveContext(ctx)
 		defer cancelSave()
-		err := errors.Join(
-			orm.AgentV3AddTokenUsage(saveCtx, scope, now, model, usage, keepDays),
-			orm.AgentV3AddSessionTokenUsage(saveCtx, scope, tc.SessionID, tc.RunID, model, usage, keepSession),
-		)
-		if err != nil {
+		if err := orm.AgentV3AddTokenUsage(saveCtx, scope, usage); err != nil {
 			zap.L().Warn("agentv3: failed to save token usage",
 				zap.Int64("chat_id", scope.ChatID),
 				zap.String("model", model),
@@ -98,13 +91,11 @@ func closeTokenUsageSaves() {
 
 // TokenUsageCommand shows the token usage of this chat per model, or of one conversation as a reply to one of its answers.
 func TokenUsageCommand(ctx tb.Context) error {
-	var text string
-	var err error
+	days, err := orm.AgentV3GetTokenUsage(context.Background(), agentV3ScopeFromContext(ctx), beijingNow())
+	text := chatTokenUsage(days)
 	// Without a reply of its own, a message in a forum topic replies to the creation of the topic.
-	if reply := ctx.Message().ReplyTo; reply != nil && reply.TopicCreated == nil {
-		text, err = conversationTokenUsage(ctx)
-	} else {
-		text, err = chatTokenUsage(context.Background(), agentV3ScopeFromContext(ctx))
+	if reply := ctx.Message().ReplyTo; err == nil && reply != nil && reply.TopicCreated == nil {
+		text, err = conversationTokenUsage(ctx, slices.Concat(days...))
 	}
 	if errors.Is(err, session.ErrMiss) {
 		return ctx.Reply("没有找到这条消息所在的对话串。请回复 agent 的回答；对话停止一段时间后，记录会被清理。")
@@ -122,20 +113,14 @@ func TokenUsageCommand(ctx tb.Context) error {
 	return orm.StoreBotMessageLifecycle(sent, ctx.Bot().Me.ID, true)
 }
 
-func chatTokenUsage(ctx context.Context, scope orm.AgentV3Scope) (string, error) {
-	days := min(agentV3TokenUsageDays, config.BotConfig.AgentV3.EffectiveTokenUsageRetentionDays())
-	usage, err := orm.AgentV3GetTokenUsage(ctx, scope, beijingNow(), days)
-	return formatTokenUsage(usage), err
-}
-
 // conversationTokenUsage reports the conversation that an agent would continue after the replied message.
-func conversationTokenUsage(ctx tb.Context) (string, error) {
+func conversationTokenUsage(ctx tb.Context, calls []orm.AgentV3TokenUsage) (string, error) {
 	sessions := agentSessionService.Load()
 	if sessions == nil {
 		return "", session.ErrMiss
 	}
 	scope := agentV3ScopeFromContext(ctx)
-	// The load is refused because it would count as activity and keep the archive longer than its counters.
+	// The load is refused because it would count as activity and keep the archive.
 	loaded, err := sessions.service.LoadWithAcceptance(context.Background(), session.Selection{
 		Scope:          session.Scope{Bot: scope.Bot, Platform: scope.Platform, ChatID: scope.ChatID},
 		Mode:           session.SelectReply,
@@ -145,61 +130,103 @@ func conversationTokenUsage(ctx tb.Context) (string, error) {
 	if loaded.SessionID == "" {
 		return "", err
 	}
-	usage, err := orm.AgentV3GetSessionTokenUsage(context.Background(), scope, loaded.SessionID, "")
-	return tokenUsageTable("这个对话串", usage), err
+	return tokenUsageTable("这个对话串", lo.Filter(calls, func(call orm.AgentV3TokenUsage, _ int) bool {
+		return call.SessionID == loaded.SessionID
+	})), nil
 }
 
-// turnTokenUsage tells the model what its conversation has used before the current question, and what the chat has used.
-func turnTokenUsage(ctx context.Context) (string, error) {
+// turnTokenUsage tells the model what the chat has used on a day, or without a day what its conversation
+// has used before the current question and what the chat has used.
+func turnTokenUsage(ctx context.Context, day string) (string, error) {
+	if _, err := time.Parse(time.DateOnly, day); day != "" && err != nil {
+		return "", errTokenUsageDay
+	}
 	tc := GetTurnContext(ctx)
-	conversation, err := orm.AgentV3GetSessionTokenUsage(ctx, tc.V3.Scope, tc.SessionID, tc.RunID)
-	chat, chatErr := chatTokenUsage(ctx, tc.V3.Scope)
-	return tokenUsageTable("这个对话串（不含这次提问）", conversation) + "\n\n" + chat, errors.Join(err, chatErr)
+	asked := agentV3FrameTime(tc)
+	days, err := orm.AgentV3GetTokenUsage(ctx, tc.V3.Scope, asked)
+	calls := slices.Concat(days...)
+	if day != "" {
+		return dayTokenUsage(day, calls), err
+	}
+	conversation := lo.Filter(calls, func(call orm.AgentV3TokenUsage, _ int) bool {
+		return call.SessionID == tc.SessionID && !call.AskedAt.Equal(asked)
+	})
+	return tokenUsageTable("这个对话串（不含这次提问）", conversation) + "\n\n" + chatTokenUsage(days) +
+		"\n\n**每天**：" + tokensByTime(calls, time.DateOnly), err
 }
 
-// formatTokenUsage reports the sums of today, of 7 days and of all given days; days starts with today.
-func formatTokenUsage(days []map[string]orm.AgentV3TokenUsage) string {
+// chatTokenUsage reports what the chat has used today, in 7 days and in all days, which end with today.
+func chatTokenUsage(days [][]orm.AgentV3TokenUsage) string {
+	return "**本聊天的 token 用量**\n\n" + tokenUsageTable("今天", days[len(days)-1]) +
+		"\n\n" + tokenUsageTable("近 7 天", slices.Concat(days[len(days)-7:]...)) +
+		"\n\n" + tokenUsageTable("近 30 天", slices.Concat(days...))
+}
+
+// dayTokenUsage reports what the chat has used on a day per model, per hour and per conversation. A conversation
+// is named after its very first question: a later one, such as "why?", tells nobody which conversation it is.
+func dayTokenUsage(day string, calls []orm.AgentV3TokenUsage) string {
+	ofDay := func(call orm.AgentV3TokenUsage, _ int) bool { return call.AskedAt.Format(time.DateOnly) == day }
+	used := lo.Filter(calls, ofDay)
 	var b strings.Builder
-	b.WriteString("**本聊天的 token 用量**")
-	total := map[string]orm.AgentV3TokenUsage{}
-	for i, models := range days {
-		for model, usage := range models {
-			total[model] = total[model].Add(usage)
-		}
-		switch i + 1 {
-		case 1:
-			b.WriteString("\n\n" + tokenUsageTable("今天", total))
-		case 7, len(days):
-			b.WriteString("\n\n" + tokenUsageTable(fmt.Sprintf("近 %d 天", i+1), total))
+	b.WriteString(tokenUsageTable(day, used) + "\n\n**每小时**：" + tokensByTime(used, "15时") + "\n\n**每个对话串**：")
+	for _, conversation := range lo.PartitionBy(calls, func(call orm.AgentV3TokenUsage) string { return call.SessionID }) {
+		if used := lo.Filter(conversation, ofDay); len(used) > 0 {
+			sum := sumTokenUsage(used)
+			fmt.Fprintf(&b, "\n- %s（共 %s：输入 %s，其中缓存 %s，输出 %s；%s）", conversation[0].Question, tokenCount(used),
+				formatTokenCount(sum.Prompt), formatTokenCount(sum.Cached), formatTokenCount(sum.Completion), tokensByTime(used, time.TimeOnly))
 		}
 	}
 	return b.String()
 }
 
-// tokenUsageTable renders the usage per model below their sum in the Markdown of Telegram rich messages.
-func tokenUsageTable(title string, models map[string]orm.AgentV3TokenUsage) string {
-	if len(models) == 0 {
+// tokensByTime lists the tokens of calls by the time of their questions, such as 09:12:05 3.1万，14:30:41 9100.
+func tokensByTime(calls []orm.AgentV3TokenUsage, layout string) string {
+	times := lo.GroupBy(calls, func(call orm.AgentV3TokenUsage) string { return call.AskedAt.Format(layout) })
+	return strings.Join(lo.Map(slices.Sorted(maps.Keys(times)), func(at string, _ int) string {
+		return at + " " + tokenCount(times[at])
+	}), "，")
+}
+
+// tokenUsageTable renders calls per model below their sum in the Markdown of Telegram rich messages.
+func tokenUsageTable(title string, calls []orm.AgentV3TokenUsage) string {
+	if len(calls) == 0 {
 		return fmt.Sprintf("**%s**：没有记录", title)
 	}
-	var sum int64
+	models := lo.GroupBy(calls, func(call orm.AgentV3TokenUsage) string { return call.Model })
 	var rows strings.Builder
 	for _, model := range slices.Sorted(maps.Keys(models)) {
-		usage := models[model]
-		sum += usage.Prompt + usage.Completion
-		calls := strconv.FormatInt(usage.Calls, 10)
-		if usage.Unreported > 0 {
-			calls += fmt.Sprintf("（%d 次无数据）", usage.Unreported)
+		calls := models[model]
+		count := strconv.Itoa(len(calls))
+		unreported := lo.CountBy(calls, func(call orm.AgentV3TokenUsage) bool { return call.Prompt+call.Completion == 0 })
+		if unreported > 0 {
+			count += fmt.Sprintf("（%d 次无数据）", unreported)
 		}
-		if usage.Unreported == usage.Calls {
-			fmt.Fprintf(&rows, "\n| `%s` | %s | — | — | — | — |", model, calls)
+		if unreported == len(calls) {
+			fmt.Fprintf(&rows, "\n| `%s` | %s | — | — | — | — |", model, count)
 			continue
 		}
-		fmt.Fprintf(&rows, "\n| `%s` | %s | %s | %.0f%% | %s | %s |", model, calls,
-			formatTokenCount(usage.Prompt), 100*float64(usage.Cached)/float64(max(usage.Prompt, 1)),
-			formatTokenCount(usage.Completion), formatTokenCount(usage.Reasoning))
+		sum := sumTokenUsage(calls)
+		fmt.Fprintf(&rows, "\n| `%s` | %s | %s | %.0f%% | %s | %s |", model, count, formatTokenCount(sum.Prompt),
+			100*float64(sum.Cached)/float64(max(sum.Prompt, 1)), formatTokenCount(sum.Completion), formatTokenCount(sum.Reasoning))
 	}
 	return fmt.Sprintf("**%s**：共 %s token\n\n| 模型 | 调用 | 输入 | 缓存 | 输出 | 推理 |\n|:--|--:|--:|--:|--:|--:|%s",
-		title, formatTokenCount(sum), rows.String())
+		title, tokenCount(calls), rows.String())
+}
+
+func sumTokenUsage(calls []orm.AgentV3TokenUsage) orm.AgentV3TokenUsage {
+	return lo.Reduce(calls, func(sum, call orm.AgentV3TokenUsage, _ int) orm.AgentV3TokenUsage {
+		sum.Prompt += call.Prompt
+		sum.Cached += call.Cached
+		sum.Completion += call.Completion
+		sum.Reasoning += call.Reasoning
+		return sum
+	}, orm.AgentV3TokenUsage{})
+}
+
+// tokenCount returns the input plus output of calls.
+func tokenCount(calls []orm.AgentV3TokenUsage) string {
+	sum := sumTokenUsage(calls)
+	return formatTokenCount(sum.Prompt + sum.Completion)
 }
 
 func formatTokenCount(n int64) string {

@@ -32,7 +32,7 @@ type agentV3SkillDescriptor struct {
 	VirtualPath string             `json:"virtual_path"`
 	environment map[string]string
 	// live returns current data that load_skill adds to the content, so an earlier load never counts as restored.
-	live func(context.Context) (string, error)
+	live func(ctx context.Context, args string) (string, error)
 }
 
 type agentV3SkillSnapshot struct {

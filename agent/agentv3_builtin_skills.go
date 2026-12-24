@@ -31,7 +31,7 @@ func buildAgentV3BuiltinSkillSnapshot(chatCfg *config.AgentConfig, cfg *config.A
 	}
 	descriptors = append(descriptors, agentV3SkillDescriptor{
 		Name:        "token-usage",
-		Description: "Tell how many tokens this conversation or the whole chat has used. Must be explicitly loaded via load_skill for every such question (never auto-restored); the current numbers come with it.",
+		Description: "Tell how many tokens this conversation or the whole chat has used, or with args=YYYY-MM-DD what every conversation and every hour of that day has used. Must be explicitly loaded via load_skill for every such question (never auto-restored); the current numbers come with it.",
 		Content:     agentV3TokenUsageSkillContract,
 		live:        turnTokenUsage,
 	})
@@ -45,11 +45,13 @@ func buildAgentV3BuiltinSkillSnapshot(chatCfg *config.AgentConfig, cfg *config.A
 
 const agentV3TokenUsageSkillContract = `# Token usage
 
-The first table below shows the tokens that this conversation has used per model, without the current question. The tables after it show the whole chat. 缓存 is the share of 输入 that came from the cache; 推理 is part of 输出.
+Without args you find below what this conversation has used per model, without the current question, and what the whole chat has used per model and per day.
 
-Answer from the table that fits the question and say what it covers. Tables of earlier turns are outdated.
+With args=YYYY-MM-DD you find below what the whole chat has used on that day in Beijing time: per model, per hour, and per conversation, there also with the time and the tokens of each of its questions. A conversation is named after its very first question; other people can have asked the later ones. Load the skill once for each day that you need; a conversation can go on over several days. The last 30 days are kept.
 
-If the user asks about the conversation and there is no record of it, either the question is not a reply to an answer of that conversation, or its record is not kept: tell the user both.
+缓存 is the share of 输入 that came from the cache; 推理 is part of 输出. A number alone is 输入 plus 输出, or 0 if the provider reported none. Answer from the numbers that fit the question and say what they cover. Numbers of earlier turns are outdated.
+
+If the user asks about this conversation and there is no record of it, the current question has started a new one: look for the one that the user means on the day on which it took place.
 `
 
 func agentV3SearXNGSkillContract() string {

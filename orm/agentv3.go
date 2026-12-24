@@ -293,10 +293,6 @@ func AgentV3GetTraceSummary(ctx context.Context, scope AgentV3Scope) (*AgentV3Tr
 }
 
 func agentV3BaseKey(scope AgentV3Scope) string {
-	return fmt.Sprintf("%s:%d", agentV3BotKey(scope), scope.ChatID)
-}
-
-func agentV3BotKey(scope AgentV3Scope) string {
 	bot := scope.Bot
 	if bot == "" {
 		bot = "bot"
@@ -305,7 +301,7 @@ func agentV3BotKey(scope AgentV3Scope) string {
 	if platform == "" {
 		platform = "tg"
 	}
-	return wrapKey(fmt.Sprintf("agentv3:%s:%s", bot, platform))
+	return wrapKey(fmt.Sprintf("agentv3:%s:%s:%d", bot, platform, scope.ChatID))
 }
 
 func decodeAgentV3Turns(items []string) []AgentV3Turn {

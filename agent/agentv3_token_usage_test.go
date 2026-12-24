@@ -30,7 +30,7 @@ import (
 	tb "gopkg.in/telebot.v3"
 )
 
-// avoidMidnight keeps a test within one day in Beijing: its counters would not be found under the key of the next one.
+// avoidMidnight keeps a test within one day in Beijing: its calls would not be found under the key of the next one.
 func avoidMidnight() {
 	if now := beijingNow(); now.Add(5*time.Second).Day() != now.Day() {
 		time.Sleep(5 * time.Second)
@@ -44,12 +44,16 @@ func trackTokenUsage(t *testing.T) {
 	t.Cleanup(closeTokenUsageSaves)
 }
 
-func requireTokenUsage(t *testing.T, bot string, want map[string]orm.AgentV3TokenUsage) {
+// requireTokenUsage compares the calls of today without their time.
+func requireTokenUsage(t *testing.T, bot string, want ...orm.AgentV3TokenUsage) {
 	t.Helper()
 	require.EventuallyWithT(t, func(c *assert.CollectT) {
-		got, err := orm.AgentV3GetTokenUsage(t.Context(), orm.AgentV3Scope{Bot: bot, Platform: agentV3Platform, ChatID: -100}, beijingNow(), 1)
+		days, err := orm.AgentV3GetTokenUsage(t.Context(), orm.AgentV3Scope{Bot: bot, Platform: agentV3Platform, ChatID: -100}, beijingNow())
 		require.NoError(c, err)
-		assert.Equal(c, want, got[0])
+		assert.ElementsMatch(c, want, lo.Map(days[len(days)-1], func(call orm.AgentV3TokenUsage, _ int) orm.AgentV3TokenUsage {
+			call.AskedAt = time.Time{}
+			return call
+		}))
 	}, 5*time.Second, 5*time.Millisecond)
 }
 
@@ -65,40 +69,42 @@ func usageMessage(content string, usage orm.AgentV3TokenUsage) *schema.Message {
 }
 
 func TestRetryingChatModelRecordsTokenUsage(t *testing.T) {
-	full := orm.AgentV3TokenUsage{Calls: 1, Prompt: 100, Cached: 60, Completion: 20, Reasoning: 5}
-	partial := orm.AgentV3TokenUsage{Calls: 1, Prompt: 100, Completion: 3}
-	unreported := orm.AgentV3TokenUsage{Calls: 1, Unreported: 1}
+	call := orm.AgentV3TokenUsage{SessionID: "ses_1", Question: "张三：为什么", Model: "vendor/main:free"}
+	full, partial, unreported := call, call, call
+	full.Prompt, full.Cached, full.Completion, full.Reasoning = 100, 60, 20, 5
+	partial.Prompt, partial.Completion = 100, 3
 	plain := schema.AssistantMessage("answer", nil)
 	tests := []struct {
 		name     string
 		generate []retryGenerateStep
 		stream   []retryStreamStep
-		want     orm.AgentV3TokenUsage
+		want     []orm.AgentV3TokenUsage
 	}{
-		{name: "generate", generate: []retryGenerateStep{{msg: usageMessage("answer", full)}}, want: full},
-		{name: "generate without usage", generate: []retryGenerateStep{{msg: plain}}, want: unreported},
-		{name: "generate with zero usage", generate: []retryGenerateStep{{msg: usageMessage("answer", orm.AgentV3TokenUsage{})}}, want: unreported},
-		{name: "refused generate has no answer to count", generate: []retryGenerateStep{{err: errRetryStubUpstream500}, {msg: usageMessage("answer", full)}}, want: full},
+		{name: "generate", generate: []retryGenerateStep{{msg: usageMessage("answer", full)}}, want: []orm.AgentV3TokenUsage{full}},
+		{name: "generate without usage", generate: []retryGenerateStep{{msg: plain}}, want: []orm.AgentV3TokenUsage{unreported}},
+		{name: "refused generate has no answer to count", generate: []retryGenerateStep{{err: errRetryStubUpstream500}, {msg: usageMessage("answer", full)}}, want: []orm.AgentV3TokenUsage{full}},
 		{name: "stream repeats its usage", stream: []retryStreamStep{{chunks: []*schema.Message{
 			usageMessage("an", orm.AgentV3TokenUsage{Prompt: 100, Cached: 60, Completion: 1}),
 			usageMessage("swer", orm.AgentV3TokenUsage{Prompt: 100, Completion: 20, Reasoning: 5}),
 			usageMessage("", orm.AgentV3TokenUsage{}),
-		}}}, want: full},
-		{name: "stream without usage", stream: []retryStreamStep{{chunks: []*schema.Message{plain}}}, want: unreported},
+		}}}, want: []orm.AgentV3TokenUsage{full}},
+		{name: "stream without usage", stream: []retryStreamStep{{chunks: []*schema.Message{plain}}}, want: []orm.AgentV3TokenUsage{unreported}},
 		{name: "broken streams count besides their retry", stream: []retryStreamStep{
 			{chunks: []*schema.Message{plain}, recvErr: errRetryStubUpstream500},
 			{chunks: []*schema.Message{usageMessage("ans", partial)}, recvErr: errRetryStubUpstream500},
 			{chunks: []*schema.Message{usageMessage("answer", full)}},
-		}, want: full.Add(partial).Add(unreported)},
-		{name: "refused stream has no answer to count", stream: []retryStreamStep{{err: errRetryStubUpstream500}, {chunks: []*schema.Message{usageMessage("answer", full)}}}, want: full},
+		}, want: []orm.AgentV3TokenUsage{unreported, partial, full}},
+		{name: "refused stream has no answer to count", stream: []retryStreamStep{{err: errRetryStubUpstream500}, {chunks: []*schema.Message{usageMessage("answer", full)}}}, want: []orm.AgentV3TokenUsage{full}},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			mini := setupReplySessionRedis(t)
-			config.BotConfig.AgentV3.TokenUsageRetentionDays = 7
+			setupReplySessionRedis(t)
 			trackTokenUsage(t)
 			trace := NewAgentV3Trace("run", -100, 1)
-			ctx := WithTurnContext(t.Context(), &TurnContext{ChatID: -100, BotUser: &tb.User{Username: "usagebot"}, SessionID: "ses_1", RunID: "run", V3: &AgentV3TurnState{Trace: trace}})
+			ctx := WithTurnContext(t.Context(), &TurnContext{
+				ChatID: -100, BotUser: &tb.User{Username: "usagebot"}, SessionID: "ses_1", V3: &AgentV3TurnState{Trace: trace},
+				Message: &tb.Message{Text: "/chat 为什么", Sender: &tb.User{FirstName: "张三"}},
+			})
 			stub := &retryStubModel{generateSteps: tt.generate, streamSteps: tt.stream}
 			mdl, err := newRetryingChatModel(stub, &config.Model{Model: "vendor/main:free", RetryInitialInterval: "1ms"}).WithTools(nil)
 			require.NoError(t, err)
@@ -115,20 +121,11 @@ func TestRetryingChatModelRecordsTokenUsage(t *testing.T) {
 				require.ErrorIs(t, err, io.EOF)
 			}
 
-			got := orm.AgentV3TokenUsage{Calls: tt.want.Calls, Unreported: tt.want.Unreported, Prompt: int64(trace.PromptTokens), Cached: int64(trace.CachedTokens), Completion: int64(trace.CompletionTokens), Reasoning: int64(trace.ReasoningTokens)}
-			require.Equal(t, tt.want, got, "the trace is complete when the call returns")
+			sum := sumTokenUsage(tt.want)
+			require.Equal(t, []int{int(sum.Prompt), int(sum.Cached), int(sum.Completion), int(sum.Reasoning)},
+				[]int{trace.PromptTokens, trace.CachedTokens, trace.CompletionTokens, trace.ReasoningTokens}, "the trace is complete when the call returns")
 			closeTokenUsageSaves()
-			requireTokenUsage(t, "usagebot", map[string]orm.AgentV3TokenUsage{"vendor/main:free": tt.want})
-			conversation, err := orm.AgentV3GetSessionTokenUsage(t.Context(), orm.AgentV3Scope{Bot: "usagebot", Platform: agentV3Platform, ChatID: -100}, "ses_1", "")
-			require.NoError(t, err)
-			require.Equal(t, map[string]orm.AgentV3TokenUsage{"vendor/main:free": tt.want}, conversation)
-			for _, key := range mini.Keys() {
-				ttl := 7 * 24 * time.Hour
-				if strings.HasSuffix(key, ":ses_1") {
-					ttl = (24 + 48) * time.Hour
-				}
-				require.InDelta(t, ttl, mini.TTL(key), float64(time.Minute), key)
-			}
+			requireTokenUsage(t, "usagebot", tt.want...)
 		})
 	}
 }
@@ -137,7 +134,7 @@ func TestTokenUsageSurvivesCanceledAndAbandonedCalls(t *testing.T) {
 	setupReplySessionRedis(t)
 	trackTokenUsage(t)
 	turn := WithTurnContext(t.Context(), &TurnContext{ChatID: -100})
-	usage := orm.AgentV3TokenUsage{Calls: 1, Prompt: 100, Completion: 20}
+	usage := orm.AgentV3TokenUsage{Prompt: 100, Completion: 20}
 
 	canceled, cancel := context.WithCancel(turn)
 	cancel()
@@ -152,10 +149,9 @@ func TestTokenUsageSurvivesCanceledAndAbandonedCalls(t *testing.T) {
 	stream.Close()
 	provider.Send(usageMessage("x", orm.AgentV3TokenUsage{Prompt: 100}), nil)
 
-	requireTokenUsage(t, agentV3DefaultBotName, map[string]orm.AgentV3TokenUsage{
-		"canceled":  usage,
-		"abandoned": {Calls: 1, Prompt: 100},
-	})
+	requireTokenUsage(t, agentV3DefaultBotName,
+		orm.AgentV3TokenUsage{Model: "canceled", Prompt: 100, Completion: 20},
+		orm.AgentV3TokenUsage{Model: "abandoned", Prompt: 100})
 }
 
 func TestTokenUsageRedisNeverDisturbsTheAnswer(t *testing.T) {
@@ -174,7 +170,7 @@ func TestTokenUsageRedisNeverDisturbsTheAnswer(t *testing.T) {
 		release := sync.OnceFunc(func() { close(held) })
 		t.Cleanup(release)
 		mini.Server().SetPreHook(func(_ *server.Peer, command string, _ ...string) bool {
-			if command == "HINCRBY" {
+			if command == "RPUSH" {
 				<-held
 			}
 			return false
@@ -189,9 +185,7 @@ func TestTokenUsageRedisNeverDisturbsTheAnswer(t *testing.T) {
 		}
 		release()
 		<-closed
-		got, err := orm.AgentV3GetTokenUsage(t.Context(), orm.AgentV3Scope{ChatID: -100}, beijingNow(), 1)
-		require.NoError(t, err)
-		require.Equal(t, map[string]orm.AgentV3TokenUsage{"main": {Calls: 1, Unreported: 1}}, got[0])
+		requireTokenUsage(t, agentV3DefaultBotName, orm.AgentV3TokenUsage{Model: "main"})
 	})
 
 	t.Run("failure is only a warning", func(t *testing.T) {
@@ -211,10 +205,10 @@ func TestTokenUsageOfAWholeRun(t *testing.T) {
 	f := newAgentSessionFixture(t)
 	allowLoopbackImageTargets(t)
 	usage := map[string]orm.AgentV3TokenUsage{
-		"main":   {Calls: 1, Prompt: 1000, Cached: 600, Completion: 50, Reasoning: 20},
-		"child":  {Calls: 1, Prompt: 200, Cached: 10, Completion: 30, Reasoning: 7},
-		"vision": {Calls: 1, Prompt: 3000, Completion: 40},
-		"small":  {Calls: 1, Prompt: 90, Completion: 9},
+		"main":   {Prompt: 1000, Cached: 600, Completion: 50, Reasoning: 20},
+		"child":  {Prompt: 200, Cached: 10, Completion: 30, Reasoning: 7},
+		"vision": {Prompt: 3000, Completion: 40},
+		"small":  {Prompt: 90, Completion: 9},
 	}
 	png := makeTestPNG(t, 8, 8, color.RGBA{A: 255})
 	image := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
@@ -288,24 +282,29 @@ func TestTokenUsageOfAWholeRun(t *testing.T) {
 	t.Cleanup(func() { Close(); cronService.Store(oldCron) })
 	require.NoError(t, Init(t.Context()))
 	f.mini.Server().SetPreHook(func(_ *server.Peer, command string, _ ...string) bool {
-		if command == "HINCRBY" {
+		if command == "RPUSH" {
 			time.Sleep(50 * time.Millisecond)
 		}
 		return false
 	})
-	f.chat(t, cfg, sessionMessage(10, 7, 0, "question"), &config.AgentTrigger{Command: "ask"})
+	question := sessionMessage(10, 7, 0, "a question\nthat is longer than its record")
+	question.Sender.FirstName = "张三"
+	f.chat(t, cfg, question, &config.AgentTrigger{Command: "ask"})
 	Close()
 
-	usage["main"] = usage["main"].Add(usage["main"])
 	scope := orm.AgentV3Scope{Bot: "sessionbot", Platform: agentV3Platform, ChatID: -100}
-	days, err := orm.AgentV3GetTokenUsage(t.Context(), scope, beijingNow(), 1)
+	days, err := orm.AgentV3GetTokenUsage(t.Context(), scope, beijingNow())
 	require.NoError(t, err)
-	require.Equal(t, usage, days[0])
+	calls := days[len(days)-1]
+	require.NotEmpty(t, calls)
+	require.NotEmpty(t, calls[0].SessionID)
+	require.Equal(t, "+08:00", calls[0].AskedAt.Format("Z07:00"))
+	require.ElementsMatch(t, lo.Map([]string{"main", "main", "child", "vision", "small"}, func(name string, _ int) orm.AgentV3TokenUsage {
+		call := usage[name]
+		call.AskedAt, call.SessionID, call.Question, call.Model = calls[0].AskedAt, calls[0].SessionID, "张三：a question that is longer than its...", name
+		return call
+	}), calls, "every call counts for the question")
 
-	var total orm.AgentV3TokenUsage
-	for _, u := range usage {
-		total = total.Add(u)
-	}
 	summary, err := orm.AgentV3GetTraceSummary(t.Context(), scope)
 	require.NoError(t, err)
 	require.NotNil(t, summary)
@@ -313,25 +312,14 @@ func TestTokenUsageOfAWholeRun(t *testing.T) {
 	require.NoError(t, err)
 	var trace AgentV3Trace
 	require.NoError(t, json.Unmarshal(line, &trace))
+	total := sumTokenUsage(calls)
 	want := []int{int(total.Prompt), int(total.Cached), int(total.Completion), int(total.Reasoning)}
 	require.Equal(t, want, []int{summary.PromptTokens, summary.CachedTokens, summary.CompletionTokens, summary.ReasoningTokens})
 	require.Equal(t, want, []int{trace.PromptTokens, trace.CachedTokens, trace.CompletionTokens, trace.ReasoningTokens})
-
-	conversations := lo.FilterMap(f.mini.Keys(), func(key string, _ int) (string, bool) {
-		_, id, found := strings.Cut(key, ":-100:token_usage:")
-		return id, found
-	})
-	require.Len(t, conversations, 1)
-	conversation, err := orm.AgentV3GetSessionTokenUsage(t.Context(), scope, conversations[0], "")
-	require.NoError(t, err)
-	require.Equal(t, usage, conversation)
-	conversation, err = orm.AgentV3GetSessionTokenUsage(t.Context(), scope, conversations[0], trace.RunID)
-	require.NoError(t, err)
-	require.Empty(t, conversation, "every call counts for the run")
 }
 
 func TestTokenUsageOfBackgroundCallsBelongsToTheChat(t *testing.T) {
-	usage := orm.AgentV3TokenUsage{Calls: 1, Prompt: 500, Completion: 40}
+	usage := orm.AgentV3TokenUsage{Prompt: 500, Completion: 40}
 	reporting := func(name string) model.ToolCallingChatModel {
 		return newRetryingChatModel(&retryStubModel{
 			generateSteps: []retryGenerateStep{{msg: usageMessage("answer", usage)}},
@@ -347,7 +335,11 @@ func TestTokenUsageOfBackgroundCallsBelongsToTheChat(t *testing.T) {
 		value, _ := compiledAgents.Load("runner")
 		value.(*CompiledAgent).Agent = agent
 		f.runTask(t, f.create(t))
-		requireTokenUsage(t, "cronbot", map[string]orm.AgentV3TokenUsage{"cron-model": usage})
+		require.NoError(t, tokenUsageSaves.Load().wait(t.Context()))
+		days, err := orm.AgentV3GetTokenUsage(t.Context(), orm.AgentV3Scope{Bot: "cronbot", Platform: agentV3Platform, ChatID: -100}, beijingNow())
+		require.NoError(t, err)
+		require.Len(t, days[len(days)-1], 1)
+		require.Equal(t, "定时任务：A self-contained scheduled task.", days[len(days)-1][0].Question)
 	})
 
 	t.Run("session compaction", func(t *testing.T) {
@@ -357,8 +349,10 @@ func TestTokenUsageOfBackgroundCallsBelongsToTheChat(t *testing.T) {
 		f.compile(t, cfg, &scriptedToolModel{turns: [][]*schema.Message{{schema.AssistantMessage("one", nil)}, {schema.AssistantMessage("two", nil)}, {schema.AssistantMessage("three", nil)}}})
 		c := attachCompactor(t, f, config.AgentV3SessionCompactConfig{Enable: true, ThresholdTokens: 1, KeepRecentTurns: 2}, reporting("summarizer"))
 		_, _, last := compactChatChain(t, f, cfg, c)
-		requireTokenUsage(t, "sessionbot", map[string]orm.AgentV3TokenUsage{"summarizer": usage})
-		require.Equal(t, tokenUsageTable("这个对话串", map[string]orm.AgentV3TokenUsage{"summarizer": usage}), f.askTokenUsage(t, &tb.Message{ID: last}))
+		require.NoError(t, tokenUsageSaves.Load().wait(t.Context()))
+		call := usage
+		call.Model = "summarizer"
+		require.Equal(t, tokenUsageTable("这个对话串", []orm.AgentV3TokenUsage{call}), f.askTokenUsage(t, &tb.Message{ID: last}))
 	})
 }
 
@@ -401,42 +395,41 @@ func TestTokenUsageCommand(t *testing.T) {
 	scope := agentV3ScopeFromContext(f.bot.NewContext(tb.Update{Message: sessionMessage(10, 7, 0, "")}))
 	otherChat := scope
 	otherChat.ChatID = -200
-	huge := orm.AgentV3TokenUsage{Calls: 1, Prompt: 120_000_000, Completion: 100}
+	huge := orm.AgentV3TokenUsage{Model: "main", Prompt: 120_000_000, Completion: 100}
 	for _, add := range []struct {
 		scope   orm.AgentV3Scope
 		daysAgo int
-		model   string
-		usage   orm.AgentV3TokenUsage
+		call    orm.AgentV3TokenUsage
 	}{
-		{scope, 0, "main", orm.AgentV3TokenUsage{Calls: 12, Unreported: 2, Prompt: 451_600, Cached: 285_000, Completion: 8210, Reasoning: 5120}},
-		{scope, 0, "silent:q4_K_M", orm.AgentV3TokenUsage{Calls: 1, Unreported: 1}},
-		{scope, 6, "vision", orm.AgentV3TokenUsage{Calls: 3, Prompt: 12_000, Completion: 900}},
-		{scope, 7, "main", orm.AgentV3TokenUsage{Calls: 1, Prompt: 9_999, Completion: 1}},
-		{scope, 29, "main", huge},
-		{scope, 30, "main", huge},
-		{otherChat, 0, "main", huge},
+		{scope, 0, orm.AgentV3TokenUsage{Model: "main", Prompt: 400_000, Cached: 285_000, Completion: 8000, Reasoning: 5000}},
+		{scope, 0, orm.AgentV3TokenUsage{Model: "main", Prompt: 51_600, Completion: 210, Reasoning: 120}},
+		{scope, 0, orm.AgentV3TokenUsage{Model: "main"}},
+		{scope, 0, orm.AgentV3TokenUsage{Model: "silent:q4_K_M"}},
+		{scope, 6, orm.AgentV3TokenUsage{Model: "vision", Prompt: 12_000, Completion: 900}},
+		{scope, 7, orm.AgentV3TokenUsage{Model: "main", Prompt: 9_999, Completion: 1}},
+		{scope, 29, huge},
+		{scope, 30, huge},
+		{otherChat, 0, huge},
 	} {
-		require.NoError(t, orm.AgentV3AddTokenUsage(t.Context(), add.scope, beijingNow().AddDate(0, 0, -add.daysAgo), add.model, add.usage, 90))
+		add.call.AskedAt = beijingNow().AddDate(0, 0, -add.daysAgo)
+		require.NoError(t, orm.AgentV3AddTokenUsage(t.Context(), add.scope, add.call))
 	}
 	const (
 		header = "\n\n| 模型 | 调用 | 输入 | 缓存 | 输出 | 推理 |\n|:--|--:|--:|--:|--:|--:|"
-		main   = "\n| `main` | 12（2 次无数据） | 45.2万 | 63% | 8210 | 5120 |"
+		main   = "\n| `main` | 3（1 次无数据） | 45.2万 | 63% | 8210 | 5120 |"
 		silent = "\n| `silent:q4_K_M` | 1（1 次无数据） | — | — | — | — |"
-		vision = "\n| `vision` | 3 | 1.2万 | 0% | 900 | 0 |"
-		today  = "**本聊天的 token 用量**\n\n**今天**：共 46.0万 token" + header + main + silent
+		vision = "\n| `vision` | 1 | 1.2万 | 0% | 900 | 0 |"
+		want   = "**本聊天的 token 用量**\n\n**今天**：共 46.0万 token" + header + main + silent +
+			"\n\n**近 7 天**：共 47.3万 token" + header + main + silent + vision +
+			"\n\n**近 30 天**：共 1.20亿 token" + header + "\n| `main` | 5（1 次无数据） | 1.20亿 | 0% | 8311 | 5120 |" + silent + vision
 	)
-	require.Equal(t, today+"\n\n**近 7 天**：共 47.3万 token"+header+main+silent+vision+
-		"\n\n**近 30 天**：共 1.20亿 token"+header+"\n| `main` | 14（2 次无数据） | 1.20亿 | 0% | 8311 | 5120 |"+silent+vision, run())
-
-	config.BotConfig.AgentV3.TokenUsageRetentionDays = 3
-	threeDays := today + "\n\n**近 3 天**：共 46.0万 token" + header + main + silent
-	require.Equal(t, threeDays, run())
+	require.Equal(t, want, run())
 	stored, err := orm.GetBotMessageLifecycle(t.Context(), scope.ChatID, f.finalID)
 	require.NoError(t, err)
-	require.Equal(t, threeDays, stored.Message.Text)
+	require.Equal(t, want, stored.Message.Text)
 
 	f.failDelivery = true
-	require.Equal(t, strings.NewReplacer("**", "", "`", "").Replace(threeDays), run(), "Telegram refused the rich message")
+	require.Equal(t, strings.NewReplacer("**", "", "`", "").Replace(want), run(), "Telegram refused the rich message")
 
 	f.mini.SetError("ERR fixture failure")
 	require.Equal(t, "读取 token 用量失败，请稍后重试。", run())
@@ -446,12 +439,12 @@ func TestTokenUsageOfAConversation(t *testing.T) {
 	f := newAgentSessionFixture(t)
 	trackTokenUsage(t)
 	f.mini.Server().SetPreHook(func(_ *server.Peer, command string, _ ...string) bool {
-		if command == "HGETALL" {
+		if command == "LRANGE" {
 			_ = tokenUsageSaves.Load().wait(t.Context()) // The calls of the question itself are stored before its skill reads.
 		}
 		return false
 	})
-	perCall := orm.AgentV3TokenUsage{Calls: 1, Prompt: 1000, Cached: 500, Completion: 50, Reasoning: 10}
+	perCall := orm.AgentV3TokenUsage{Model: "main", Prompt: 1000, Cached: 500, Completion: 50, Reasoning: 10}
 	answer := usageMessage("answer", perCall)
 	question := usageMessage("", perCall)
 	question.ToolCalls = []schema.ToolCall{{ID: "usage", Type: "function", Function: schema.FunctionCall{Name: "load_skill", Arguments: `{"name":"token-usage"}`}}}
@@ -468,12 +461,8 @@ func TestTokenUsageOfAConversation(t *testing.T) {
 		require.NoError(t, tokenUsageSaves.Load().wait(t.Context()))
 		return id
 	}
-	used := func(calls int) map[string]orm.AgentV3TokenUsage {
-		usage := perCall
-		for range calls - 1 {
-			usage = usage.Add(perCall)
-		}
-		return map[string]orm.AgentV3TokenUsage{"main": usage}
+	used := func(calls int) []orm.AgentV3TokenUsage {
+		return lo.RepeatBy(calls, func(int) orm.AgentV3TokenUsage { return perCall })
 	}
 	table := func(title string, calls int) string { return tokenUsageTable(title, used(calls)) }
 
@@ -484,9 +473,10 @@ func TestTokenUsageOfAConversation(t *testing.T) {
 	fourth := chat("and now?", third)
 	results := lo.FilterMap(stub.capturedInputs()[6], func(msg *schema.Message, _ int) (string, bool) { return msg.Content, msg.Role == schema.Tool })
 	loaded := func(conversation, chat int) string {
-		days := make([]map[string]orm.AgentV3TokenUsage, agentV3TokenUsageDays)
-		days[0] = used(chat)
-		return agentV3LoadedSkillResponse(skills.Skills[0]) + "\n\n" + table("这个对话串（不含这次提问）", conversation) + "\n\n" + formatTokenUsage(days)
+		days := make([][]orm.AgentV3TokenUsage, 30)
+		days[29] = used(chat)
+		return agentV3LoadedSkillResponse(skills.Skills[0]) + "\n\n" + table("这个对话串（不含这次提问）", conversation) + "\n\n" + chatTokenUsage(days) +
+			"\n\n**每天**：" + beijingNow().Format(time.DateOnly) + " " + tokenCount(used(chat))
 	}
 	require.Equal(t, []string{loaded(2, 4), loaded(4, 6)}, results)
 	for _, id := range []int{first, second, third, fourth} {
@@ -515,8 +505,62 @@ func TestTokenUsageOfAConversation(t *testing.T) {
 	f.mini.SetError("ERR fixture failure")
 	require.Equal(t, "读取 token 用量失败，请稍后重试。", f.askTokenUsage(t, &tb.Message{ID: first}))
 	turn := &TurnContext{V3: &AgentV3TurnState{SkillCatalog: mustAgentV3SkillCatalog(t, agentV3SkillSourceBuiltin, skills.Skills[0])}}
-	_, err := (&loadSkillTool{}).InvokableRun(WithTurnContext(t.Context(), turn), `{"name":"token-usage"}`)
-	require.EqualError(t, err, "ERR fixture failure\nERR fixture failure")
+	for _, day := range []string{"", "2026-12-24"} {
+		_, err := (&loadSkillTool{}).InvokableRun(WithTurnContext(t.Context(), turn), `{"name":"token-usage","args":"`+day+`"}`)
+		require.ErrorContains(t, err, "ERR fixture failure")
+	}
+	f.mini.SetError("")
 	agentSessionService.Store(nil)
 	require.Equal(t, unknown, f.askTokenUsage(t, &tb.Message{ID: first}))
+}
+
+func TestTokenUsageOfADay(t *testing.T) {
+	setupReplySessionRedis(t)
+	scope := orm.AgentV3Scope{Bot: "usagebot", Platform: agentV3Platform, ChatID: -100}
+	for _, add := range []struct {
+		at   string
+		call orm.AgentV3TokenUsage
+	}{
+		{"2026-12-23T23:58:00+08:00", orm.AgentV3TokenUsage{SessionID: "ses_1", Question: "张三：帮我看看这个报错", Model: "main", Prompt: 11_000, Completion: 1000}},
+		{"2026-12-24T08:00:00+08:00", orm.AgentV3TokenUsage{SessionID: "ses_2", Question: "定时任务：汇总昨天的消息", Model: "main", Prompt: 20_000, Completion: 500}},
+		{"2026-12-24T08:00:00+08:00", orm.AgentV3TokenUsage{SessionID: "ses_2", Question: "定时任务：汇总昨天的消息", Model: "small", Prompt: 3000, Completion: 100}},
+		{"2026-12-24T09:40:00+08:00", orm.AgentV3TokenUsage{SessionID: "ses_1", Question: "李四：为什么", Model: "main", Prompt: 12_000, Cached: 11_000, Completion: 200}},
+		{"2026-12-24T00:03:00+08:00", orm.AgentV3TokenUsage{SessionID: "ses_1", Question: "张三：那怎么改", Model: "main", Prompt: 15_000, Cached: 11_000, Completion: 300}},
+	} {
+		at, err := time.Parse(time.RFC3339, add.at)
+		require.NoError(t, err)
+		add.call.AskedAt = at
+		require.NoError(t, orm.AgentV3AddTokenUsage(t.Context(), scope, add.call))
+	}
+	skill := buildAgentV3BuiltinSkillSnapshot(nil, &config.AgentV3Config{}).Skills[0]
+	turn := &TurnContext{V3: &AgentV3TurnState{
+		Scope: scope, SkillCatalog: mustAgentV3SkillCatalog(t, agentV3SkillSourceBuiltin, skill),
+		frameTime: time.Date(2026, 12, 24, 15, 0, 0, 0, beijingFallbackLocation),
+	}}
+	load := func(args string) (string, error) {
+		got, err := (&loadSkillTool{}).InvokableRun(WithTurnContext(t.Context(), turn), `{"name":"token-usage","args":"`+args+`"}`)
+		return strings.TrimPrefix(got, agentV3LoadedSkillResponse(skill)+"\n\n"), err
+	}
+
+	got, err := load("2026-12-24")
+	require.NoError(t, err)
+	require.Equal(t, `**2026-12-24**：共 5.1万 token
+
+| 模型 | 调用 | 输入 | 缓存 | 输出 | 推理 |
+|:--|--:|--:|--:|--:|--:|
+| `+"`main`"+` | 3 | 4.7万 | 47% | 1000 | 0 |
+| `+"`small`"+` | 1 | 3000 | 0% | 100 | 0 |
+
+**每小时**：00时 1.5万，08时 2.4万，09时 1.2万
+
+**每个对话串**：
+- 张三：帮我看看这个报错（共 2.8万：输入 2.7万，其中缓存 2.2万，输出 500；00:03:00 1.5万，09:40:00 1.2万）
+- 定时任务：汇总昨天的消息（共 2.4万：输入 2.3万，其中缓存 0，输出 600；08:00:00 2.4万）`, got)
+
+	got, err = load("2026-12-01")
+	require.NoError(t, err)
+	require.Equal(t, "**2026-12-01**：没有记录\n\n**每小时**：\n\n**每个对话串**：", got)
+
+	_, err = load("today")
+	require.Equal(t, "args must be a day such as 2026-12-24", safeAgentError(err))
 }

@@ -743,7 +743,7 @@ func agentV3ToolDefinitionsText(includeLoadSkill, fetchEnabled, searxngEnabled, 
 	if includeLoadSkill {
 		infos = append(infos, map[string]any{
 			agentV3ToolNameField: agentV3ToolLoadSkill,
-			agentV3ToolArgsField: "name",
+			agentV3ToolArgsField: "name,args?",
 			agentV3ToolDescField: "Load an available skill from <agent_v3_skills> by name if not already restored.",
 		})
 	}
@@ -1028,6 +1028,7 @@ type loadSkillTool struct {
 
 type loadSkillArgs struct {
 	Name string `json:"name"`
+	Args string `json:"args"`
 }
 
 func (t *loadSkillTool) Info(context.Context) (*schema.ToolInfo, error) {
@@ -1036,6 +1037,7 @@ func (t *loadSkillTool) Info(context.Context) (*schema.ToolInfo, error) {
 		Desc: "Load an available skill from <agent_v3_skills> by name if not already restored. Reusing a visible full body returns a short confirmation.",
 		ParamsOneOf: schema.NewParamsOneOfByParams(map[string]*schema.ParameterInfo{
 			agentV3ToolSkillNameField: {Type: "string", Desc: "Exact skill name from <agent_v3_skills>.", Required: true},
+			agentV3ToolArgsField:      {Type: "string", Desc: "Only for a skill whose description mentions args."},
 		}),
 	}, nil
 }
@@ -1060,7 +1062,7 @@ func (t *loadSkillTool) InvokableRun(ctx context.Context, argsJSON string, _ ...
 	agentV3SkillsForContext(ctx).activate(skill)
 	full := agentV3LoadedSkillResponse(skill)
 	if skill.live != nil {
-		data, err := skill.live(ctx)
+		data, err := skill.live(ctx, args.Args)
 		return full + "\n\n" + data, err
 	}
 	if visible, _ := ctx.Value(agentV3VisibleSkillsKey{}).(agentV3VisibleSkills); visible.responses[skill.Name] == full {

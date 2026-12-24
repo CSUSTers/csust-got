@@ -2,120 +2,60 @@ package orm
 
 import (
 	"context"
-	"strconv"
-	"strings"
+	"encoding/json"
+	"errors"
 	"time"
 
 	"github.com/redis/go-redis/v9"
 )
 
-// AgentV3TokenUsage counts model calls and the tokens that the provider reported for them.
+// agentV3TokenUsageDays is how many days the model calls are kept and shown.
+const agentV3TokenUsageDays = 30
+
+// AgentV3TokenUsage is one finished model call with the tokens that the provider reported for it.
 type AgentV3TokenUsage struct {
-	Calls      int64
-	Unreported int64
-	Prompt     int64
-	Cached     int64
-	Completion int64
-	Reasoning  int64
+	AskedAt    time.Time `json:"asked_at"` // When the turn began, the same for all of its calls.
+	SessionID  string    `json:"session_id"`
+	Question   string    `json:"question"` // Who asked, and how the question begins.
+	Model      string    `json:"model"`
+	Prompt     int64     `json:"prompt"`
+	Cached     int64     `json:"cached"`
+	Completion int64     `json:"completion"`
+	Reasoning  int64     `json:"reasoning"`
 }
 
-// Add returns the sum of both counts.
-func (u AgentV3TokenUsage) Add(v AgentV3TokenUsage) AgentV3TokenUsage {
-	return AgentV3TokenUsage{
-		Calls:      u.Calls + v.Calls,
-		Unreported: u.Unreported + v.Unreported,
-		Prompt:     u.Prompt + v.Prompt,
-		Cached:     u.Cached + v.Cached,
-		Completion: u.Completion + v.Completion,
-		Reasoning:  u.Reasoning + v.Reasoning,
+// AgentV3AddTokenUsage appends a call to the list of the chat for the day of its question.
+func AgentV3AddTokenUsage(ctx context.Context, scope AgentV3Scope, call AgentV3TokenUsage) error {
+	data, err := json.Marshal(call)
+	if err != nil {
+		return err
 	}
-}
-
-func agentV3TokenCounters(u *AgentV3TokenUsage) map[string]*int64 {
-	return map[string]*int64{
-		"calls":      &u.Calls,
-		"unreported": &u.Unreported,
-		"prompt":     &u.Prompt,
-		"cached":     &u.Cached,
-		"completion": &u.Completion,
-		"reasoning":  &u.Reasoning,
-	}
-}
-
-// AgentV3AddTokenUsage adds usage to the counters of the chat and model for the day of at.
-// The key of that day expires keepDays after its last write.
-func AgentV3AddTokenUsage(ctx context.Context, scope AgentV3Scope, at time.Time, model string, usage AgentV3TokenUsage, keepDays int) error {
-	return addAgentV3TokenUsage(ctx, agentV3TokenUsageKey(scope, at), strconv.FormatInt(scope.ChatID, 10), model, usage, at.AddDate(0, 0, keepDays))
-}
-
-// AgentV3AddSessionTokenUsage adds usage to the counters of the run and model in a conversation.
-// The key of the conversation expires ttl after its last write.
-func AgentV3AddSessionTokenUsage(ctx context.Context, scope AgentV3Scope, sessionID, runID, model string, usage AgentV3TokenUsage, ttl time.Duration) error {
-	return addAgentV3TokenUsage(ctx, agentV3SessionTokenUsageKey(scope, sessionID), runID, model, usage, time.Now().Add(ttl))
-}
-
-func addAgentV3TokenUsage(ctx context.Context, key, owner, model string, usage AgentV3TokenUsage, expireAt time.Time) error {
+	key := agentV3TokenUsageKey(scope, call.AskedAt)
 	pipe := rc.TxPipeline()
-	for name, n := range agentV3TokenCounters(&usage) {
-		if *n != 0 {
-			pipe.HIncrBy(ctx, key, owner+":"+model+":"+name, *n)
-		}
-	}
-	pipe.ExpireAt(ctx, key, expireAt)
-	_, err := pipe.Exec(ctx)
+	pipe.RPush(ctx, key, data)
+	pipe.Expire(ctx, key, agentV3TokenUsageDays*24*time.Hour)
+	_, err = pipe.Exec(ctx)
 	return err
 }
 
-// AgentV3GetTokenUsage loads the counters of the chat per model for the last days, starting with today.
-func AgentV3GetTokenUsage(ctx context.Context, scope AgentV3Scope, today time.Time, days int) ([]map[string]AgentV3TokenUsage, error) {
+// AgentV3GetTokenUsage loads the calls of the chat for each of the last 30 days, today being the last one.
+func AgentV3GetTokenUsage(ctx context.Context, scope AgentV3Scope, today time.Time) ([][]AgentV3TokenUsage, error) {
 	pipe := rc.Pipeline()
-	hashes := make([]*redis.MapStringStringCmd, days)
-	for i := range hashes {
-		hashes[i] = pipe.HGetAll(ctx, agentV3TokenUsageKey(scope, today.AddDate(0, 0, -i)))
+	lists := make([]*redis.StringSliceCmd, agentV3TokenUsageDays)
+	for i := range lists {
+		lists[i] = pipe.LRange(ctx, agentV3TokenUsageKey(scope, today.AddDate(0, 0, i+1-len(lists))), 0, -1)
 	}
-	if _, err := pipe.Exec(ctx); err != nil {
-		return nil, err
-	}
-	usage := make([]map[string]AgentV3TokenUsage, days)
-	chat := strconv.FormatInt(scope.ChatID, 10)
-	for i, hash := range hashes {
-		usage[i] = decodeAgentV3TokenUsage(hash.Val(), func(owner string) bool { return owner == chat })
-	}
-	return usage, nil
-}
-
-// AgentV3GetSessionTokenUsage loads the counters of a conversation per model, without those of exceptRun.
-func AgentV3GetSessionTokenUsage(ctx context.Context, scope AgentV3Scope, sessionID, exceptRun string) (map[string]AgentV3TokenUsage, error) {
-	fields, err := rc.HGetAll(ctx, agentV3SessionTokenUsageKey(scope, sessionID)).Result()
-	return decodeAgentV3TokenUsage(fields, func(owner string) bool { return exceptRun == "" || owner != exceptRun }), err
-}
-
-// decodeAgentV3TokenUsage sums the counters of the wanted owners per model.
-func decodeAgentV3TokenUsage(fields map[string]string, wanted func(owner string) bool) map[string]AgentV3TokenUsage {
-	models := map[string]AgentV3TokenUsage{}
-	for field, value := range fields {
-		owner, rest, _ := strings.Cut(field, ":")
-		// The model id can contain colons itself.
-		end := strings.LastIndexByte(rest, ':')
-		if end < 0 || !wanted(owner) {
-			continue
+	_, err := pipe.Exec(ctx)
+	days := make([][]AgentV3TokenUsage, len(lists))
+	for i, list := range lists {
+		days[i] = make([]AgentV3TokenUsage, len(list.Val()))
+		for j, data := range list.Val() {
+			err = errors.Join(err, json.Unmarshal([]byte(data), &days[i][j]))
 		}
-		usage := models[rest[:end]]
-		counter := agentV3TokenCounters(&usage)[rest[end+1:]]
-		n, err := strconv.ParseInt(value, 10, 64)
-		if counter == nil || err != nil {
-			continue
-		}
-		*counter += n
-		models[rest[:end]] = usage
 	}
-	return models
+	return days, err
 }
 
 func agentV3TokenUsageKey(scope AgentV3Scope, day time.Time) string {
-	return agentV3BotKey(scope) + ":token_usage:" + day.Format(time.DateOnly)
-}
-
-func agentV3SessionTokenUsageKey(scope AgentV3Scope, sessionID string) string {
-	return agentV3BaseKey(scope) + ":token_usage:" + sessionID
+	return agentV3BaseKey(scope) + ":token_usage:" + day.Format(time.DateOnly)
 }
