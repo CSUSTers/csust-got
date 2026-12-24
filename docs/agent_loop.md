@@ -4,23 +4,25 @@
 
 ## 1. 步骤预算（`max_steps`）
 
-`agent.max_steps` 是**模型调用次数**上限：每个工具轮次消耗一次模型调用，最终回答再消耗一次。`calcGuidanceLevel` 据此计算 `remaining = max_steps - toolRounds - 1`（当前这次调用不算在 remaining 内）：
+`agent.max_steps` 是**模型调用次数**上限：每个工具轮次消耗一次模型调用，提交答案再消耗一次。`calcGuidanceLevel` 据此计算 `remaining = max_steps - toolRounds - 1`（当前这次调用不算在 remaining 内）：
 
 | 条件 | 级别 | 行为 |
 | --- | --- | --- |
 | `toolRounds == 0` | none | 不注入 |
 | `toolRounds >= 2 && remaining*3 < max_steps` | soft | 追加「已进行 N 轮工具调用，信息足够就直接回答」 |
-| `remaining <= 1` | hard | 追加 `finalTurnGuidance`，禁止再调工具（工具仍绑定） |
+| `remaining <= 1` | hard | 追加 `finalTurnGuidance`，不能再用工具继续工作（工具仍绑定） |
 
-最后一次预算内的调用（`round == max_steps-1`）用**未绑定工具的模型**执行并追加 `finalTurnGuidance`。若模型仍然返回 tool call，循环不会清掉文本收场，而是再做**一次**无工具调用并追加 `forcedSummaryGuidance` 要求总结；若这次仍无文本，才输出「已达到本轮工具调用上限」提示。该额外调用是 `max_steps` 之外的一次，且被调用的 tool call 不会执行、也不会进入模型历史。
+主 agent 用内置 skill `submit` 提交答案（见 [agent_delivery.md](agent_delivery.md#1-提交答案submit)），提交成功即结束本轮，同一次回复中排在后面的工具调用不再执行。模型只写了文字、没有提交就停下时，循环追加一次 `submitReminder`，模型可以提交，也可以继续工作。仍不提交时，它的第一条回复就是答案；提醒之后又去干活，或提交被退回的，以最后一条回复为准。答案已经发出一部分时不提醒，后写的文字直接补发，什么都没写就以已发出的部分为准。每轮最多提醒一次，消耗一次模型调用；定时任务里这次调用只用到收尾时间为止（§2），以便按时报告。提醒不进会话归档，被提醒的那条回复只在它就是答案时才进，以免后续轮次学着做。子 agent 和 `agent_v3.skills.inject_builtin: false` 时的主 agent 没有 `submit`，不带工具调用的回复就是答案。
+
+最后一次预算内的调用（`round == max_steps-1`）只绑定 `load_skill` 用于提交（没有 `submit` 时不绑定工具），并追加 `finalTurnGuidance`；这时直接写出的文字也算答案，不再提醒。若模型仍然要求执行别的工具，或提交没有成功，循环再做**一次**无工具调用并追加 `forcedSummaryGuidance` 要求总结；若这次仍无文本，才输出「已达到本轮工具调用上限」提示。该额外调用是 `max_steps` 之外的一次，其中的 tool call 不会执行、也不会进入模型历史。
 
 去重告警（同参数同工具调用 ≥3 次）保持不变，与上述引导合并到同一条追加消息中。
 
-示例（`max_steps: 4`）：调用 1、2 可自由调工具；调用 3 收到 hard 引导；调用 4 不带工具。
+示例（`max_steps: 4`）：调用 1、2 可自由调工具；调用 3 收到 hard 引导；调用 4 只能提交答案。
 
 ## 2. 截止时间预留（`agent.final_reserve`）
 
-进入收尾时间时，执行中的工具和子 agent 会收到取消信号。同批尚未启动的工具会逐一返回与调用 ID 对应的跳过结果。模型随后在停用工具的情况下，根据已有信息生成最终回答。
+进入收尾时间时，执行中的工具和子 agent 会收到取消信号。同批尚未启动的工具会逐一返回与调用 ID 对应的跳过结果。模型随后根据已有信息提交答案，不能再用其他工具。
 
 - 配置键：`agents[].agent.final_reserve`，时长字符串，默认 `90s`；`"0s"` 关闭。
 - 为避免短 `timeout`（默认 30s）被 90s 预留直接吞掉，运行时会把预留压到 `min(final_reserve, 剩余总时长/3)`。

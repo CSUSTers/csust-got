@@ -31,7 +31,7 @@ agents:
                   typo_model: true
               typo_bundle: true
         - name: legacy
-          skills: [rich-message]
+          skills: [media-asr]
         - name: plain
         - name: empty
           skill_bundles: []
@@ -47,7 +47,7 @@ agents:
 	require.Equal(t, []string{"analyze_image"}, bundle.Tools)
 	require.Equal(t, "First.Second.", bundle.SystemPromptAddon.String())
 	require.Equal(t, "vision", bundle.ToolModels["analyze_image"].Model)
-	require.Equal(t, []string{"rich-message"}, subs[1].Skills)
+	require.Equal(t, []string{"media-asr"}, subs[1].Skills)
 	for _, sub := range subs[1:] {
 		require.Empty(t, sub.SkillBundles)
 	}

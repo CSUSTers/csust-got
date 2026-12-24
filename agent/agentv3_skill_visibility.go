@@ -3,6 +3,7 @@ package agentv3
 import (
 	"context"
 	"encoding/json"
+	"strings"
 
 	"github.com/cloudwego/eino/schema"
 )
@@ -48,11 +49,12 @@ func withAgentV3VisibleSkills(ctx context.Context, input []*schema.Message) cont
 					continue
 				}
 				skill, ok := tc.V3.SkillCatalog.ByName[name]
-				if ok && message.Content == agentV3LoadedSkillResponse(skill) {
+				// submit returns its usage behind a notice.
+				if full := agentV3LoadedSkillResponse(skill); ok && strings.HasSuffix(message.Content, full) {
 					if _, seen := visible.responses[name]; !seen {
 						visible.ordered = append(visible.ordered, name)
 					}
-					visible.responses[name] = message.Content
+					visible.responses[name] = full
 				}
 			default:
 				calls = nil
@@ -69,9 +71,6 @@ func restoreAgentV3VisibleSkills(ctx context.Context, admission *agentV3SkillAdm
 		return
 	}
 	for _, name := range visible.ordered {
-		if name == agentV3RichMessageSkillName {
-			continue
-		}
 		skill, ok := admission.skill(GetTurnContext(ctx), name)
 		if ok && visible.responses[name] == agentV3LoadedSkillResponse(skill) {
 			state.activate(skill)

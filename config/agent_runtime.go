@@ -171,7 +171,7 @@ func (c *AgentV3Config) RuntimeMaxSendFileBytes() int64 {
 	return c.Runtime.MaxSendFileBytes
 }
 
-// RuntimeMaxSendFilesPerTurn returns the per-turn file send limit for send_telegram_file.
+// RuntimeMaxSendFilesPerTurn returns how many workspace files can go with one answer.
 func (c *AgentV3Config) RuntimeMaxSendFilesPerTurn() int {
 	if c == nil || c.Runtime.MaxSendFilesPerTurn <= 0 {
 		return agentV3DefaultRuntimeMaxSendFilesPerTurn

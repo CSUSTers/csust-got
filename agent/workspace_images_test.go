@@ -120,8 +120,8 @@ func newFakeWorkspaceRuntimeServer(t *testing.T, files map[string][]byte, maxOut
 				return
 			}
 			maxBytes := req.MaxBytes
-			if maxBytes == 0 || maxBytes > sendFileHardMaxBytes {
-				maxBytes = sendFileHardMaxBytes
+			if maxBytes == 0 {
+				maxBytes = 50 << 20
 			}
 			if int64(len(data)) > maxBytes {
 				w.WriteHeader(http.StatusRequestEntityTooLarge)

@@ -369,7 +369,7 @@ func TestFormatTelegramChunksFormatsEachChunkSeparately(t *testing.T) {
 
 	t.Run("markdown plain escapes per chunk", func(t *testing.T) {
 		format := &config.AgentOutputConfig{Format: "markdown"}
-		chunks := formatTelegramChunks(text, "", format, 1000)
+		chunks := formatTelegramChunks(outputParts{payload: text}, format, 1000)
 		require.Greater(t, len(chunks), 1)
 		formatted := make([]string, 0, len(chunks))
 		raw := make([]string, 0, len(chunks))
@@ -385,7 +385,7 @@ func TestFormatTelegramChunksFormatsEachChunkSeparately(t *testing.T) {
 
 	t.Run("markdown block keeps fences balanced", func(t *testing.T) {
 		format := &config.AgentOutputConfig{Format: "markdown", Payload: "block"}
-		chunks := formatTelegramChunks(text, "", format, 1000)
+		chunks := formatTelegramChunks(outputParts{payload: text}, format, 1000)
 		require.Greater(t, len(chunks), 1)
 		for _, chunk := range chunks {
 			assert.LessOrEqual(t, util.UTF16Len(chunk.formatted), 1000)
@@ -398,7 +398,7 @@ func TestFormatTelegramChunksFormatsEachChunkSeparately(t *testing.T) {
 	t.Run("html escapes per chunk", func(t *testing.T) {
 		format := &config.AgentOutputConfig{Format: "html"}
 		htmlText := strings.TrimRight(strings.Repeat("<b> & </b>\n", 300), "\n")
-		chunks := formatTelegramChunks(htmlText, "", format, 800)
+		chunks := formatTelegramChunks(outputParts{payload: htmlText}, format, 800)
 		require.Greater(t, len(chunks), 1)
 		for _, chunk := range chunks {
 			assert.LessOrEqual(t, util.UTF16Len(chunk.formatted), 800)
@@ -407,24 +407,22 @@ func TestFormatTelegramChunksFormatsEachChunkSeparately(t *testing.T) {
 	})
 
 	t.Run("short text is a single chunk", func(t *testing.T) {
-		chunks := formatTelegramChunks("hello", "", &config.AgentOutputConfig{Format: "markdown"}, 4096)
+		chunks := formatTelegramChunks(outputParts{payload: "hello"}, &config.AgentOutputConfig{Format: "markdown"}, 4096)
 		require.Len(t, chunks, 1)
 		assert.Equal(t, "hello", chunks[0].formatted)
 		assert.Equal(t, "hello", chunks[0].raw)
 	})
 
 	t.Run("empty formatted output yields no chunks", func(t *testing.T) {
-		useNative := false
-		assert.Empty(t, formatTelegramChunks("<think>hidden</think>", "", &config.AgentOutputConfig{UseNativeReasoning: &useNative}, 4096))
+		assert.Empty(t, formatTelegramChunks(outputParts{reason: "hidden"}, &config.AgentOutputConfig{}, 4096))
 	})
 }
 
 func TestFormatTelegramChunksKeepsReasonOnFirstChunk(t *testing.T) {
-	useNative := true
-	format := &config.AgentOutputConfig{Format: "markdown", Reason: "quote", UseNativeReasoning: &useNative}
+	format := &config.AgentOutputConfig{Format: "markdown", Reason: "quote"}
 	payload := strings.TrimRight(strings.Repeat("payload line\n", 200), "\n")
 
-	chunks := formatTelegramChunks(payload, "short reason", format, 600)
+	chunks := formatTelegramChunks(outputParts{reason: "short reason", payload: payload}, format, 600)
 
 	require.Greater(t, len(chunks), 1)
 	assert.True(t, strings.HasPrefix(chunks[0].formatted, ">short reason"))
@@ -439,7 +437,7 @@ func TestFormatTelegramChunksKeepsReasonOnFirstChunk(t *testing.T) {
 	}
 
 	longReason := strings.TrimRight(strings.Repeat("reason line\n", 200), "\n")
-	chunks = formatTelegramChunks("tiny payload", longReason, format, 600)
+	chunks = formatTelegramChunks(outputParts{reason: longReason, payload: "tiny payload"}, format, 600)
 	require.Greater(t, len(chunks), 2)
 	for _, chunk := range chunks[:len(chunks)-1] {
 		assert.True(t, strings.HasPrefix(chunk.formatted, ">"), "oversized reasoning gets its own quoted chunks")

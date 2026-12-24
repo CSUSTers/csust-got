@@ -42,13 +42,13 @@ var (
 )
 
 const (
-	errWorkspaceImageInvalidPath       safeDomainError = "invalid workspace image path: must be an ASCII path under /workspace/ ending with .jpg, .jpeg, .png, or .webp"
+	errWorkspaceImageInvalidPath       safeDomainError = "invalid workspace image path: must be under /workspace/, have only ASCII letters, digits, . _ - and end with .jpg, .jpeg, .png, or .webp"
 	errWorkspaceImageTooMany           safeDomainError = "too many workspace images requested"
 	errWorkspaceImageEmpty             safeDomainError = "workspace image file is empty"
 	errWorkspaceImageTooLarge          safeDomainError = "workspace image file exceeds size limit"
 	errWorkspaceImageTotalTooLarge     safeDomainError = "workspace images exceed total size limit"
 	errWorkspaceImageInvalidFormat     safeDomainError = "workspace file is not a valid JPEG, PNG, or WebP image"
-	errWorkspaceImageReadFailed        safeDomainError = "failed to read workspace image from runtime"
+	errWorkspaceImageReadFailed        safeDomainError = "failed to read workspace file from runtime"
 	errWorkspaceImageTruncated         safeDomainError = "workspace image chunk output truncated by runtime"
 	errWorkspaceImageIntegrity         safeDomainError = "workspace image changed during read"
 	errRuntimeReadBytesUpgradeRequired safeDomainError = "agent-runtime does not support /v1/read_bytes; files larger than 2 MiB require upgrading agent-runtime"
@@ -215,7 +215,7 @@ func readWorkspaceImagesFromRuntime(
 			if errors.Is(err, errWorkspaceImageTooLarge) && remaining < maxSingleBytes {
 				return nil, fmt.Errorf("%w (max=%d)", errWorkspaceImageTotalTooLarge, maxTotalBytes)
 			}
-			return nil, err
+			return nil, workspaceFileError(p, err)
 		}
 		totalBytes += int64(len(img.Data))
 		if totalBytes > maxTotalBytes {
@@ -224,6 +224,14 @@ func readWorkspaceImagesFromRuntime(
 		out = append(out, img)
 	}
 	return out, nil
+}
+
+// workspaceFileError names the file in an error that the model gets.
+func workspaceFileError(file string, err error) error {
+	if known, ok := errors.AsType[safeToolError](err); ok {
+		return safeDetailError{cause: err, msg: file + ": " + known.safeToolMessage()}
+	}
+	return err
 }
 
 func openWorkspaceFileStreamFromRuntime(

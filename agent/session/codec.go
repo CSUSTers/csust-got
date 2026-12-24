@@ -170,7 +170,8 @@ func ValidateCapture(c TurnCapture, root bool) error {
 	if err != nil {
 		return err
 	}
-	if len(d) < 2 || d[0].Role != schema.User || d[len(d)-1].Role != schema.Assistant || len(d[len(d)-1].ToolCalls) != 0 {
+	// A submitted answer ends the turn with the result of its tool call.
+	if len(d) < 2 || d[0].Role != schema.User || d[len(d)-1].Role == schema.User || len(d[len(d)-1].ToolCalls) != 0 {
 		return ErrCorrupt
 	}
 	final := d[len(d)-1]

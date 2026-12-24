@@ -61,7 +61,7 @@ func TestSubAgentConfigRuntimeDefaults(t *testing.T) {
 
 func TestSubAgentConfigValidateSkills(t *testing.T) {
 	require.NoError(t, (*SubAgentConfig)(nil).ValidateSkills())
-	require.NoError(t, (&SubAgentConfig{Name: "r", Skills: []string{"searxng", "Web_Search", " rich-message "}}).ValidateSkills())
+	require.NoError(t, (&SubAgentConfig{Name: "r", Skills: []string{"searxng", "Web_Search", " media-asr "}}).ValidateSkills())
 	err := (&SubAgentConfig{Name: "r", Skills: []string{"../disk"}}).ValidateSkills()
 	require.ErrorIs(t, err, errInvalidSubAgentSkillName)
 	require.NoError(t, (&SubAgentConfig{Name: "r", Skills: []string{"exa-search"}}).ValidateSkills())

@@ -698,35 +698,25 @@ func TestAgentV3SessionChatInputDoesNotRebuildReplyImagesOrTemplateHistory(t *te
 	require.NotContains(t, text, "FORBIDDEN_ANCESTOR")
 }
 
-func TestAgentV3SessionReplayDoesNotAuthorizeRichOrRuntimePermissions(t *testing.T) {
+func TestAgentV3SessionReplayUsesTheCurrentRuntimeEnvironment(t *testing.T) {
 	f := newAgentSessionFixture(t)
-	cfg := &config.AgentConfig{Name: "rich-parent", ContextMode: "reply_chain", Agent: &config.AgentOptions{Enable: true, Rich: true}}
-	snapshot := buildAgentV3BuiltinSkillSnapshot(cfg, config.BotConfig.AgentV3)
-	catalog, _, err := mergeAgentV3SkillSnapshots(snapshot)
-	require.NoError(t, err)
-	raw := "original preface\n" + mustTelegramRichEnvelope("**RICH_FINAL**") + "\noriginal suffix"
-	mdl := &scriptedToolModel{turns: [][]*schema.Message{{{Role: schema.Assistant, ToolCalls: []schema.ToolCall{{ID: "rich-load", Function: schema.FunctionCall{Name: "load_skill", Arguments: `{"name":"rich-message"}`}}}}}, {schema.AssistantMessage(raw, nil)}}}
-	compiled := f.compile(t, cfg, mdl, buildAgentV3Tools(cfg, config.BotConfig.AgentV3, catalog, nil)...)
-	compiled.AgentV3SkillSources = []agentV3SkillSnapshot{snapshot}
+	config.BotConfig.AgentV3.Runtime.Env = map[string]string{"OLD_ENV": "old"}
+	cfg := &config.AgentConfig{Name: "parent", ContextMode: "reply_chain"}
+	f.compile(t, cfg, &scriptedToolModel{turns: [][]*schema.Message{{schema.AssistantMessage("first final", nil)}}})
 	first := f.chat(t, cfg, sessionMessage(100, 7, 0, "first input"), nil)
 	rootCapture := f.archive(t, f.node(t, first))
-	require.Equal(t, raw, rootCapture.Delta[len(rootCapture.Delta)-1].Message.Content)
 	config.BotConfig.AgentV3.Runtime.Env = map[string]string{"CURRENT_ENV": "current"}
-	cross := &config.AgentConfig{Name: "current-agent", ContextMode: "reply_chain", Agent: &config.AgentOptions{Enable: true, Rich: true}}
+	cross := &config.AgentConfig{Name: "current-agent", ContextMode: "reply_chain"}
 	currentModel := &agentSessionModel{scriptedToolModel: &scriptedToolModel{turns: [][]*schema.Message{{schema.AssistantMessage("current final", nil)}}}}
-	var richLoaded bool
 	var environment map[string]string
 	currentModel.before = func(ctx context.Context, _ []*schema.Message) error {
-		tc := GetTurnContext(ctx)
-		richLoaded = tc.richMessageSkillLoadedForFinal()
-		environment, _ = tc.runtimeEnvironment()
+		environment, _ = GetTurnContext(ctx).runtimeEnvironment()
 		return nil
 	}
-	f.compile(t, cross, currentModel).AgentV3SkillSources = []agentV3SkillSnapshot{buildAgentV3BuiltinSkillSnapshot(cross, config.BotConfig.AgentV3)}
+	f.compile(t, cross, currentModel)
 	current := sessionMessage(200, 8, 60, "current input")
 	current.ReplyTo = &tb.Message{ID: first}
 	f.chat(t, cross, current, &config.AgentTrigger{Reply: true})
-	require.False(t, richLoaded, "rich output requires an explicit load by the current parent invocation")
 	require.Equal(t, map[string]string{"CURRENT_ENV": "current"}, environment)
 	require.Equal(t, sessionRecordMessages(rootCapture.Delta), sessionConversation(currentModel.capturedInputs()[0])[:len(rootCapture.Delta)])
 }

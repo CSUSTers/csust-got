@@ -40,7 +40,7 @@ func TestCapSubAgentResult(t *testing.T) {
 }
 
 func TestSubAgentSkillNameValidationAgreesWithRuntime(t *testing.T) {
-	names := []string{"exa-search", "Web_Search", " rich-message ", "searxng", "../disk", "Bad Name", "", "-lead", "a/b", "好", strings.Repeat("a", 64), strings.Repeat("a", 65)}
+	names := []string{"exa-search", "Web_Search", " submit ", "searxng", "../disk", "Bad Name", "", "-lead", "a/b", "好", strings.Repeat("a", 64), strings.Repeat("a", 65)}
 	for _, name := range names {
 		_, runtimeErr := parseAgentV3CanonicalSkillName(name)
 		cfgErr := (&config.SubAgentConfig{Name: "r", Skills: []string{name}}).ValidateSkills()
@@ -118,7 +118,7 @@ func TestSubAgentRuntimeToolsAndFilteredSkills(t *testing.T) {
 		calls := []any{}
 		for i, call := range []struct{ name, args string }{
 			{"load_skill", `{"name":"searxng"}`},
-			{"load_skill", `{"name":"rich-message"}`},
+			{"load_skill", `{"name":"submit","args":"answer"}`},
 			{"read", `{"path":"/workspace/notes.txt"}`},
 		} {
 			calls = append(calls, map[string]any{"index": i, "id": fmt.Sprintf("call-%d", i), "type": "function", "function": map[string]any{"name": call.name, "arguments": call.args}})
@@ -129,7 +129,7 @@ func TestSubAgentRuntimeToolsAndFilteredSkills(t *testing.T) {
 
 	catalog, _, err := mergeAgentV3SkillSnapshots(testSkillSnapshot(agentV3SkillSourceBotLocal, []agentV3SkillDescriptor{
 		{Name: "searxng", Description: "Search the web.", Content: "# searxng\nSearch the web.\n\nSEARXNG_SKILL_BODY\n", VirtualPath: "/skills/searxng/SKILL.md"},
-		{Name: "rich-message", Description: "Rich output.", Content: "# rich-message\nRich output.\n\nRICH_SKILL_BODY\n", VirtualPath: "/skills/rich-message/SKILL.md"},
+		{Name: "submit", Description: "Hand in the answer.", Content: "# submit\nHand in the answer.\n\nSUBMIT_SKILL_BODY\n", VirtualPath: "/skills/submit/SKILL.md"},
 	}))
 	require.NoError(t, err)
 	tc := &TurnContext{
@@ -164,10 +164,10 @@ func TestSubAgentRuntimeToolsAndFilteredSkills(t *testing.T) {
 	require.Contains(t, joined, `<loaded_skill name="searxng"`)
 	require.Contains(t, joined, "SEARXNG_SKILL_BODY")
 	require.Contains(t, joined, "[Skill Error] requested skill is not available.")
-	require.NotContains(t, joined, "RICH_SKILL_BODY")
+	require.NotContains(t, joined, "SUBMIT_SKILL_BODY")
 	require.Contains(t, joined, "NOTES_CONTENT /workspace/notes.txt")
-	require.False(t, tc.hasLoadedSkill("searxng"), "subagent activation must stay private")
-	require.False(t, tc.hasLoadedSkill("rich-message"))
+	require.False(t, tc.skills.loaded("searxng"), "subagent activation must stay private")
+	require.False(t, tc.skills.loaded("submit"))
 
 	require.Less(t, len(out), 400)
 	require.Contains(t, out, "[subagent result truncated: ")

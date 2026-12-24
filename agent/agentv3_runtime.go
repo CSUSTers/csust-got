@@ -33,7 +33,6 @@ var (
 	errRuntimeBashSandbox             = errors.New("agent v3 runtime does not provide required Bash sandbox")
 	errRuntimeReadBytesNotSupported   = errors.New("agent v3 runtime does not support /v1/read_bytes")
 	errRuntimeReadBytesTooLarge       = errors.New("agent v3 runtime rejected file exceeding max_bytes")
-	errRuntimeReadBytesInvalidStatus  = errors.New("agent v3 runtime /v1/read_bytes returned non-success status")
 	errRuntimeWriteBytesNotSupported  = errors.New("agent v3 runtime does not support /v1/write_bytes")
 	errRuntimeWriteBytesTooLarge      = errors.New("agent v3 runtime rejected upload exceeding max_bytes")
 	errRuntimeWriteBytesInvalidStatus = errors.New("agent v3 runtime /v1/write_bytes returned non-success status")
@@ -293,7 +292,7 @@ func (c *RemoteRuntimeClient) ReadFileStream(ctx context.Context, req runtimeRea
 	if json.Unmarshal(errBody, &parsed) == nil && strings.TrimSpace(parsed.Error) != "" {
 		return runtimeFileStream{}, safeRuntimeMessage(parsed.Error, errWorkspaceImageReadFailed, c)
 	}
-	return runtimeFileStream{}, fmt.Errorf("%w: HTTP %d", errRuntimeReadBytesInvalidStatus, resp.StatusCode)
+	return runtimeFileStream{}, safeRuntimeMessage(fmt.Sprintf("HTTP %d", resp.StatusCode), errWorkspaceImageReadFailed, c)
 }
 
 // WriteFileStream streams raw bytes into a workspace file via POST /v1/write_bytes.
@@ -1034,7 +1033,7 @@ type loadSkillArgs struct {
 func (t *loadSkillTool) Info(context.Context) (*schema.ToolInfo, error) {
 	return &schema.ToolInfo{
 		Name: agentV3ToolLoadSkill,
-		Desc: "Load an available skill from <agent_v3_skills> by name if not already restored. Reusing a visible full body returns a short confirmation.",
+		Desc: "Load an available skill from <agent_v3_skills> by name if not already restored, or run it with args if its description says so. Reusing a visible full body returns a short confirmation.",
 		ParamsOneOf: schema.NewParamsOneOfByParams(map[string]*schema.ParameterInfo{
 			agentV3ToolSkillNameField: {Type: "string", Desc: "Exact skill name from <agent_v3_skills>.", Required: true},
 			agentV3ToolArgsField:      {Type: "string", Desc: "Only for a skill whose description mentions args."},
@@ -1061,6 +1060,9 @@ func (t *loadSkillTool) InvokableRun(ctx context.Context, argsJSON string, _ ...
 	}
 	agentV3SkillsForContext(ctx).activate(skill)
 	full := agentV3LoadedSkillResponse(skill)
+	if skill.run != nil && args.Args != "" {
+		return skill.run(ctx, full, args.Args), nil
+	}
 	if skill.live != nil {
 		data, err := skill.live(ctx, args.Args)
 		return full + "\n\n" + data, err
@@ -1088,9 +1090,6 @@ func agentV3LoadedSkillResponse(skill agentV3SkillDescriptor) string {
 	b.WriteString(skill.Content)
 	b.WriteString("\n</loaded_skill>\n")
 	b.WriteString("ACTIVATION RULE: This skill is active for this turn.")
-	if skill.Name == agentV3RichMessageSkillName {
-		b.WriteString(" If you choose rich output, make the final answer exactly one <telegram_rich_message> envelope with no surrounding prose.")
-	}
 	return b.String()
 }
 

@@ -231,12 +231,16 @@ func TestTokenUsageOfAWholeRun(t *testing.T) {
 			return
 		}
 		message, finish := map[string]any{"role": "assistant", "content": body.Model + " answer"}, "stop"
-		if body.Model == "main" && body.Messages[len(body.Messages)-1].Role == "user" {
-			message, finish = map[string]any{"role": "assistant", "content": "", "tool_calls": []any{
-				toolCall(0, "child", `{"request":"look it up"}`),
-				toolCall(1, "analyze_image", fmt.Sprintf(`{"url":%q}`, image.URL+"/a.png")),
-				toolCall(2, "update_progress", `{"content":"a long raw progress text"}`),
-			}}, "tool_calls"
+		if body.Model == "main" {
+			calls := []any{toolCall(0, "load_skill", `{"name":"submit","args":"main answer"}`)}
+			if body.Messages[len(body.Messages)-1].Role == "user" {
+				calls = []any{
+					toolCall(0, "child", `{"request":"look it up"}`),
+					toolCall(1, "analyze_image", fmt.Sprintf(`{"url":%q}`, image.URL+"/a.png")),
+					toolCall(2, "update_progress", `{"content":"a long raw progress text"}`),
+				}
+			}
+			message, finish = map[string]any{"role": "assistant", "content": "", "tool_calls": calls}, "tool_calls"
 		}
 		reported := map[string]any{
 			"prompt_tokens":             usage[body.Model].Prompt,
@@ -475,7 +479,7 @@ func TestTokenUsageOfAConversation(t *testing.T) {
 	loaded := func(conversation, chat int) string {
 		days := make([][]orm.AgentV3TokenUsage, 30)
 		days[29] = used(chat)
-		return agentV3LoadedSkillResponse(skills.Skills[0]) + "\n\n" + table("这个对话串（不含这次提问）", conversation) + "\n\n" + chatTokenUsage(days) +
+		return agentV3LoadedSkillResponse(skills.Skills[1]) + "\n\n" + table("这个对话串（不含这次提问）", conversation) + "\n\n" + chatTokenUsage(days) +
 			"\n\n**每天**：" + beijingNow().Format(time.DateOnly) + " " + tokenCount(used(chat))
 	}
 	require.Equal(t, []string{loaded(2, 4), loaded(4, 6)}, results)
@@ -504,7 +508,7 @@ func TestTokenUsageOfAConversation(t *testing.T) {
 	require.Equal(t, unknown, f.askTokenUsage(t, &tb.Message{ID: rebuilt}), "a lookup does not keep the archive")
 	f.mini.SetError("ERR fixture failure")
 	require.Equal(t, "读取 token 用量失败，请稍后重试。", f.askTokenUsage(t, &tb.Message{ID: first}))
-	turn := &TurnContext{V3: &AgentV3TurnState{SkillCatalog: mustAgentV3SkillCatalog(t, agentV3SkillSourceBuiltin, skills.Skills[0])}}
+	turn := &TurnContext{V3: &AgentV3TurnState{SkillCatalog: mustAgentV3SkillCatalog(t, agentV3SkillSourceBuiltin, skills.Skills[1])}}
 	for _, day := range []string{"", "2026-12-24"} {
 		_, err := (&loadSkillTool{}).InvokableRun(WithTurnContext(t.Context(), turn), `{"name":"token-usage","args":"`+day+`"}`)
 		require.ErrorContains(t, err, "ERR fixture failure")
@@ -532,7 +536,7 @@ func TestTokenUsageOfADay(t *testing.T) {
 		add.call.AskedAt = at
 		require.NoError(t, orm.AgentV3AddTokenUsage(t.Context(), scope, add.call))
 	}
-	skill := buildAgentV3BuiltinSkillSnapshot(nil, &config.AgentV3Config{}).Skills[0]
+	skill := buildAgentV3BuiltinSkillSnapshot(nil, &config.AgentV3Config{}).Skills[1]
 	turn := &TurnContext{V3: &AgentV3TurnState{
 		Scope: scope, SkillCatalog: mustAgentV3SkillCatalog(t, agentV3SkillSourceBuiltin, skill),
 		frameTime: time.Date(2026, 12, 24, 15, 0, 0, 0, beijingFallbackLocation),

@@ -208,23 +208,12 @@ func setupDeliveryConfig(t *testing.T) {
 	t.Cleanup(func() { config.BotConfig = old })
 }
 
-func TestNonStreamDeliveryHiddenThinkDoesNotSendOrEdit(t *testing.T) {
-	for _, existing := range []bool{false, true} {
-		t.Run(fmt.Sprintf("placeholder=%t", existing), func(t *testing.T) {
-			newAgentSessionFixture(t)
-			d := newDeliveryTelegram(t)
-			var placeholder *tb.Message
-			if existing {
-				placeholder = &tb.Message{ID: 42, Chat: &tb.Chat{ID: -100}}
-			}
-			useNative := false
-			format := &config.AgentOutputConfig{UseNativeReasoning: &useNative}
-			_, response, err := NonStreamResponse(d.bot.NewContext(tb.Update{Message: sessionMessage(10, 7, 0, "input")}), "<think>hidden</think>", "", format, placeholder, false, false)
-			require.NoError(t, err)
-			require.Equal(t, "<think>hidden</think>", response, "legacy response text stays raw")
-			require.Empty(t, d.finalCalls(), "formatted-empty final must not call Telegram or fall back to raw hidden text")
-		})
-	}
+func TestAnswerWithoutVisibleTextIsNotSent(t *testing.T) {
+	setupDeliveryConfig(t)
+	d := newDeliveryTelegram(t)
+	_, err := sendTelegramAnswer(t.Context(), d.bot, sessionMessage(10, 7, 0, "input"), outputParts{reason: "hidden"}, &config.AgentOutputConfig{})
+	require.ErrorIs(t, err, errEmptyFinalResponse)
+	require.Empty(t, d.finalCalls())
 }
 
 func TestStreamDeliveryPartialEditDoesNotProveFinalDelivery(t *testing.T) {
@@ -342,9 +331,9 @@ func TestFinalLongOutputPartialDelivery(t *testing.T) {
 		delivered int
 	}{
 		{name: "stream third chunk fails", stream: true, script: []string{"", "", deliveryFailureBody, deliveryFailureBody}, delivered: 2},
-		{name: "non-stream third chunk fails", script: []string{"", "", deliveryFailureBody, deliveryFailureBody}, delivered: 2},
+		{name: "answer third chunk fails", script: []string{"", "", deliveryFailureBody, deliveryFailureBody}, delivered: 2},
 		{name: "stream first chunk fails", stream: true, script: []string{deliveryFailureBody, deliveryFailureBody}},
-		{name: "non-stream first chunk fails", script: []string{deliveryFailureBody, deliveryFailureBody}},
+		{name: "answer first chunk fails", script: []string{deliveryFailureBody, deliveryFailureBody}},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -362,11 +351,9 @@ func TestFinalLongOutputPartialDelivery(t *testing.T) {
 				_, _, sent, err = sp.finalize()
 				delivered, last, partial = sp.deliveredMsgs, sp.deliveredMsg, sp.partial
 			} else {
-				tbCtx := d.bot.NewContext(tb.Update{Message: sessionMessage(10, 7, 0, "input")})
-				placeholder := &tb.Message{ID: 42, Chat: &tb.Chat{ID: -100}}
 				var result telegramResponseResult
-				result, err = nonStreamResponseWithDelivery(t.Context(), d.bot, tbCtx, text, "", &config.AgentOutputConfig{}, placeholder, false, false)
-				delivered, last, sent, partial = result.deliveredAll, result.delivered, result.sent, result.partial
+				result, err = sendTelegramAnswer(t.Context(), d.bot, sessionMessage(10, 7, 0, "input"), outputParts{payload: text}, &config.AgentOutputConfig{})
+				delivered, last, sent, partial = result.deliveredAll, result.sent, result.sent, result.partial
 			}
 
 			calls := d.finalCalls()
@@ -385,10 +372,9 @@ func TestFinalLongOutputPartialDelivery(t *testing.T) {
 			require.Less(t, len(partial.visible), len(text), "only the delivered chunks are visible")
 			require.NoError(t, err, "visible partial content is committed, not reported as a failure")
 			require.Len(t, delivered, tt.delivered)
-			require.Equal(t, 42, delivered[0].ID)
 			require.Equal(t, delivered[1], last)
 			require.Equal(t, delivered[1].ID, sent.ID, "the last delivered chunk carries the saved response")
-			require.Len(t, calls, 5, "edit, chunk 2, chunk 3 formatted and raw, then the notice")
+			require.Len(t, calls, 5, "chunk 1, chunk 2, chunk 3 formatted and raw, then the notice")
 			notice := calls[4]
 			require.Equal(t, "sendMessage", notice.method)
 			require.Equal(t, telegramPartialDeliveryNotice, deliveryText(notice))
@@ -397,114 +383,50 @@ func TestFinalLongOutputPartialDelivery(t *testing.T) {
 	}
 }
 
-func TestStreamFinalRichFailureFallsBackToPlainText(t *testing.T) {
+func TestLongAnswerIsSplitIntoOrderedMessages(t *testing.T) {
 	setupDeliveryConfig(t)
 	d := newDeliveryTelegram(t)
-	tc := &TurnContext{}
-	authorizeRichMessageForFinal(t, tc)
-	sp := newDeliveryStreamProcessor(t, d, &config.AgentOutputConfig{Format: "markdown"})
-	sp.richEnabled = true
-	sp.rawCaller = &stubTelegramRawCaller{err: errTelegramRichRawTestFailure}
-	sp.tc = tc
-	sp.processChunk(schema.AssistantMessage(mustTelegramRichEnvelope("# Title\n\n**Body**"), nil))
+	text := longDeliveryText(100)
 
-	response, reasoning, sent, err := sp.finalize()
+	result, err := sendTelegramAnswer(t.Context(), d.bot, sessionMessage(10, 7, 0, "input"), outputParts{payload: text}, &config.AgentOutputConfig{})
 
 	require.NoError(t, err)
-	require.Equal(t, "Title\n\nBody", response)
-	require.Empty(t, reasoning)
-	require.Equal(t, 42, sent.ID)
+	require.Equal(t, text, result.response)
 	calls := d.finalCalls()
-	require.Len(t, calls, 1)
-	require.Equal(t, "editMessageText", calls[0].method)
-	require.Equal(t, "Title\n\nBody", deliveryText(calls[0]))
-	require.True(t, tc.finalized.Load())
-	require.NotNil(t, sp.deliveredMsg)
-}
-
-func TestNonStreamRichFailureFallsBackToPlainText(t *testing.T) {
-	setupDeliveryConfig(t)
-	d := newDeliveryTelegram(t)
-	tbCtx := d.bot.NewContext(tb.Update{Message: sessionMessage(10, 7, 0, "input")})
-	raw := &stubTelegramRawCaller{err: errTelegramRichRawTestFailure}
-	placeholder := &tb.Message{ID: 42, Chat: &tb.Chat{ID: -100}}
-
-	result, err := nonStreamResponseWithDelivery(t.Context(), raw, tbCtx, mustTelegramRichEnvelope("# Title\n\n**Body**"), "", &config.AgentOutputConfig{Format: "markdown"}, placeholder, true, true)
-
-	require.NoError(t, err)
-	require.Equal(t, "Title\n\nBody", result.response)
-	require.Equal(t, telegramSendRichMessageMethod, raw.method)
-	calls := d.finalCalls()
-	require.Len(t, calls, 1)
-	require.Equal(t, "editMessageText", calls[0].method)
-	require.Equal(t, "Title\n\nBody", deliveryText(calls[0]))
-	require.NotNil(t, result.delivered)
-	require.Equal(t, 42, result.delivered.ID)
-	require.Equal(t, 42, result.sent.ID)
-}
-
-func TestNonStreamLongOutputIsSplitIntoOrderedMessages(t *testing.T) {
-	for _, existing := range []bool{false, true} {
-		t.Run(fmt.Sprintf("placeholder=%t", existing), func(t *testing.T) {
-			setupDeliveryConfig(t)
-			d := newDeliveryTelegram(t)
-			tbCtx := d.bot.NewContext(tb.Update{Message: sessionMessage(10, 7, 0, "input")})
-			var placeholder *tb.Message
-			if existing {
-				placeholder = &tb.Message{ID: 42, Chat: &tb.Chat{ID: -100}}
-			}
-			text := longDeliveryText(100)
-
-			result, err := nonStreamResponseWithDelivery(t.Context(), d.bot, tbCtx, text, "", &config.AgentOutputConfig{}, placeholder, false, false)
-
-			require.NoError(t, err)
-			calls := d.finalCalls()
-			require.Len(t, calls, 3)
-			require.Len(t, result.deliveredAll, 3)
-			if existing {
-				require.Equal(t, "editMessageText", calls[0].method)
-				require.Equal(t, 42, result.deliveredAll[0].ID)
-			} else {
-				require.Equal(t, "sendMessage", calls[0].method)
-				require.Equal(t, 10, deliveryReplyTo(calls[0]), "first chunk replies to the user message")
-			}
-			for i := 1; i < 3; i++ {
-				require.Equal(t, "sendMessage", calls[i].method)
-				require.Equal(t, result.deliveredAll[i-1].ID, deliveryReplyTo(calls[i]))
-				require.Less(t, result.deliveredAll[i-1].ID, result.deliveredAll[i].ID)
-			}
-			for _, call := range calls {
-				require.LessOrEqual(t, util.UTF16Len(deliveryText(call)), telegramMessageLimit)
-			}
-			require.Equal(t, result.deliveredAll[2], result.delivered)
-			require.Equal(t, result.deliveredAll[2], result.sent)
-		})
+	require.Len(t, calls, 3)
+	require.Len(t, result.deliveredAll, 3)
+	require.Equal(t, 10, deliveryReplyTo(calls[0]), "first chunk replies to the user message")
+	for i, call := range calls {
+		require.Equal(t, "sendMessage", call.method)
+		require.LessOrEqual(t, util.UTF16Len(deliveryText(call)), telegramMessageLimit)
+		if i > 0 {
+			require.Equal(t, result.deliveredAll[i-1].ID, deliveryReplyTo(call))
+			require.Less(t, result.deliveredAll[i-1].ID, result.deliveredAll[i].ID)
+		}
 	}
+	require.Equal(t, result.deliveredAll[2], result.sent)
 }
 
-func TestNonStreamFinalSendRetriesOnceAfterFlood(t *testing.T) {
+func TestAnswerIsSentOnceMoreAfterFlood(t *testing.T) {
 	setupDeliveryConfig(t)
 	d := newDeliveryTelegram(t)
 	d.script(deliveryFloodBody(90))
 	slept := stubFloodSleep(t)
-	tbCtx := d.bot.NewContext(tb.Update{Message: sessionMessage(10, 7, 0, "input")})
 
-	result, err := nonStreamResponseWithDelivery(t.Context(), d.bot, tbCtx, "answer", "", &config.AgentOutputConfig{}, nil, false, false)
+	result, err := sendTelegramAnswer(t.Context(), d.bot, sessionMessage(10, 7, 0, "input"), outputParts{payload: "answer"}, &config.AgentOutputConfig{})
 
 	require.NoError(t, err)
 	require.Equal(t, []time.Duration{telegramFloodRetryCap}, *slept, "flood waits are capped")
 	require.Len(t, d.finalCalls(), 2)
-	require.NotNil(t, result.delivered)
+	require.Equal(t, "answer", result.sent.Text)
 }
 
-func TestNonStreamFormattedFailureRetriesWithRawText(t *testing.T) {
+func TestAnswerRefusedForItsFormatIsSentAsRawText(t *testing.T) {
 	setupDeliveryConfig(t)
 	d := newDeliveryTelegram(t)
 	d.script(deliveryParseErrorBody)
-	tbCtx := d.bot.NewContext(tb.Update{Message: sessionMessage(10, 7, 0, "input")})
-	placeholder := &tb.Message{ID: 42, Chat: &tb.Chat{ID: -100}}
 
-	result, err := nonStreamResponseWithDelivery(t.Context(), d.bot, tbCtx, "a.b", "", &config.AgentOutputConfig{Format: "markdown"}, placeholder, false, false)
+	_, err := sendTelegramAnswer(t.Context(), d.bot, sessionMessage(10, 7, 0, "input"), outputParts{payload: "a.b"}, &config.AgentOutputConfig{Format: "markdown"})
 
 	require.NoError(t, err)
 	calls := d.finalCalls()
@@ -513,7 +435,6 @@ func TestNonStreamFormattedFailureRetriesWithRawText(t *testing.T) {
 	require.Equal(t, "MarkdownV2", deliveryParseMode(calls[0]))
 	require.Equal(t, "a.b", deliveryText(calls[1]), "the retry uses the raw text, not the escaped one")
 	require.Empty(t, deliveryParseMode(calls[1]))
-	require.Equal(t, 42, result.delivered.ID)
 }
 
 func TestUpdateMessageSkipsUnchangedText(t *testing.T) {
