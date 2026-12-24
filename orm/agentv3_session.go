@@ -141,6 +141,7 @@ func (r *AgentV3SessionRepository) ResolveAndPin(ctx context.Context, sel sessio
 		if sequence != 0 && (selected.Agent != sel.Agent || selected.CommitSequence != sequence) {
 			return session.ErrCorrupt
 		}
+		out.SessionID = meta.SessionID
 		if sel.ContextKey != "" {
 			if err := t.contextAccepted(d, selected.Ref, sel.ContextKey); err != nil {
 				return err
@@ -171,7 +172,7 @@ func (r *AgentV3SessionRepository) ResolveAndPin(ctx context.Context, sel sessio
 		return nil
 	})
 	if err != nil {
-		return session.Pinned{}, err
+		return session.Pinned{SessionID: out.SessionID}, err
 	}
 	if len(out.Nodes) == 0 {
 		return session.Pinned{}, session.ErrMiss

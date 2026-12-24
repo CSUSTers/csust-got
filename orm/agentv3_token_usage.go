@@ -2,7 +2,6 @@ package orm
 
 import (
 	"context"
-	"fmt"
 	"strconv"
 	"strings"
 	"time"
@@ -46,14 +45,23 @@ func agentV3TokenCounters(u *AgentV3TokenUsage) map[string]*int64 {
 // AgentV3AddTokenUsage adds usage to the counters of the chat and model for the day of at.
 // The key of that day expires keepDays after its last write.
 func AgentV3AddTokenUsage(ctx context.Context, scope AgentV3Scope, at time.Time, model string, usage AgentV3TokenUsage, keepDays int) error {
-	key := agentV3TokenUsageKey(scope, at)
+	return addAgentV3TokenUsage(ctx, agentV3TokenUsageKey(scope, at), strconv.FormatInt(scope.ChatID, 10), model, usage, at.AddDate(0, 0, keepDays))
+}
+
+// AgentV3AddSessionTokenUsage adds usage to the counters of the run and model in a conversation.
+// The key of the conversation expires ttl after its last write.
+func AgentV3AddSessionTokenUsage(ctx context.Context, scope AgentV3Scope, sessionID, runID, model string, usage AgentV3TokenUsage, ttl time.Duration) error {
+	return addAgentV3TokenUsage(ctx, agentV3SessionTokenUsageKey(scope, sessionID), runID, model, usage, time.Now().Add(ttl))
+}
+
+func addAgentV3TokenUsage(ctx context.Context, key, owner, model string, usage AgentV3TokenUsage, expireAt time.Time) error {
 	pipe := rc.TxPipeline()
 	for name, n := range agentV3TokenCounters(&usage) {
 		if *n != 0 {
-			pipe.HIncrBy(ctx, key, fmt.Sprintf("%d:%s:%s", scope.ChatID, model, name), *n)
+			pipe.HIncrBy(ctx, key, owner+":"+model+":"+name, *n)
 		}
 	}
-	pipe.ExpireAt(ctx, key, at.AddDate(0, 0, keepDays))
+	pipe.ExpireAt(ctx, key, expireAt)
 	_, err := pipe.Exec(ctx)
 	return err
 }
@@ -69,20 +77,27 @@ func AgentV3GetTokenUsage(ctx context.Context, scope AgentV3Scope, today time.Ti
 		return nil, err
 	}
 	usage := make([]map[string]AgentV3TokenUsage, days)
+	chat := strconv.FormatInt(scope.ChatID, 10)
 	for i, hash := range hashes {
-		usage[i] = decodeAgentV3TokenUsage(hash.Val(), scope.ChatID)
+		usage[i] = decodeAgentV3TokenUsage(hash.Val(), func(owner string) bool { return owner == chat })
 	}
 	return usage, nil
 }
 
-func decodeAgentV3TokenUsage(fields map[string]string, chatID int64) map[string]AgentV3TokenUsage {
+// AgentV3GetSessionTokenUsage loads the counters of a conversation per model, without those of exceptRun.
+func AgentV3GetSessionTokenUsage(ctx context.Context, scope AgentV3Scope, sessionID, exceptRun string) (map[string]AgentV3TokenUsage, error) {
+	fields, err := rc.HGetAll(ctx, agentV3SessionTokenUsageKey(scope, sessionID)).Result()
+	return decodeAgentV3TokenUsage(fields, func(owner string) bool { return exceptRun == "" || owner != exceptRun }), err
+}
+
+// decodeAgentV3TokenUsage sums the counters of the wanted owners per model.
+func decodeAgentV3TokenUsage(fields map[string]string, wanted func(owner string) bool) map[string]AgentV3TokenUsage {
 	models := map[string]AgentV3TokenUsage{}
-	chat := strconv.FormatInt(chatID, 10) + ":"
 	for field, value := range fields {
-		rest, ok := strings.CutPrefix(field, chat)
+		owner, rest, _ := strings.Cut(field, ":")
 		// The model id can contain colons itself.
 		end := strings.LastIndexByte(rest, ':')
-		if !ok || end < 0 {
+		if end < 0 || !wanted(owner) {
 			continue
 		}
 		usage := models[rest[:end]]
@@ -91,7 +106,7 @@ func decodeAgentV3TokenUsage(fields map[string]string, chatID int64) map[string]
 		if counter == nil || err != nil {
 			continue
 		}
-		*counter = n
+		*counter += n
 		models[rest[:end]] = usage
 	}
 	return models
@@ -99,4 +114,8 @@ func decodeAgentV3TokenUsage(fields map[string]string, chatID int64) map[string]
 
 func agentV3TokenUsageKey(scope AgentV3Scope, day time.Time) string {
 	return agentV3BotKey(scope) + ":token_usage:" + day.Format(time.DateOnly)
+}
+
+func agentV3SessionTokenUsageKey(scope AgentV3Scope, sessionID string) string {
+	return agentV3BaseKey(scope) + ":token_usage:" + sessionID
 }

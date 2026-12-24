@@ -39,14 +39,15 @@ scope := session.Scope{Bot: botUsername, Platform: "telegram", ChatID: chatID}
 selection := session.Selection{Scope: scope, Agent: agentName, Mode: session.SelectReply, ReplyMessageID: replyID}
 loaded, err := svc.Load(ctx, selection)
 var parent *session.LoadedParent
-var sessionID string
 if err == nil {
     parent = loaded.Parent
-    sessionID = loaded.SessionID
     defer parent.Close() // 必须覆盖慢模型、交付、提交；save=false 也必须 Close
     // loaded.Messages 是会话回放；另用当前 system、群记忆目录和工具权限。
 } else {
     // ErrMiss / ErrCorrupt / 存储错误：调用原 fallback；parent 必须保持 nil。
+}
+sessionID := loaded.SessionID // 会话已知但加载失败（如上下文超限）时也有值，重建后沿用
+if sessionID == "" {
     sessionID = session.NewModelSessionID()
 }
 

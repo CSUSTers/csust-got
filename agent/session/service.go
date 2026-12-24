@@ -144,7 +144,11 @@ func (s *Service) LoadWithAcceptance(ctx context.Context, selection Selection, a
 	}
 	var pinned Pinned
 	defer func() {
-		if pinned.Lease.Token != "" && result.Parent == nil {
+		if result.Parent != nil {
+			return
+		}
+		result.SessionID = pinned.SessionID
+		if pinned.Lease.Token != "" {
 			loadErr = errors.Join(loadErr, s.release(selection.Scope, pinned.Lease))
 		}
 	}()

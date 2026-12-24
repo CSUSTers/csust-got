@@ -14,7 +14,7 @@ func buildAgentV3BuiltinSkillSnapshot(chatCfg *config.AgentConfig, cfg *config.A
 		return emptyAgentV3SkillSnapshot(agentV3SkillSourceBuiltin)
 	}
 
-	descriptors := make([]agentV3SkillDescriptor, 0, 2)
+	descriptors := make([]agentV3SkillDescriptor, 0, 3)
 	if agentV3RichSkillAvailable(chatCfg, cfg) {
 		descriptors = append(descriptors, agentV3SkillDescriptor{
 			Name:        agentV3RichMessageSkillName,
@@ -29,6 +29,14 @@ func buildAgentV3BuiltinSkillSnapshot(chatCfg *config.AgentConfig, cfg *config.A
 			Content:     agentV3SearXNGSkillContract(),
 		})
 	}
+	if cfg.Session.Enabled() {
+		descriptors = append(descriptors, agentV3SkillDescriptor{
+			Name:        "token-usage",
+			Description: "Tell how many tokens this conversation has used. Must be explicitly loaded via load_skill for every such question (never auto-restored); the current numbers come with it.",
+			Content:     agentV3TokenUsageSkillContract,
+			live:        turnTokenUsage,
+		})
+	}
 	if len(descriptors) == 0 {
 		return emptyAgentV3SkillSnapshot(agentV3SkillSourceBuiltin)
 	}
@@ -39,6 +47,17 @@ func buildAgentV3BuiltinSkillSnapshot(chatCfg *config.AgentConfig, cfg *config.A
 	}
 	return snapshot
 }
+
+const agentV3TokenUsageSkillContract = `# Token usage
+
+The table below shows the tokens that this conversation has used per model, without the current question. 缓存 is the share of 输入 that came from the cache; 推理 is part of 输出.
+
+Answer from this table. Tables of earlier turns are outdated.
+
+If there is no record, either the question is not a reply to an answer of that conversation, or the conversation ended too long ago and its record was deleted: tell the user both.
+
+The command /token_usage shows the usage of the whole chat if it is not sent as a reply; in groups only administrators can use it.
+`
 
 func agentV3SearXNGSkillContract() string {
 	return `# SearXNG

@@ -2,13 +2,16 @@ package agentv3
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"maps"
 	"slices"
 	"strconv"
 	"strings"
 	"sync/atomic"
+	"time"
 
+	"csust-got/agent/session"
 	"csust-got/config"
 	"csust-got/orm"
 
@@ -17,9 +20,14 @@ import (
 	tb "gopkg.in/telebot.v3"
 )
 
-const agentV3TokenUsageDays = 30
+const (
+	agentV3TokenUsageDays = 30
+	// agentV3SessionTokenUsageExtra keeps the counters of a conversation longer than its archive,
+	// which outlives its TTL until the next daily collection.
+	agentV3SessionTokenUsageExtra = 48 * time.Hour
+)
 
-// tokenUsageSaves tracks the background writes of the daily counters. Init sets it, Close waits for them and clears it.
+// tokenUsageSaves tracks the background writes of the counters. Init sets it, Close waits for them and clears it.
 var tokenUsageSaves atomic.Pointer[inflightTurns]
 
 // mergeTokenUsage raises usage to the numbers in msg. A stream can repeat its usage in several chunks,
@@ -35,7 +43,7 @@ func mergeTokenUsage(usage *orm.AgentV3TokenUsage, msg *schema.Message) {
 	usage.Reasoning = max(usage.Reasoning, int64(got.CompletionTokensDetails.ReasoningTokens))
 }
 
-// recordTokenUsage counts one finished model call for the run and the chat of the turn in ctx.
+// recordTokenUsage counts one finished model call for the run, the conversation and the chat of the turn in ctx.
 // Redis is written in the background and without the cancellation of ctx: it must not delay the answer,
 // and an aborted turn has used its tokens too.
 func recordTokenUsage(ctx context.Context, model string, usage orm.AgentV3TokenUsage) {
@@ -56,11 +64,16 @@ func recordTokenUsage(ctx context.Context, model string, usage orm.AgentV3TokenU
 	}
 	scope := orm.AgentV3Scope{Bot: agentV3BotName(tc), Platform: agentV3Platform, ChatID: tc.ChatID}
 	now, keepDays := beijingNow(), config.BotConfig.AgentV3.EffectiveTokenUsageRetentionDays()
+	keepSession := config.BotConfig.AgentV3.Session.IdleTTL() + agentV3SessionTokenUsageExtra
 	go func() {
 		defer saves.end()
 		saveCtx, cancelSave := agentV3TraceSaveContext(ctx)
 		defer cancelSave()
-		if err := orm.AgentV3AddTokenUsage(saveCtx, scope, now, model, usage, keepDays); err != nil {
+		err := errors.Join(
+			orm.AgentV3AddTokenUsage(saveCtx, scope, now, model, usage, keepDays),
+			orm.AgentV3AddSessionTokenUsage(saveCtx, scope, tc.SessionID, tc.RunID, model, usage, keepSession),
+		)
+		if err != nil {
 			zap.L().Warn("agentv3: failed to save token usage",
 				zap.Int64("chat_id", scope.ChatID),
 				zap.String("model", model),
@@ -83,17 +96,23 @@ func closeTokenUsageSaves() {
 	}
 }
 
-// TokenUsageCommand shows the token usage of this chat per model.
+// TokenUsageCommand shows the token usage of this chat per model, or of one conversation as a reply to one of its answers.
 func TokenUsageCommand(ctx tb.Context) error {
 	if !canManageAgentV3Memory(ctx) {
 		return ctx.Reply("只有管理员可以查看 token 用量。")
 	}
-	days := min(agentV3TokenUsageDays, config.BotConfig.AgentV3.EffectiveTokenUsageRetentionDays())
-	usage, err := orm.AgentV3GetTokenUsage(context.Background(), agentV3ScopeFromContext(ctx), beijingNow(), days)
+	report := chatTokenUsage
+	// Without a reply of its own, a message in a forum topic replies to the creation of the topic.
+	if reply := ctx.Message().ReplyTo; reply != nil && reply.TopicCreated == nil {
+		report = conversationTokenUsage
+	}
+	text, err := report(ctx)
+	if errors.Is(err, session.ErrMiss) {
+		return ctx.Reply("没有找到这条消息所在的对话串。请回复 agent 的回答；对话停止一段时间后，记录会被清理。")
+	}
 	if err != nil {
 		return replyAgentV3CommandError(ctx, "token_usage", err)
 	}
-	text := formatTokenUsage(usage)
 	sent, err := sendTelegramRichMessage(ctx.Bot(), ctx.Chat().ID, ctx.Message().ID, inputRichMessage{Markdown: text})
 	if err != nil {
 		zap.L().Warn("agentv3: failed to send token usage as a rich message, falling back to plain text", zap.Error(err))
@@ -102,6 +121,40 @@ func TokenUsageCommand(ctx tb.Context) error {
 	// Telegram leaves out the text of a rich message when somebody replies to it. Stored, an agent can read it.
 	sent.Text = text
 	return orm.StoreBotMessageLifecycle(sent, ctx.Bot().Me.ID, true)
+}
+
+func chatTokenUsage(ctx tb.Context) (string, error) {
+	days := min(agentV3TokenUsageDays, config.BotConfig.AgentV3.EffectiveTokenUsageRetentionDays())
+	usage, err := orm.AgentV3GetTokenUsage(context.Background(), agentV3ScopeFromContext(ctx), beijingNow(), days)
+	return formatTokenUsage(usage), err
+}
+
+// conversationTokenUsage reports the conversation that an agent would continue after the replied message.
+func conversationTokenUsage(ctx tb.Context) (string, error) {
+	sessions := agentSessionService.Load()
+	if sessions == nil {
+		return "", session.ErrMiss
+	}
+	scope := agentV3ScopeFromContext(ctx)
+	// The load is refused because it would count as activity and keep the archive longer than its counters.
+	loaded, err := sessions.service.LoadWithAcceptance(context.Background(), session.Selection{
+		Scope:          session.Scope{Bot: scope.Bot, Platform: scope.Platform, ChatID: scope.ChatID},
+		Mode:           session.SelectReply,
+		ReplyMessageID: ctx.Message().ReplyTo.ID,
+		LoadOnly:       true,
+	}, func(context.Context, *session.LoadCandidate) error { return session.ErrMiss })
+	if loaded.SessionID == "" {
+		return "", err
+	}
+	usage, err := orm.AgentV3GetSessionTokenUsage(context.Background(), scope, loaded.SessionID, "")
+	return tokenUsageTable("这个对话串", usage), err
+}
+
+// turnTokenUsage tells the model what its conversation has used before the current question.
+func turnTokenUsage(ctx context.Context) (string, error) {
+	tc := GetTurnContext(ctx)
+	usage, err := orm.AgentV3GetSessionTokenUsage(ctx, tc.V3.Scope, tc.SessionID, tc.RunID)
+	return tokenUsageTable("这个对话串（不含这次提问）", usage), err
 }
 
 // formatTokenUsage reports the sums of today, of 7 days and of all given days; days starts with today.

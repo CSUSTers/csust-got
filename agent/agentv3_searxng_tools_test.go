@@ -39,7 +39,11 @@ func TestSearXNGNativeToolSchemasAreExactAndDefaultOff(t *testing.T) {
 }
 
 func TestSearXNGBuiltinRequiresEnableAndBuiltinInjection(t *testing.T) {
-	cfg := &config.AgentV3Config{Skills: config.AgentV3SkillsConfig{SearXNG: testSearXNGConfig("https://search.example.org")}}
+	disabled := false
+	cfg := &config.AgentV3Config{
+		Skills:  config.AgentV3SkillsConfig{SearXNG: testSearXNGConfig("https://search.example.org")},
+		Session: config.AgentV3SessionConfig{Enable: &disabled},
+	}
 	snapshot := buildAgentV3BuiltinSkillSnapshot(nonRichAgentV3ChatConfig(), cfg)
 	require.Len(t, snapshot.Skills, 1)
 	skill := snapshot.Skills[0]
@@ -50,7 +54,6 @@ func TestSearXNGBuiltinRequiresEnableAndBuiltinInjection(t *testing.T) {
 		assert.Contains(t, skill.Content, want)
 	}
 
-	disabled := false
 	noInjection := *cfg
 	noInjection.Skills.InjectBuiltin = &disabled
 	assert.Empty(t, buildAgentV3BuiltinSkillSnapshot(nonRichAgentV3ChatConfig(), &noInjection).Skills)

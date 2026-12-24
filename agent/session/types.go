@@ -263,6 +263,8 @@ type Reservation struct {
 type Pinned struct {
 	Nodes []Node
 	Lease Lease
+	// SessionID is known even if the context of the conversation was rejected.
+	SessionID string
 }
 
 // Deletion is the frozen manifest of an irreversibly deleting DAG.
@@ -337,5 +339,5 @@ func (c *LoadCandidate) ContainsReplyMessageID(id int) bool {
 type LoadResult struct {
 	Messages  []*schema.Message
 	Parent    *LoadedParent
-	SessionID string
+	SessionID string // Also set if the history of a known conversation could not be loaded.
 }

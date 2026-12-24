@@ -1,6 +1,7 @@
 package agentv3
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"maps"
@@ -30,6 +31,8 @@ type agentV3SkillDescriptor struct {
 	Source      agentV3SkillSource `json:"source"`
 	VirtualPath string             `json:"virtual_path"`
 	environment map[string]string
+	// live returns current data that load_skill adds to the content, so an earlier load never counts as restored.
+	live func(context.Context) (string, error)
 }
 
 type agentV3SkillSnapshot struct {

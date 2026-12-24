@@ -204,9 +204,10 @@ func prepareAgentV3Turn(ctx context.Context, cc *CompiledAgent, tc *TurnContext,
 			}
 			return op.Err()
 		})
+		// A conversation whose context has to be rebuilt keeps its ID, and with it its token usage.
+		tc.SessionID = loaded.SessionID
 		if loadErr == nil {
 			state.parent, state.replay = loaded.Parent, loaded.Messages
-			tc.SessionID = loaded.SessionID
 			tc.V3.ImageRefs = prepared.imageRefs
 			accepted = prepared
 		} else {

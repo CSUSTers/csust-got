@@ -50,6 +50,33 @@ func TestAgentV3TokenUsagePerDayChatAndModel(t *testing.T) {
 	require.InDelta(t, 90*24*time.Hour, mini.TTL(key), float64(time.Minute))
 }
 
+func TestAgentV3TokenUsagePerConversation(t *testing.T) {
+	mini := setupAgentV3Redis(t)
+	scope := AgentV3Scope{Bot: "bot", Platform: "tg", ChatID: -100}
+	usage := AgentV3TokenUsage{Calls: 1, Prompt: 1000, Cached: 600, Completion: 50, Reasoning: 20}
+	for _, add := range []struct{ sessionID, runID, model string }{
+		{"ses_1", "run1", "main"},
+		{"ses_1", "run1", "vendor/main:free"},
+		{"ses_1", "run2", "main"},
+		{"ses_1", "run2", "main"},
+		{"ses_1", "", "summarizer"},
+		{"ses_2", "run3", "main"},
+	} {
+		require.NoError(t, AgentV3AddSessionTokenUsage(t.Context(), scope, add.sessionID, add.runID, add.model, usage, time.Hour))
+	}
+	for exceptRun, want := range map[string]map[string]AgentV3TokenUsage{
+		"":     {"main": usage.Add(usage).Add(usage), "vendor/main:free": usage, "summarizer": usage},
+		"run2": {"main": usage, "vendor/main:free": usage, "summarizer": usage},
+	} {
+		got, err := AgentV3GetSessionTokenUsage(t.Context(), scope, "ses_1", exceptRun)
+		require.NoError(t, err)
+		require.Equal(t, want, got, exceptRun)
+	}
+	keys := []string{"test:agentv3:bot:tg:-100:token_usage:ses_1", "test:agentv3:bot:tg:-100:token_usage:ses_2"}
+	require.ElementsMatch(t, keys, mini.Keys())
+	require.InDelta(t, time.Hour, mini.TTL(keys[0]), float64(time.Minute))
+}
+
 func TestAgentV3TokenUsageRedisFailure(t *testing.T) {
 	setupAgentV3Redis(t).SetError("ERR fixture failure")
 	scope := AgentV3Scope{Bot: "bot", Platform: "tg", ChatID: -100}

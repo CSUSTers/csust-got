@@ -1058,6 +1058,10 @@ func (t *loadSkillTool) InvokableRun(ctx context.Context, argsJSON string, _ ...
 	}
 	agentV3SkillsForContext(ctx).activate(skill)
 	full := agentV3LoadedSkillResponse(skill)
+	if skill.live != nil {
+		data, err := skill.live(ctx)
+		return full + "\n\n" + data, err
+	}
 	if visible, _ := ctx.Value(agentV3VisibleSkillsKey{}).(agentV3VisibleSkills); visible.responses[skill.Name] == full {
 		return fmt.Sprintf("<loaded_skill name=\"%s\" source=\"%s\" body=\"reused\">\nActive for this turn; reuse the full body already in the current model input.\n</loaded_skill>",
 			escapeAgentV3SkillAttr(skill.Name), escapeAgentV3SkillAttr(string(skill.Source))), nil
