@@ -30,6 +30,7 @@ var (
 	errRuntimeSkillsTooLarge          = errors.New("agent v3 runtime skills response exceeds size limit")
 	errRuntimeEnvCapability           = errors.New("agent v3 runtime does not support Bash environment version 1")
 	errRuntimeEnvResponse             = errors.New("agent v3 runtime environment request failed")
+	errRuntimeBashSandbox             = errors.New("agent v3 runtime does not provide required Bash sandbox")
 	errRuntimeReadBytesNotSupported   = errors.New("agent v3 runtime does not support /v1/read_bytes")
 	errRuntimeReadBytesTooLarge       = errors.New("agent v3 runtime rejected file exceeding max_bytes")
 	errRuntimeReadBytesInvalidStatus  = errors.New("agent v3 runtime /v1/read_bytes returned non-success status")
@@ -485,7 +486,7 @@ func (c *RemoteRuntimeClient) checkRuntimeEnvCapability(ctx context.Context) err
 		return errRuntimeEnvCapability
 	}
 	if c.requiredBashSandbox != "" && status.BashSandbox != c.requiredBashSandbox {
-		return fmt.Errorf("agent v3 runtime does not provide required Bash sandbox %q", c.requiredBashSandbox)
+		return fmt.Errorf("%w %q", errRuntimeBashSandbox, c.requiredBashSandbox)
 	}
 	if !status.OK || !status.RuntimeEnv || status.BashEnvVersion != agentV3BashEnvVersion {
 		return errRuntimeEnvCapability
