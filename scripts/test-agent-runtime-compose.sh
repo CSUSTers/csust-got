@@ -22,11 +22,8 @@ cleanup() {
   rm -f -- "$TMP_DIR/agent-fetch-hmac-key"
   rm -f -- "$TMP_DIR/base-compose.json"
   rm -f -- "$TMP_DIR/compose.json"
-  rm -f -- "$TMP_DIR/security-compose.json"
-  rm -f -- "$TMP_DIR/security-missing-cgroup-compose.json"
   rm -f -- "$TMP_DIR/fetch-services"
   rm -f -- "$TMP_DIR/no-profile-services"
-  rm -f -- "$TMP_DIR/agent-fetch-egress.normalized"
   rm -f -- "$TMP_DIR/missing-env.err"
   rmdir -- "$TMP_DIR"
 }
@@ -43,7 +40,6 @@ export AGENT_RUNTIME_WORKSPACE_FS_MAX_BYTES=2147483648
 export AGENT_RUNTIME_LOG_FS_MAX_BYTES=536870912
 
 unset COMPOSE_PROFILES AGENT_FETCH_ENABLE AGENT_FETCH_AUDIT_HOST_ROOT
-unset AGENT_RUNTIME_TEST_CGROUP_ROOT
 unset AGENT_FETCH_AUDIT_FS_MAX_BYTES AGENT_FETCH_HMAC_SECRET_FILE
 unset AGENT_FETCH_DNS_SERVERS AGENT_FETCH_EXTRA_DENY_CIDRS
 unset AGENT_FETCH_POLICY_VERSION
@@ -71,7 +67,6 @@ export AGENT_FETCH_HMAC_SECRET_FILE="$SECRET_FILE"
 export AGENT_FETCH_DNS_SERVERS=9.9.9.9:53,149.112.112.112:53
 export AGENT_FETCH_EXTRA_DENY_CIDRS=8.8.8.0/24,2001:4860::/32
 export AGENT_FETCH_POLICY_VERSION=2026-08-25
-export AGENT_RUNTIME_SECURITY_TEST_GUARD=task9-acceptance-only
 
 RENDERED="$TMP_DIR/compose.json"
 if ! (cd "$REPO_ROOT" && docker compose -f docker-compose.yml -f docker-compose.fetch.yml config --format json >"$RENDERED"); then
@@ -94,24 +89,6 @@ if ! (
   docker compose -f docker-compose.yml -f docker-compose.fetch.yml config --services >"$TMP_DIR/no-profile-services"
 ); then
   printf 'error: no-profile Fetch Compose service selection failed\n' >&2
-  exit 1
-fi
-
-SECURITY_RENDERED="$TMP_DIR/security-compose.json"
-if ! (cd "$REPO_ROOT" && docker compose -f docker-compose.yml -f docker-compose.fetch.yml -f docker-compose.security-test.yml config --format json >"$SECURITY_RENDERED"); then
-  printf 'error: security-test Compose override failed to render\n' >&2
-  exit 1
-fi
-printf 'ok - security-test Compose override renders with base and Fetch overlay\n'
-
-SECURITY_MISSING_CGROUP_RENDERED="$TMP_DIR/security-missing-cgroup-compose.json"
-if ! (
-  export AGENT_RUNTIME_TEST_CGROUP_ROOT=/sys/fs/cgroup/agent-runtime.slice/missing-static
-  export MSYS_NO_PATHCONV=1
-  cd "$REPO_ROOT"
-  docker compose -f docker-compose.yml -f docker-compose.fetch.yml -f docker-compose.security-test.yml config --format json >"$SECURITY_MISSING_CGROUP_RENDERED"
-); then
-  printf 'error: security-test missing-cgroup override failed to render\n' >&2
   exit 1
 fi
 
@@ -209,6 +186,7 @@ check_base_json 'base Compose has no SearXNG-specific environment variables' '
 check_base_json 'Runtime uses the sandbox profile and a valid optional backend' '
   .services["agent-runtime"] |
   (.security_opt | index("seccomp:./deploy/agent-runtime-seccomp.json")) != null and
+  (.security_opt | index("systempaths=unconfined")) != null and
   (.environment.AGENT_RUNTIME_BASH_SANDBOX | IN(null, "auto", "namespace", "proot"))'
 
 if jq -e '
@@ -262,9 +240,10 @@ check_json 'service network membership is least privilege' '
 check_json 'fetch egress uses the deterministic bridge' '
   .networks["fetch-egress"].driver == "bridge" and
   .networks["fetch-egress"].driver_opts["com.docker.network.bridge.name"] == "br-agent-fetch"'
-check_json 'runtime and broker use production build targets' '
-  .services["agent-runtime"].build.target == "runtime" and
-  .services["agent-fetch-broker"].build.target == "broker"'
+check_json 'runtime and broker use published images of the same version' '
+  (.services["agent-runtime"].image | capture("^ghcr.io/csusters/agent-runtime:(?<tag>v[0-9]+[.][0-9]+[.][0-9]+)$").tag) as $tag |
+  .services["agent-fetch-broker"].image == ("ghcr.io/csusters/agent-fetch-broker:" + $tag) and
+  all(.services[]; has("build") | not)'
 check_json 'fetch-compose-requires-overlay-profile-and-enable' '
   .services["agent-fetch-broker"].profiles == ["agent-fetch"] and
   .services["agent-fetch-broker"].environment.AGENT_FETCH_ENABLED == "true" and
@@ -380,6 +359,8 @@ check_json 'logical and filesystem capacity ceilings are required in services' '
   .services["agent-fetch-broker"].environment.AGENT_FETCH_AUDIT_FS_MAX_BYTES == $audit_fs_max'
 check_json 'runtime command and token caps equal approved defaults' '
   .services["agent-runtime"].environment as $e |
+  $e.AGENT_RUNTIME_MAX_COMMANDS_PER_NAMESPACE == "2" and
+  $e.AGENT_RUNTIME_TRACE_MAX_BYTES == "10485760" and
   $e.AGENT_RUNTIME_COMMAND_TIMEOUT_SECS == "120" and
   $e.AGENT_RUNTIME_COMMAND_PIDS_MAX == "64" and
   $e.AGENT_RUNTIME_COMMAND_MEMORY_MAX_BYTES == "268435456" and
@@ -401,7 +382,8 @@ check_json 'broker budgets, timeouts, and request caps equal approved defaults' 
   $e.AGENT_FETCH_RESPONSE_HEADER_MAX_BYTES == "32768" and
   $e.AGENT_FETCH_RESPONSE_NETWORK_MAX_BYTES == "16777216" and
   $e.AGENT_FETCH_RESPONSE_DECODED_MAX_BYTES == "33554432" and
-  $e.AGENT_FETCH_MAX_DECOMPRESSION_RATIO == "20" and
+  $e.AGENT_FETCH_MAX_SESSIONS == "8" and
+  $e.AGENT_FETCH_AUDIT_MAX_BYTES == "10485760" and
   $e.AGENT_FETCH_DNS_TIMEOUT_MS == "2000" and
   $e.AGENT_FETCH_CONNECT_TIMEOUT_MS == "3000" and
   $e.AGENT_FETCH_FIRST_BYTE_TIMEOUT_MS == "5000" and
@@ -434,186 +416,9 @@ check_json 'HMAC value is never an environment variable' '
 check_json 'legacy links and host networking are absent' '
   all(.services[]; (.links? // null) == null and (.network_mode? // "") != "host")'
 
-check_security_json() {
-  description=$1
-  filter=$2
-  if jq -e \
-    --arg guard "$AGENT_RUNTIME_SECURITY_TEST_GUARD" \
-    --arg cgroup_host "$AGENT_RUNTIME_CGROUP_HOST_ROOT" \
-    --arg cgroup_parent "$AGENT_RUNTIME_CGROUP_PARENT" \
-    --arg workspace_host "$AGENT_RUNTIME_WORKSPACE_HOST_ROOT" \
-    --arg runtime_log_host "$AGENT_RUNTIME_LOG_HOST_ROOT" \
-    --arg audit_host "$AGENT_FETCH_AUDIT_HOST_ROOT" \
-    --arg policy_version "$AGENT_FETCH_POLICY_VERSION" \
-    "$filter" "$SECURITY_RENDERED" >/dev/null 2>&1; then
-    printf 'ok - %s\n' "$description"
-  else
-    printf 'not ok - %s\n' "$description" >&2
-    failures=$((failures + 1))
-  fi
-}
-
-check_security_json 'test override alone selects the forbidden-in-production Runtime target' '
-  .services["agent-runtime"].build.target == "runtime-security-test" and
-  .services["agent-runtime"].labels["org.csusters.agent-runtime.security-test-only"] == "true" and
-  .services["agent-runtime"].labels["org.csusters.agent-runtime.security-test-guard"] == $guard and
-  .services["agent-runtime"].environment.AGENT_RUNTIME_SECURITY_TEST_ONLY == "1"'
-check_security_json 'test Runtime keeps cgroup enforcement and adds a readiness health probe' '
-  .services["agent-runtime"].environment as $e |
-  $e.AGENT_RUNTIME_CGROUP_AGGREGATE_ROOT == ("/sys/fs/cgroup/" + $cgroup_parent) and
-  $e.AGENT_RUNTIME_CGROUP_ROOT == ($e.AGENT_RUNTIME_CGROUP_AGGREGATE_ROOT + "/commands") and
-  (.services["agent-runtime"].healthcheck.test | length) >= 4 and
-  .services["agent-runtime"].healthcheck.interval == "2s" and
-  .services["agent-runtime"].healthcheck.retries == 15'
-if jq -e '
-  .services["agent-runtime"].environment.AGENT_RUNTIME_CGROUP_ROOT ==
-    "/sys/fs/cgroup/agent-runtime.slice/missing-static"
-' "$SECURITY_MISSING_CGROUP_RENDERED" >/dev/null 2>&1; then
-  printf 'ok - security override consumes the test-only command cgroup root override\n'
-else
-  actual_cgroup_override=$(jq -r '.services["agent-runtime"].environment.AGENT_RUNTIME_CGROUP_ROOT // "<missing>"' "$SECURITY_MISSING_CGROUP_RENDERED")
-  printf 'not ok - security override consumes the test-only command cgroup root override (rendered %s)\n' "$actual_cgroup_override" >&2
-  failures=$((failures + 1))
-fi
-check_security_json 'fixture is test-only and isolated to deterministic Fetch egress IP' '
-  .services["agent-fetch-fixture"].labels["org.csusters.agent-runtime.security-test-only"] == "true" and
-  .services["agent-fetch-fixture"].labels["org.csusters.agent-runtime.security-test-guard"] == $guard and
-  (.services["agent-fetch-fixture"].networks | keys) == ["fetch-egress"] and
-  .services["agent-fetch-fixture"].networks["fetch-egress"].ipv4_address == "11.0.0.10" and
-  (.services["agent-fetch-fixture"].volumes // [] | length) == 0 and
-  (.services["agent-fetch-fixture"].secrets // [] | length) == 0 and
-  (.services["agent-fetch-fixture"].ports // [] | length) == 0'
-check_security_json 'test Broker retains Fetch-only membership at a deterministic denied address' '
-  (.services["agent-fetch-broker"].networks | keys) == ["fetch-egress"] and
-  .services["agent-fetch-broker"].networks["fetch-egress"].ipv4_address == "11.0.0.2"'
-check_security_json 'security override retains exact production Broker resources' '
-  .services["agent-fetch-broker"].profiles == ["agent-fetch"] and
-  .services["agent-fetch-broker"].restart == "always" and
-  .services["agent-fetch-broker"].environment.AGENT_FETCH_POLICY_VERSION == $policy_version and
-  .services["agent-runtime"].environment.AGENT_FETCH_POLICY_VERSION == $policy_version and
-  .services["agent-fetch-broker"].pids_limit == 128 and
-  (.services["agent-fetch-broker"].mem_limit | tonumber) == 268435456 and
-  (.services["agent-fetch-broker"].memswap_limit | tonumber) == 268435456 and
-  .services["agent-fetch-broker"].cpus == 1 and
-  .services["agent-fetch-broker"].ulimits.nofile.soft == 256 and
-  .services["agent-fetch-broker"].ulimits.nofile.hard == 1024'
-check_security_json 'fixture has bounded resources and no elevated container authority' '
-  .services["agent-fetch-fixture"].read_only == true and
-  .services["agent-fetch-fixture"].pids_limit == 32 and
-  (.services["agent-fetch-fixture"].mem_limit | tonumber) == 134217728 and
-  (.services["agent-fetch-fixture"].memswap_limit | tonumber) == 134217728 and
-  .services["agent-fetch-fixture"].cpus == 0.5 and
-  (.services["agent-fetch-fixture"].cap_drop | map(ascii_upcase)) == ["ALL"] and
-  (.services["agent-fetch-fixture"].security_opt | index("no-new-privileges:true")) != null'
-check_security_json 'fixture request, event, and stream safety caps are explicit' '
-  .services["agent-fetch-fixture"].environment.FIXTURE_MAX_REQUEST_BODY_BYTES == "8388608" and
-  .services["agent-fetch-fixture"].environment.FIXTURE_MAX_EVENTS == "256" and
-  .services["agent-fetch-fixture"].environment.FIXTURE_STREAM_MAX_BYTES == "67108864" and
-  .services["agent-fetch-fixture"].environment.FIXTURE_BYTES_MAX_BYTES == "8388608"'
-check_security_json 'security-test Fetch network has the deterministic public-looking subnet' '
-  .networks["fetch-egress"].ipam.config == [{"subnet":"11.0.0.0/24","gateway":"11.0.0.1"}] and
-  .services["agent-fetch-broker"].environment.AGENT_FETCH_DNS_SERVERS == "11.0.0.10:5353"'
-check_security_json 'security override retains caller-prepared bounded roots and delegated cgroup only' '
-  .services["agent-runtime"].restart == "always" and
-  (.services["agent-runtime"].networks | keys) == ["bot-runtime-control"] and
-  any(.services["agent-runtime"].volumes[]; .source == $cgroup_host and .target == $cgroup_host) and
-  any(.services["agent-runtime"].volumes[]; .source == $workspace_host and .target == "/runtime/workspaces") and
-  any(.services["agent-runtime"].volumes[]; .source == $runtime_log_host and .target == "/runtime/logs") and
-  any(.services["agent-fetch-broker"].volumes[]; .source == $audit_host and .target == "/var/log/agent-fetch")'
-check_security_json 'security override does not add privileged, SYS_ADMIN, SYS_PTRACE, unconfined profiles, Docker socket, or host network' '
-  all(.services | to_entries[];
-    (.value.privileged // false) != true and
-    (.value.network_mode // "") != "host" and
-    all(.value.cap_add[]?; (ascii_upcase != "SYS_ADMIN" and ascii_upcase != "SYS_PTRACE")) and
-    all(.value.security_opt[]?; (ascii_downcase != "seccomp=unconfined" and ascii_downcase != "apparmor=unconfined")) and
-    all(.value.volumes[]?;
-      (((.source // "") | ascii_downcase) | contains("docker.sock") | not) and
-      (((.target // "") | ascii_downcase) | contains("docker.sock") | not)))'
-
-if jq -e '
-  .services["agent-runtime"].build.target == "runtime" and
-  (.services | has("agent-fetch-broker") | not) and
-  (.services | has("agent-fetch-fixture") | not) and
-  (.services["agent-runtime"].labels["org.csusters.agent-runtime.security-test-only"]? // null) == null and
-  (.services["agent-runtime"].environment.AGENT_RUNTIME_SECURITY_TEST_ONLY? // null) == null
-' "$BASE_RENDERED" >/dev/null 2>&1; then
-  printf 'ok - default production Compose has neither Fetch nor security-test-only artifacts\n'
-else
-  printf 'not ok - default production Compose has neither Fetch nor security-test-only artifacts\n' >&2
-  failures=$((failures + 1))
-fi
-
-NFT_FILE="$REPO_ROOT/deploy/agent-fetch-egress.nft"
-if [ ! -f "$NFT_FILE" ]; then
-  printf 'not ok - nftables source exists\n' >&2
-  failures=$((failures + 1))
-else
-  NORMALIZED_NFT="$TMP_DIR/agent-fetch-egress.normalized"
-  sed 's/^[[:space:]]*//;s/[[:space:]]*$//' "$NFT_FILE" >"$NORMALIZED_NFT"
-
-  check_nft_line() {
-    description=$1
-    expected=$2
-    if grep -F -x -- "$expected" "$NORMALIZED_NFT" >/dev/null 2>&1; then
-      printf 'ok - %s\n' "$description"
-    else
-      printf 'not ok - %s\n' "$description" >&2
-      failures=$((failures + 1))
-    fi
-  }
-
-  check_nft_contains() {
-    description=$1
-    expected=$2
-    if grep -F -- "$expected" "$NFT_FILE" >/dev/null 2>&1; then
-      printf 'ok - %s\n' "$description"
-    else
-      printf 'not ok - %s\n' "$description" >&2
-      failures=$((failures + 1))
-    fi
-  }
-
-  check_nft_block_line() {
-    block_type=$1
-    block_name=$2
-    description=$3
-    expected=$4
-    if awk -v block_type="$block_type" -v block_name="$block_name" -v expected="$expected" '
-      $0 == block_type " " block_name " {" { in_block = 1; next }
-      in_block && $0 == expected { found = 1 }
-      in_block && $0 == "}" { in_block = 0 }
-      END { exit(found ? 0 : 1) }
-    ' "$NORMALIZED_NFT"; then
-      printf 'ok - %s\n' "$description"
-    else
-      printf 'not ok - %s\n' "$description" >&2
-      failures=$((failures + 1))
-    fi
-  }
-
-  check_nft_line 'nftables inet agent_fetch table is declared' 'table inet agent_fetch {'
-  check_nft_block_line set deny4 'nftables deny4 is an interval set' 'flags interval'
-  check_nft_block_line set deny6 'nftables deny6 is an interval set' 'flags interval'
-  check_nft_block_line chain input 'input chain uses the required hook, priority, and policy' 'type filter hook input priority filter - 5; policy accept;'
-  check_nft_block_line chain input 'input chain rejects bridge traffic to the host' 'iifname "br-agent-fetch" reject'
-  check_nft_block_line chain forward 'forward chain uses the required hook, priority, and policy' 'type filter hook forward priority filter - 5; policy accept;'
-  check_nft_block_line chain forward 'forward chain rejects IPv4 deny destinations' 'iifname "br-agent-fetch" ip daddr @deny4 reject'
-  check_nft_block_line chain forward 'forward chain rejects IPv6 deny destinations' 'iifname "br-agent-fetch" ip6 daddr @deny6 reject'
-
-  for cidr in \
-    0.0.0.0/8 10.0.0.0/8 100.64.0.0/10 127.0.0.0/8 \
-    169.254.0.0/16 172.16.0.0/12 192.0.0.0/24 192.0.2.0/24 \
-    192.168.0.0/16 198.18.0.0/15 198.51.100.0/24 \
-    203.0.113.0/24 224.0.0.0/4 240.0.0.0/4 \
-    ::/128 ::1/128 ::ffff:0:0/96 100::/64 2001:db8::/32 \
-    fc00::/7 fe80::/10 ff00::/8; do
-    check_nft_contains "nftables base deny set contains $cidr" "$cidr"
-  done
-fi
-
 if [ "$failures" -ne 0 ]; then
   printf 'FAILED: %s static deployment assertion(s) failed\n' "$failures" >&2
   exit 1
 fi
 
-printf 'PASS: agent Runtime Compose and nftables topology is fail-closed\n'
+printf 'PASS: agent Runtime Compose topology is fail-closed\n'

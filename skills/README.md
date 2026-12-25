@@ -10,7 +10,8 @@ skill is exactly one direct child of the root:
 `<canonical-name>` must match `^[a-z0-9][a-z0-9-]{0,63}$`. `SKILL.md` must be
 a regular, nonempty UTF-8 file. Root-level ordinary files, including this
 `README.md`, are ignored. Every direct-child directory is a skill candidate,
-so a malformed directory fails startup for the source that owns it.
+so a malformed directory fails startup of the Bot. The Runtime skips it since
+0.3.0 and lists it in `skills_skipped` of `/v1/status`.
 
 The loader checks only direct children. It does not recurse, follow symlinks,
 or discover YAML/frontmatter metadata. It does not read `scripts/`, `bin/`, or
@@ -25,9 +26,7 @@ description source.
 ## Snapshot and loading contract
 
 The owning process validates and freezes its skill snapshot at startup. Changes
-to files after startup have no effect until that process is restarted. A
-Runtime source with a malformed direct child fails Runtime startup. A Bot-local
-source with a malformed direct child fails Bot startup.
+to files after startup have no effect until that process is restarted.
 
 The model receives skill content only from `load_skill`. Do not use generic
 `read` or `grep` to load skill content, including paths below `/skills`.
@@ -43,8 +42,7 @@ capabilities. Neither is a skill discovery input or a model skill-loading path.
 ## Sources and deployment
 
 Agent v3 merges snapshots in this order: `builtin`, then `bot-local`, then
-`runtime-global`. A malformed or duplicate skill in one source fails startup
-for that source. A name collision across sources is allowed: the higher source
+`runtime-global`. A name collision across sources is allowed: the higher source
 wins and the process logs a shadow warning without logging skill content.
 
 The checked-in Compose file mounts only the Runtime source:

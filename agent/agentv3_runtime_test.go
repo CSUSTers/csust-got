@@ -211,6 +211,20 @@ func TestRemoteRuntimeClientAndBashTool(t *testing.T) {
 	assert.Equal(t, 7, int(trace.LastBashDurationMS))
 }
 
+func TestRemoteBashToolShowsHowTheCommandEnded(t *testing.T) {
+	for termination, shown := range map[string]bool{"": false, "exited": false, "timeout": true, "oom": true} {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			_ = json.NewEncoder(w).Encode(runtimeBashResponse{Termination: termination, ExitCode: -1, Stdout: "partial"})
+		}))
+		ctx := WithTurnContext(t.Context(), &TurnContext{RuntimeClient: &RemoteRuntimeClient{Endpoint: srv.URL, HTTPClient: srv.Client()}})
+		out, err := (&remoteBashTool{}).InvokableRun(ctx, `{"command":"sleep 200"}`)
+		srv.Close()
+		require.NoError(t, err)
+		assert.Contains(t, out, "stdout:\npartial")
+		assert.Equal(t, shown, strings.Contains(out, "termination: "+termination+" ("), termination)
+	}
+}
+
 func TestRemoteRuntimeClientReset(t *testing.T) {
 	var gotReq runtimeResetRequest
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {

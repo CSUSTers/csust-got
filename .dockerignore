@@ -4,7 +4,6 @@
 /agent-sessions/
 /logs/
 /got
-/agent-runtime/target/
 custom.yaml
 .env
 .env.*

@@ -467,7 +467,7 @@ func workspaceFileExitError(resp runtimeBashResponse, runtime *RemoteRuntimeClie
 	}
 	detail := strings.TrimSpace(resp.Stderr)
 	if detail == "" {
-		detail = "exit_code=" + strconv.Itoa(resp.ExitCode)
+		detail = strings.TrimSpace("exit_code=" + strconv.Itoa(resp.ExitCode) + " " + resp.Termination)
 	}
 	return safeRuntimeMessage(detail, errWorkspaceImageReadFailed, runtime)
 }

@@ -108,7 +108,7 @@ make run       # Deploy + execute
 1. `handleAgentConfig()` selects a compiled enabled agent, then `agentv3.Chat()` runs `ProcessFilters()`.
 2. The agent parses input and message context, preserving Telegram link entities and reply history, then renders configured templates and the Agent v3 stable prefix.
 3. Eino creates the model and `CustomAgent` executes the compiled agent. Its tools can include fixed remote Runtime tools, built-in tools, subagents, and skills.
-4. Agent v3 manages chat-scoped memory, prompt-cache state, trace data, and built-in SearXNG guidance. Runtime tools call the configured remote Runtime.
+4. Agent v3 manages chat-scoped memory, prompt-cache state, trace data, and built-in SearXNG guidance. Runtime tools call the configured remote Runtime, whose code is in the repository `CSUSTers/agent-runtime`.
 5. The agent hands in its answer with the shell command `bot submit`, which the built-in skill `submit` describes (`agent/bot_command.go`, `agent/submit.go`): text, files, and optional rich Markdown go out together and the turn ends. `agent/streaming.go` sends text in the configured Markdown or HTML format and streams it only if built-in skills are off.
 
 #### Extending the Agent

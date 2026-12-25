@@ -19,6 +19,9 @@ const (
 	agentV3HardMaxRuntimeSendFilesPerTurn    = 10
 )
 
+// AgentV3RuntimeQueueAllowance is what a request needs on top of the command timeout: a command can wait 30 seconds for a slot.
+const AgentV3RuntimeQueueAllowance = 40 * time.Second
+
 var agentV3EnvironmentName = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*$`)
 
 var (
@@ -141,10 +144,11 @@ func (c *AgentV3Config) RuntimeCommandTimeout() time.Duration {
 
 // RuntimeRequestTimeout returns the agent-v3 runtime HTTP request timeout.
 func (c *AgentV3Config) RuntimeRequestTimeout() time.Duration {
+	fallback := c.RuntimeCommandTimeout() + AgentV3RuntimeQueueAllowance
 	if c == nil {
-		return 120 * time.Second
+		return fallback
 	}
-	return parseFlexibleDuration(c.Runtime.RequestTimeout, c.RuntimeCommandTimeout())
+	return parseFlexibleDuration(c.Runtime.RequestTimeout, fallback)
 }
 
 // RuntimeFetchEnabled reports whether controlled external fetch guidance is enabled.

@@ -740,7 +740,7 @@ func stageMediaChunkToRuntime(ctx context.Context, tc *TurnContext, chunk []byte
 	}
 	detail := strings.TrimSpace(bashResp.Stderr)
 	if detail == "" {
-		detail = "exit_code=" + strconv.Itoa(bashResp.ExitCode)
+		detail = strings.TrimSpace("exit_code=" + strconv.Itoa(bashResp.ExitCode) + " " + bashResp.Termination)
 	}
 	return safeRuntimeMessage(detail, errStageMediaRuntimeFailed, tc.RuntimeClient)
 }

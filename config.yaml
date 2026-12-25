@@ -125,7 +125,7 @@ agent_v3:
     env: {}
     namespace_scope: "group"
     command_timeout: "120s"
-    request_timeout: "120s" # 调用 Runtime 的 HTTP 超时，省略时等于 command_timeout
+    request_timeout: "160s" # 调用 Runtime 的 HTTP 超时，要包括命令最长 30 秒的排队时间，省略时是 command_timeout 加 40 秒
     max_output_chars: 12000
     max_media_bytes: 67108864 # 单次暂存 Telegram 媒体到 Runtime /workspace/.tg_media 的大小上限（默认 64MiB，对齐 agent-runtime 默认 RLIMIT_FSIZE）
     max_send_file_bytes: 52428800 # 随答案发送工作区文件（bot submit 的 --file）的单文件大小上限（默认 20MiB，硬上限 50MiB）

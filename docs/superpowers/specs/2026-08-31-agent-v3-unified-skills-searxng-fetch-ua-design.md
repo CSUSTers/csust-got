@@ -1,7 +1,7 @@
 # Agent v3 Unified Skills, SearXNG 与 Fetch User-Agent 设计
 
 - 范围: Bot 的 Agent v3、Rust Agent Runtime、Fetch Broker、配置与部署文档
-- 相关契约: [Fetch 隔离](2026-08-25-agent-runtime-fetch-egress-design.md)、[Runtime 与状态安全](2026-08-30-agent-v3-review-remediation-design.md)
+- 相关契约: [Fetch](https://github.com/CSUSTers/agent-runtime/blob/v0.3.0/docs/fetch.md)、[Runtime 的安全](https://github.com/CSUSTers/agent-runtime/blob/v0.3.0/docs/security.md)、[状态安全](2026-08-30-agent-v3-review-remediation-design.md)
 - 使用与部署: [README](../../../README.md#skills-native-searxng-and-fetch-user-agent)
 
 ## 1. 目标与边界

@@ -42,7 +42,7 @@
 
 | 键名 / 路径 | 类型 | 默认值 | 不配置时的行为 | 需要挂载 / 环境变量 / TZ |
 | --- | --- | --- | --- | --- |
-| `AGENT_RUNTIME_BASH_SANDBOX` | Runtime 环境变量 | `auto` | 启动探测 `namespace`，不可用时回退 `proot`。显式指定任一后端时不回退 | 可选 |
+| `AGENT_RUNTIME_BASH_SANDBOX` | Runtime 环境变量 | `namespace`（0.3.0 之前是 `auto`） | 只用 `namespace`，不可用时没有 Bash，Runtime 会一直重试。`auto` 在不可用时回退 `proot` | 可选 |
 | `AGENT_RUNTIME_BASH_LANDLOCK` | Runtime 环境变量 | `auto` | 在 `namespace` 中按探测结果启用 Landlock；`off` 关闭，`required` 要求两者均可用，禁止回退 | 可选 |
 | `AGENT_RUNTIME_CONFIG_FILE` | Runtime 环境变量 | 未设置 | 不读配置文件 | 可选，只读挂载 JSON，传容器内绝对路径 |
 | `agent_v3.runtime.required_bash_sandbox` | Bot 配置项 | `""` | 不限制后端；设为 `namespace` 或 `proot` 时，每次 Bash 前检查实际后端，不匹配则拒绝执行 | 无 |
@@ -51,15 +51,67 @@ Runtime 启动时按内置默认值、JSON、显式环境变量的顺序逐项�
 
 ### 升级与验收
 
-1. 更新 Runtime 子模块并保留 cgroup v2 委派。Compose 已为 UID 10001 的 Runtime 启用 [Seccomp 配置](../deploy/agent-runtime-seccomp.json)，保留 `cap_drop: [ALL]` 和 `no-new-privileges:true`。外层允许助手创建命名空间、挂载并切换根目录，保留 PRoot 所需的 `ptrace`；`namespace` 在执行命令前再次用 Seccomp 禁止跟踪、跨进程内存访问和挂载。
-2. Ubuntu 24.04+ 若 AppArmor 限制非特权用户命名空间，先执行 `sudo apparmor_parser -r deploy/apparmor/agent-runtime`，再向 `agent-runtime.security_opt` 追加 `apparmor=agent-runtime`。该[策略](../deploy/apparmor/agent-runtime)按默认挂载路径限制沙箱初始化；持久部署需将策略放入 `/etc/apparmor.d/` 随主机加载。
-3. 执行 `docker compose up -d --build agent-runtime`，通过控制网络鉴权请求 `GET /v1/status`，确认 `ok`、`bash_ready` 为真，再用 `POST /v1/bash` 执行 `pwd`，应返回 `/workspace`。后端不可用时 `bash_sandbox=unavailable`，检查 `readiness_error`。
+1. 保留 cgroup v2 委派。Compose 已为 UID 10001 的 Runtime 启用 [Seccomp 配置](../deploy/agent-runtime-seccomp.json)，保留 `cap_drop: [ALL]` 和 `no-new-privileges:true`。外层允许助手创建命名空间、挂载并切换根目录，保留 PRoot 所需的 `ptrace`；`systempaths=unconfined` 让沙箱能挂载新的 `/proc`；`namespace` 在执行命令前再次用 Seccomp 禁止跟踪、跨进程内存访问和挂载。
+2. Ubuntu 24.04+ 若 AppArmor 限制非特权用户命名空间，先从 Runtime 仓库下载同一版本的[策略](https://github.com/CSUSTers/agent-runtime/blob/v0.3.0/deploy/apparmor/agent-runtime)，放到 `/etc/apparmor.d/agent-runtime`，执行 `sudo apparmor_parser -r /etc/apparmor.d/agent-runtime`，再向 `agent-runtime.security_opt` 追加 `apparmor=agent-runtime`。该策略按默认挂载路径限制沙箱初始化。策略需要 AppArmor 4，AppArmor 3 的主机（Ubuntu 22.04、Debian 12）见[单独部署 Runtime](agent_runtime_deployment.md#apparmor-3-的主机)。升级 Runtime 时先重新加载策略。
+3. 执行 `docker compose up -d agent-runtime`，通过控制网络鉴权请求 `GET /v1/status`，确认 `ok`、`bash_ready` 为真，再用 `POST /v1/bash` 执行 `pwd`，应返回 `/workspace`。后端不可用时 `bash_sandbox=unavailable`，检查 `readiness_error`。
 
 `bash_sandbox` 是实际后端；新增的 `bash_sandbox_configured` 是配置值，`bash_sandbox_fallback_reason` 说明回退原因。`bash_sandbox_landlock_policy`、`bash_sandbox_landlock_abi`（大于 0 表示启用）、`bash_sandbox_landlock_error` 报告 Landlock 探测结果。`bash_sandbox_ptrace_blocked` 在 `namespace` 下为真，在 `proot` 下为假。无回退或错误时省略相应原因字段；严格 JSON 客户端应允许未知字段。
 
 ### 回滚到 PRoot
 
-默认策略下执行 `AGENT_RUNTIME_BASH_SANDBOX=proot docker compose up -d --force-recreate agent-runtime`，再验证状态和 `pwd`。若曾强制 Landlock，需同时设 `AGENT_RUNTIME_BASH_LANDLOCK=auto`；若 Bot 强制 `namespace`，先清空 `required_bash_sandbox` 并重启 Bot。启用 Fetch 的部署沿用原有 Compose 覆盖文件和 profile。
+执行 `AGENT_RUNTIME_BASH_SANDBOX=proot docker compose up -d --force-recreate agent-runtime`，再验证状态和 `pwd`。若曾强制 Landlock，需同时设 `AGENT_RUNTIME_BASH_LANDLOCK=auto`；若 Bot 强制 `namespace`，先清空 `required_bash_sandbox` 并重启 Bot。启用 Fetch 的部署沿用原有 Compose 覆盖文件和 profile。
+
+## Agent Runtime 0.3.0：部署与配置
+
+先读 Runtime 的[变更记录](https://github.com/CSUSTers/agent-runtime/blob/master/CHANGELOG.md)里“升级”一节。这里只写和本仓库有关的部分。
+
+| 键名 / 路径 | 类型 | 默认值 | 不配置时的行为 | 需要挂载 / 环境变量 / TZ |
+| --- | --- | --- | --- | --- |
+| `agent_v3.runtime.request_timeout` | Bot 配置项 | `command_timeout` 加 40 秒（以前等于 `command_timeout`） | 使用默认值。明确写了 `120s` 的部署要改成 `160s`，否则排过队的长命令会被 Bot 提前断开 | 无 |
+| `AGENT_RUNTIME_MAX_COMMANDS_PER_NAMESPACE` | Runtime 环境变量 | 不限制，Compose 设为 `2` | 一个聊天可以占满全部命令名额 | 环境变量 |
+| `AGENT_RUNTIME_TRACE_MAX_BYTES` | Runtime 环境变量 | `52428800`，Compose 设为 `10485760` | 达到大小就轮转，保留 5 个旧文件，合计要放得进日志目录 | 环境变量 |
+| `AGENT_FETCH_AUDIT_MAX_BYTES` | Broker 环境变量 | `0`，Compose 设为 `10485760` | 审计文件一直变大，写满之后 Broker 拒绝所有请求 | 环境变量 |
+| `AGENT_FETCH_MAX_SESSIONS` | Broker 环境变量 | `256`，Compose 设为 `8` | 并发很多时可能超过 Broker 的 256 MiB 内存上限 | 环境变量 |
+| `AGENT_FETCH_MAX_DECOMPRESSION_RATIO` | 已移除的 Broker 环境变量 | 无 | 不再使用，保留时只有一条警告 | 无 |
+
+不依赖 TZ，不改变 Redis 数据。
+
+### 对已有部署的迁移步骤
+
+1. **先升级 Bot。** 这个版本的 Bot 同时支持新旧 Runtime。旧 Bot 不接受 Runtime 0.3.0 的 `/v1/skills`（`schema_version` 是 2），所以共用一个 Runtime 的所有 Bot 都要先升级。
+2. 确认主机内核至少是 5.14，再按上面“Bash 沙箱”一节更新安全选项和 AppArmor 策略。以前回退到 `proot` 的主机，先解决命名空间的问题，或者明确设置 `AGENT_RUNTIME_BASH_SANDBOX`。
+3. 备份工作区，再同时更新 Runtime 和 Broker，两者必须是同一个版本。
+4. 检查 `GET /v1/status`：`ok` 为真，`skills_skipped` 为空，`bash_sandbox` 是预期的后端。
+
+命令超时、内存不足或被取消时，Bash 工具的结果里多一行 `termination`，并保留已有的输出。
+
+### 回滚方式
+
+- 换回旧的 Runtime、Broker 和 AppArmor 策略，工作区可以直接使用，Bot 不用回滚。0.2.x 的 Broker 仍然需要 `AGENT_FETCH_ENABLED=true` 和不为空的 `AGENT_FETCH_DENY_CIDRS`，Compose 里保留了这两项。
+
+## Runtime 改用发布的镜像
+
+Runtime 和 Broker 的源码、测试和文档都在 [`CSUSTers/agent-runtime`](https://github.com/CSUSTers/agent-runtime)，本仓库不再包含它的 submodule。
+
+| 键名 / 路径 | 类型 | 默认值 | 不配置时的行为 | 需要挂载 / 环境变量 / TZ |
+| --- | --- | --- | --- | --- |
+| `docker-compose.yml` 的 `agent-runtime` | Compose | `ghcr.io/csusters/agent-runtime:v0.3.0`（以前从源码构建） | 使用固定的版本 | 无 |
+| `docker-compose.fetch.yml` 的 `agent-fetch-broker` | Compose | `ghcr.io/csusters/agent-fetch-broker:v0.3.0`（以前从源码构建） | 使用固定的版本，必须和 Runtime 相同 | 无 |
+| `deploy/agent-runtime-seccomp.json` | Compose 引用的文件 | 和 Runtime v0.3.0 里的相同 | 缺少时容器不能启动 | 换 Runtime 版本时一起更新 |
+| `deploy/apparmor/agent-runtime`、`deploy/agent-fetch-egress.nft` | 已移除 | 无 | 改用 Runtime 仓库里的 [AppArmor 策略](https://github.com/CSUSTers/agent-runtime/blob/v0.3.0/deploy/apparmor/agent-runtime)和[防火墙规则](https://github.com/CSUSTers/agent-runtime/blob/v0.3.0/deploy/agent-fetch-egress.nft)。已经加载到主机上的不受影响 | 无 |
+| `docker-compose.security-test.yml`、`scripts/agent-runtime-attack-matrix.sh` | 已移除 | 无 | 它们要从源码构建 Runtime。沙箱和 Fetch 的测试在 Runtime 仓库里 | 无 |
+
+不依赖 TZ，不改变 Redis 数据、工作区和环境变量。
+
+### 对已有部署的迁移步骤
+
+1. 更新之前执行 `git submodule deinit -f agent-runtime`，它会清空 `agent-runtime/` 里的检出，有自己的修改时先保存。
+2. 执行 `git pull --ff-only`，再按 README 的“升级”一节拉取镜像并启动。以前构建的 Runtime 早于 0.3.0 时，先完成上面“Agent Runtime 0.3.0”一节的步骤。
+3. 自己改过 `build:` 或镜像标签的部署，在 `docker-compose.override.yml` 里写 `image:`。
+
+### 回滚方式
+
+- 把两个镜像标签一起换回旧版本。回到从源码构建的提交时，执行 `git submodule update --init`。
 
 ## PR 作者：改了部署面要做什么
 

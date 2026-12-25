@@ -10,6 +10,7 @@ import (
 
 const (
 	agentV3SkillSchemaVersion    = 1
+	agentV3RuntimeSkillSchemaV2  = 2 // The Runtime takes descriptions from the frontmatter since this version.
 	agentV3SkillFileMaxBytes     = 64 * 1024
 	agentV3SkillsMaxCount        = 128
 	agentV3SkillsMaxContentBytes = 1024 * 1024

@@ -147,6 +147,8 @@ func TestAgentV3BashEnvCapabilityAndErrorRedaction(t *testing.T) {
 		{"wrong status version", `{"ok":true,"runtime_env":true,"bash_env_version":2}`, 200, `{"stdout":"ignored"}`, false, "does not support"},
 		{"missing response version", `{"ok":true,"runtime_env":true,"bash_env_version":1}`, 200, `{"stdout":"ok"}`, true, "does not support"},
 		{"bad status body", `{"ok":true,"runtime_env":true,"bash_env_version":1}`, 400, secret, true, "request failed"},
+		{"error code", `{"ok":true,"runtime_env":true,"bash_env_version":1}`, 429, `{"code":"too_many_commands","retryable":true,"error":"` + secret + `"}`, true, "HTTP 429, code too_many_commands, retryable true"},
+		{"invalid error code", `{"ok":true,"runtime_env":true,"bash_env_version":1}`, 400, `{"code":"Not a code: ` + secret + `"}`, true, "request failed"},
 		{"runtime error", `{"ok":true,"runtime_env":true,"bash_env_version":1}`, 200, `{"bash_env_version":1,"error":"` + secret + `"}`, true, "request failed"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

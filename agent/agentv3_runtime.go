@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"regexp"
 	"strconv"
 	"strings"
 	"sync/atomic"
@@ -42,6 +43,8 @@ var (
 const agentV3RuntimeSkillsResponseMaxBytes = int64(8 * 1024 * 1024)
 const agentV3RuntimeReadBytesErrMaxBytes = int64(4 * 1024)
 const agentV3BashEnvVersion = 1
+
+var runtimeErrorCodePattern = regexp.MustCompile(`^[a-z][a-z0-9_]{0,63}$`)
 
 // RemoteRuntimeClient calls the agent-v3 remote runtime service.
 type RemoteRuntimeClient struct {
@@ -154,6 +157,7 @@ type runtimeTextResponse struct {
 
 type runtimeBashResponse struct {
 	BashEnvVersion int    `json:"bash_env_version"`
+	Termination    string `json:"termination,omitempty"`
 	ExitCode       int    `json:"exit_code"`
 	Stdout         string `json:"stdout"`
 	Stderr         string `json:"stderr"`
@@ -212,7 +216,7 @@ func NewRemoteRuntimeClient(cfg *config.AgentV3RuntimeConfig, commandTimeout, re
 		commandTimeout = 120 * time.Second
 	}
 	if requestTimeout <= 0 {
-		requestTimeout = commandTimeout
+		requestTimeout = commandTimeout + config.AgentV3RuntimeQueueAllowance
 	}
 	token := ""
 	if authEnv != "" {
@@ -633,7 +637,7 @@ func (c *RemoteRuntimeClient) postWithProtection(ctx context.Context, path strin
 	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		if protected {
-			return errRuntimeEnvResponse
+			return protectedRuntimeError(resp.StatusCode, body)
 		}
 		return fmt.Errorf("%w: runtime %s returned %d: %s", errRuntimeHTTPStatus, path, resp.StatusCode, strings.TrimSpace(string(body)))
 	}
@@ -650,6 +654,18 @@ func (c *RemoteRuntimeClient) postWithProtection(ctx context.Context, path strin
 		return err
 	}
 	return nil
+}
+
+// protectedRuntimeError names the error code but not the message, which could repeat a secret of the request.
+func protectedRuntimeError(status int, body []byte) error {
+	var parsed struct {
+		Code      string `json:"code"`
+		Retryable bool   `json:"retryable"`
+	}
+	if json.Unmarshal(body, &parsed) != nil || !runtimeErrorCodePattern.MatchString(parsed.Code) {
+		return errRuntimeEnvResponse
+	}
+	return fmt.Errorf("%w: HTTP %d, code %s, retryable %t", errRuntimeEnvResponse, status, parsed.Code, parsed.Retryable)
 }
 
 func (c *RemoteRuntimeClient) get(ctx context.Context, path string, out any) error {
@@ -1025,6 +1041,9 @@ func (t *remoteBashTool) InvokableRun(ctx context.Context, argsJSON string, _ ..
 	}
 	var b strings.Builder
 	fmt.Fprintf(&b, "exit_code: %d\nduration_ms: %d\ntruncated: %t\n", resp.ExitCode, resp.DurationMS, resp.Truncated)
+	if resp.Termination != "" && resp.Termination != "exited" {
+		fmt.Fprintf(&b, "termination: %s (the command did not finish by itself)\n", resp.Termination)
+	}
 	if resp.Stdout != "" {
 		b.WriteString("stdout:\n")
 		b.WriteString(resp.Stdout)

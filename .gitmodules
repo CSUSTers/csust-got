@@ -1,4 +1,0 @@
-[submodule "agent-runtime"]
-	path = agent-runtime
-	url = https://github.com/CSUSTers/agent-runtime.git
-	branch = master
