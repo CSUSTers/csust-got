@@ -19,9 +19,10 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-// submittingRunner lets the runner of the scheduled tasks hand in its answers with the skill submit.
+// submittingRunner lets the runner of the scheduled tasks hand in its answers with the command bot submit.
 func submittingRunner(t *testing.T, script ...*schema.Message) *agentSessionModel {
 	t.Helper()
+	useBotRuntime(t, map[string][]byte{"/workspace/report.md": []byte("# report")})
 	value, _ := compiledAgents.Load("runner")
 	compiled := value.(*CompiledAgent)
 	compiled.Config.Agent.Rich = true
@@ -32,7 +33,7 @@ func submittingRunner(t *testing.T, script ...*schema.Message) *agentSessionMode
 		model.turns = append(model.turns, []*schema.Message{turn})
 	}
 	var err error
-	compiled.Agent, err = NewCustomAgent(t.Context(), &CustomAgentConfig{Name: "runner", Model: model, Tools: []tool.BaseTool{&loadSkillTool{}, lookupTool{}}, MaxSteps: 4, Submits: true})
+	compiled.Agent, err = NewCustomAgent(t.Context(), &CustomAgentConfig{Name: "runner", Model: model, Tools: []tool.BaseTool{&loadSkillTool{}, lookupTool{}, &remoteBashTool{bot: true}}, MaxSteps: 4, Submits: true})
 	require.NoError(t, err)
 	return model
 }
@@ -72,7 +73,7 @@ func cronRichTelegram(t *testing.T, f *cronFixture, fail func(int, cronRichReque
 func TestCronRichAnswerIsReportedAndResumed(t *testing.T) {
 	f := newCronFixture(t)
 	markdown := "# 状态 🙂\n\n**完成**"
-	rich := submission("2", "--rich\n"+markdown)
+	rich := submission("2", markdown, "--rich")
 	rich.ReasoningContent = "PRIVATE_REASONING"
 	model := submittingRunner(t, skillVisibilityCall("1", agentV3SubmitSkillName), rich)
 	failRich := true
@@ -147,11 +148,12 @@ func TestCronAnswerIsReportedAsPlainText(t *testing.T) {
 		{"submitted", []*schema.Message{submission("1", "日报写好了。")}, "日报写好了。"},
 		{"submitted after the reminder", []*schema.Message{sessionToolMessage("1"), schema.AssistantMessage("写好了", nil), submission("2", "日报写好了。")}, "日报写好了。"},
 		{"never submitted", []*schema.Message{schema.AssistantMessage("日报写好了。", nil), schema.AssistantMessage("上面就是全部结果。", nil)}, "日报写好了。"},
-		{"rich text that was cut", []*schema.Message{skillVisibilityCall("1", agentV3SubmitSkillName), submission("2", "--rich\n"+long)}, boundedCronText(long)},
+		{"rich text that was cut", []*schema.Message{skillVisibilityCall("1", agentV3SubmitSkillName), submission("2", "", "--rich < /workspace/answer.md")}, boundedCronText(long)},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			f := newCronFixture(t)
 			submittingRunner(t, tt.script...)
+			useBotRuntime(t, map[string][]byte{"/workspace/answer.md": []byte(long)})
 			task := f.runTask(t, f.create(t))
 			require.Equal(t, cronjob.OutcomeSucceeded, task.LatestResult.Outcome)
 			require.Equal(t, "plain", task.LatestResult.Format)
@@ -162,7 +164,7 @@ func TestCronAnswerIsReportedAsPlainText(t *testing.T) {
 }
 
 func TestCronAnswerWithFiles(t *testing.T) {
-	const file = "--file /workspace/report.md 明细\n"
+	const file = "--file /workspace/report.md --caption 明细"
 	usage, late := skillVisibilityCall("0", agentV3SubmitSkillName), schema.AssistantMessage("明细发不出去。", nil)
 	for _, tt := range []struct {
 		name         string
@@ -170,17 +172,14 @@ func TestCronAnswerWithFiles(t *testing.T) {
 		refused      bool
 		want, format string
 	}{
-		{"sent at once", []*schema.Message{submission("1", file+"日报写好了。")}, false, "日报写好了。", "plain"},
-		{"refused, the rest is submitted", []*schema.Message{usage, submission("1", file+"--rich\n**日报**"), submission("2", "明细发不出去。")}, true, "**日报**\n\n明细发不出去。", cronRichFormatV2},
-		{"refused, the rest is only written", []*schema.Message{usage, submission("1", file+"--rich\n**日报**"), late}, true, "**日报**\n\n明细发不出去。", cronRichFormatV2},
-		{"refused, nothing follows", []*schema.Message{submission("1", file+"日报写好了。"), {Role: schema.Assistant, ReasoningContent: "先数一数"}}, true, "日报写好了。", "plain"},
-		{"an image in the text", []*schema.Message{usage, submission("1", "--rich\n![](workspace://a.png)"), submission("2", file+"日报写好了。")}, false, "日报写好了。", "plain"},
+		{"sent at once", []*schema.Message{submission("1", "日报写好了。", file)}, false, "日报写好了。", "plain"},
+		{"refused, the rest is submitted", []*schema.Message{usage, submission("1", "**日报**", file, "--rich"), submission("2", "明细发不出去。")}, true, "**日报**\n\n明细发不出去。", cronRichFormatV2},
+		{"refused, the rest is only written", []*schema.Message{usage, submission("1", "**日报**", file, "--rich"), late}, true, "**日报**\n\n明细发不出去。", cronRichFormatV2},
+		{"refused, nothing follows", []*schema.Message{submission("1", "日报写好了。", file), {Role: schema.Assistant, ReasoningContent: "先数一数"}}, true, "日报写好了。", "plain"},
+		{"an image in the text", []*schema.Message{usage, submission("1", "![](workspace://a.png)", "--rich"), submission("2", "日报写好了。", file)}, false, "日报写好了。", "plain"},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			f := newCronFixture(t)
-			runtime := newFakeWorkspaceRuntimeServer(t, map[string][]byte{"/workspace/report.md": []byte("# report")}, 12000)
-			runtime.enableReadBytes = true
-			config.BotConfig.AgentV3.Runtime.Endpoint = runtime.server.URL
 			model := submittingRunner(t, tt.script...)
 			requests := cronRichTelegram(t, f, func(int, cronRichRequest) bool { return tt.refused })
 			task := f.runTask(t, f.create(t))

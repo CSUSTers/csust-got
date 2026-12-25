@@ -31,15 +31,16 @@
   - 优先通过 `agent-runtime` `POST /v1/read_bytes` 流式读取并做有界截断、防路径穿越与符号链接逃逸、SHA256 完整性与 JPEG/PNG/WebP 魔数校验；若旧版 Runtime 返回 `404`，自动回退到 `/v1/bash` 分片安全读取，免强制同步升级旧版 Runtime 镜像。
   - 将多张关键帧组装为单条 `Role: user` 的多模态消息送入当前视觉模型（或 `tool_models.analyze_image` 覆盖模型），仅向主对话返回结构化文本分析，不把 base64 大图永久写入主会话 JSONL 归档。
 - **折叠富文本内嵌本地关键帧**：
-  - 当开启 `agents[].agent.rich: true` 时，模型用内置 skill `submit` 的 `--rich` 提交答案，可在 `<details><summary>...</summary>...</details>` 折叠块内引用 `![](workspace://.tg_media/frames/f01_00m15s.jpg "00:15 封面")`；
-  - 投递层走 Telegram Bot API 10.2 `sendRichMessage` multipart `attach://` 原生折叠嵌图，失败时把原因返回给模型（详见 `docs/agent_delivery.md` §1.1）；
+  - 当开启 `agents[].agent.rich: true` 时，模型用 `bot submit --rich` 提交答案，可在 `<details><summary>...</summary>...</details>` 折叠块内引用 `![](workspace://.tg_media/frames/f01_00m15s.jpg "00:15 封面")`；
+  - 投递层走 Telegram Bot API 10.2 `sendRichMessage` multipart `attach://` 原生折叠嵌图，失败时把原因返回给模型（详见 `docs/agent_delivery.md` §1.2）；
   - 注意：`workspace://` 仅支持图片内嵌（`.jpg/.jpeg/.png/.webp`），`.srt`/`.txt`/`.md`/`.pdf` 等普通可下载文件用 `--file` 发送。
 
 ## 5. 用 `submit` 发送工作区文件
 
 - **用途**：模型提交答案时附上当前聊天隔离 Runtime `/workspace` 中的文件（`.srt` 字幕、`.md`/`.txt` 报告、`.pdf` 文档、压缩包、音视频等）。文件经流式二进制管道发送（`agent-runtime` `POST /v1/read_bytes` → Go `io.Pipe()` 流式 multipart 上传，300s 超时），单文件最高 `50 MiB`。提交方式见 [agent_delivery.md](agent_delivery.md#1-提交答案submit)。
-- **选项**（写在 `args` 开头，每行一个，后面是正文）：
-  - `--file <路径> [附言]`：`/workspace/...` 下的文件路径（如 `/workspace/subtitles.srt`），只能含英文字母、数字和 `.`、`_`、`-`，不能有隐藏部分；这一行的其余部分是附言，上限 1024 字符；
+- **选项**（写在 `bot submit` 的命令行上）：
+  - `--file <路径>`：`/workspace/...` 下的文件路径（如 `/workspace/subtitles.srt`），只能含英文字母、数字和 `.`、`_`、`-`，不能有隐藏部分；
+  - `--caption <附言>`：写在 `--file` 之后，上限 1024 字符；
   - `--name <文件名>`：聊天里显示的文件名，支持中文/Unicode（如 `密码学之危_世界周刊.srt`），严格拒绝 `/`、`\`、`..`、`"` 与控制字符；省略扩展名时自动补齐源文件扩展名，指定扩展名时同样须在白名单内；
   - `--as document|audio|video`：发送方式。省略时 `.mp4` 走 `sendVideo`（带 `supports_streaming=true`，群内可直接流畅播放）、`.mp3`/`.m4a` 走 `sendAudio`，其余全部走 `sendDocument`；
     - 若 `sendVideo` / `sendAudio` 被 Telegram 拒绝，自动重新读取并改用 `sendDocument`；需要原文件零压缩时用 `--as document`；
@@ -65,7 +66,7 @@ Redis key：无新增，复用现有 `<prefix>message_full:c<chat>:u<message_id>
 
 ### 对已有部署的迁移步骤
 
-1. 升级前：若要发送 `> 2 MiB`（最高 `50 MiB`）的音视频或大文件，或希望 `stage_telegram_media` 启用 `POST /v1/write_bytes` 零 base64 流式落盘及工作区图片 `POST /v1/read_bytes` 直读，建议同步升级 `agent-runtime` 镜像至包含 `POST /v1/read_bytes` 与 `POST /v1/write_bytes` 的版本；未升级旧版 `agent-runtime` 时，Bot 收到 `404` 会自动回退旧路径（`stage_telegram_media` 回退 `/v1/write` + `/v1/bash` 分块，`analyze_image` 与 `submit` 的 `--file` 对 `≤ 2 MiB` 文件回退 `/v1/bash`），与旧版 Runtime 100% 向后兼容。
+1. 升级前：若要发送 `> 2 MiB`（最高 `50 MiB`）的音视频或大文件，或希望 `stage_telegram_media` 启用 `POST /v1/write_bytes` 零 base64 流式落盘及工作区图片 `POST /v1/read_bytes` 直读，建议同步升级 `agent-runtime` 镜像至包含 `POST /v1/read_bytes` 与 `POST /v1/write_bytes` 的版本；未升级旧版 `agent-runtime` 时，Bot 收到 `404` 会自动回退旧路径（`stage_telegram_media` 回退 `/v1/write` + `/v1/bash` 分块，`analyze_image` 对 `≤ 2 MiB` 文件回退 `/v1/bash`）。`bot submit` 没有这种回退，必须有 `POST /v1/read_bytes`。
 2. 升级后：若需要模型在 Runtime 内处理 Telegram 音视频/文档（例如配合 `media-asr` skill 转写语音或视频），在目标 agent（或子 agent）的 `agent.tools`（或 `skills[].tools`）中加入 `stage_telegram_media`；把 `/workspace` 中的文件发回当前群聊不需要配置，由内置 skill `submit` 提供。原工具 `send_telegram_file` 已移除，迁移与回滚见 [agent_delivery.md](agent_delivery.md#部署与配置)；如需自定义大小/频次上限，配置 `agent_v3.runtime.max_media_bytes`、`max_send_file_bytes`、`max_send_files_per_turn`。
 
 ### 回滚方式

@@ -2,7 +2,6 @@ package agentv3
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"regexp"
@@ -19,22 +18,24 @@ import (
 const agentV3SubmitSkillName = "submit"
 
 const (
-	errSubmitEmpty       safeDomainError = "the answer is empty"
-	errSubmitNoFile      safeDomainError = "--name and --as belong after a --file line"
-	errSubmitLateOptions safeDomainError = "--file lines stand before the text"
+	errSubmitEmpty       safeDomainError = "the answer is empty; its text belongs into the heredoc"
+	errSubmitNoFile      safeDomainError = "--caption, --name and --as belong after a --file"
+	errSubmitNoValue     safeDomainError = "a value is missing after "
+	errSubmitArgument    safeDomainError = "the text belongs into the heredoc, not on the command line; quote a value that has spaces"
+	errSubmitTextOptions safeDomainError = "options such as --rich and --file belong on the command line, not into the text"
 	errSubmitNoRich      safeDomainError = "--rich is not enabled for this agent"
 	errSubmitBackslash   safeDomainError = `a backslash got lost: in the JSON of the call \frac is written \\frac`
 	errSubmitReportImage safeDomainError = "a scheduled task cannot show images of /workspace in the text, send them with --file"
 )
 
-var submitOptionPattern = regexp.MustCompile(`^--[a-z]`)
+var submitTextOptionPattern = regexp.MustCompile(`^--(?:rich|file|caption|name|as)\b|\n--file ` + workspaceImagePrefix)
 
 func agentV3SubmitSkill(chatCfg *config.AgentConfig, cfg *config.AgentV3Config) agentV3SkillDescriptor {
-	description := "Hand in the answer. Every answer goes to the chat this way, small talk too; text outside of this call is not sent. Call load_skill with name=submit and the whole answer as args: it goes out exactly as written, Markdown is not rendered, and the turn ends. " +
-		"To send files of /workspace along, put a line `--file /workspace/report.md caption` for each of them before the text."
+	description := "Hand in the answer. Every answer goes to the chat this way, small talk too; other text is not sent. Run the command bot submit in bash, as the description of bash shows, with the whole answer in the heredoc: it goes out exactly as written, Markdown is not rendered, and the turn ends. " +
+		"To send files of /workspace along, add --file /workspace/report.md --caption 'caption' for each of them."
 	content := fmt.Sprintf(agentV3SubmitUsage, cfg.RuntimeMaxSendFilesPerTurn(), cfg.RuntimeMaxSendFileBytes()>>20)
 	if chatCfg != nil && chatCfg.Agent != nil && chatCfg.Agent.Rich {
-		description += " For headings, tables, code blocks, formulas or images in the text, put the line `--rich` before it, then its Markdown is rendered; only for that, call load_skill without args first if the full text of this skill is not visible in this conversation."
+		description += " For headings, tables, code blocks, formulas or images in the text, add --rich, then its Markdown is rendered; only for that, call load_skill first if the full text of this skill is not visible in this conversation."
 		content += agentV3SubmitRichUsage
 	}
 	return agentV3SkillDescriptor{Name: agentV3SubmitSkillName, Description: description, Content: content, run: submitAnswer}
@@ -42,19 +43,26 @@ func agentV3SubmitSkill(chatCfg *config.AgentConfig, cfg *config.AgentV3Config) 
 
 const agentV3SubmitUsage = `# Submit
 
-load_skill(name="submit", args="...") hands in the answer: the text and the files go to the chat together and the turn ends. Do it once, when all work is done. If something is refused, the result says why: correct it and submit again.
+The command bot submit in bash hands in the answer: the text and the files go to the chat together and the turn ends. It goes out for real, so never submit a test. Do it once, when all work is done. If something is refused, the result says why: correct it and submit again.
 
-args starts with the options, each on a line of its own, and the text follows:
+bot submit [options] <<'ANSWER'
+text
+ANSWER
 
---file <path> [caption]      send this file of /workspace; the rest of the line is its caption
+--file <path>                send this file of /workspace
+--caption <text>             after --file: its caption
 --name <file name>           after --file: the name shown in the chat, in any language
 --as document|audio|video    after --file: how it is sent. Default: .mp4 as video, .mp3 and .m4a as audio, all others as document
 
 <example>
---file /workspace/report.md 报错明细
+bot submit --file /workspace/report.md --caption '报错明细' <<'ANSWER'
 一共 12 处报错，都来自连接池。
+ANSWER
 </example>
 
+- Keep the quotes around the end marker, or the shell changes dollar signs, backticks and backslashes in the text. If the text has a line that is only ANSWER, take another marker.
+- For a text of more than 8000 characters, save it with the tool write as /workspace/answer.md and run bot submit < /workspace/answer.md
+- For files without a text, leave out the heredoc.
 - At most %d files of %d MiB each. Paths have only ASCII letters, digits, . _ - and no hidden parts. Types: srt, vtt, ass, txt, md, csv, tsv, json, jsonl, yaml, yml, xml, log, pdf, zip, gz, tgz, png, jpg, jpeg, webp, mp3, m4a, ogg, opus, wav, flac, aac, mp4, mov, webm, mkv.
 - The text appears exactly as you write it. Markdown is not rendered.
 `
@@ -62,7 +70,7 @@ args starts with the options, each on a line of its own, and the text follows:
 const agentV3SubmitRichUsage = `
 ## Rich Markdown
 
-With a line --rich before the text its Markdown is rendered, for headings, lists, tables, formulas, images or foldable parts. It is GitHub Flavored Markdown with these differences:
+With the option --rich the Markdown of the text is rendered, for headings, lists, tables, formulas, images or foldable parts. It is GitHub Flavored Markdown with these differences:
 
 - A single line break does not start a new line, also not in a quote. Leave an empty line between paragraphs, and a line with only > between the lines of a quote.
 - More formatting: ==marked==, <tg-spoiler>hidden</tg-spoiler>, <u>underlined</u>, H<sub>2</sub>O, x<sup>2</sup>, footnotes[^1] with a line of their own: [^1]: text
@@ -74,7 +82,7 @@ With a line --rich before the text its Markdown is rendered, for headings, lists
 - Limits: 32768 characters (12000 in scheduled tasks), 500 blocks (each list item and table row counts), 16 levels.
 
 <example>
---rich
+bot submit --rich <<'ANSWER'
 # 报错统计
 
 | 时间 | 次数 |
@@ -82,8 +90,12 @@ With a line --rich before the text its Markdown is rendered, for headings, lists
 | 10:00 | **7** |
 
 平均 $\frac{7}{2}$ 次。
+ANSWER
 </example>
 `
+
+// richSyntaxNotice must not sound as if the chat could not show rich text.
+const richSyntaxNotice = "Not sent yet: --rich works here, but you have not read its syntax in this conversation. It follows. Check your text against it and submit again, unchanged if it is right."
 
 type submittedAnswer struct {
 	text  string
@@ -91,46 +103,52 @@ type submittedAnswer struct {
 	files []submittedFile
 }
 
-// parseSubmittedAnswer reads the options at the start of args; the rest is the text.
-func parseSubmittedAnswer(args string) (submittedAnswer, error) {
-	var answer submittedAnswer
-	rest := strings.TrimSpace(args)
-	for submitOptionPattern.MatchString(rest) {
-		line, after, _ := strings.Cut(rest, "\n")
-		option, value, _ := strings.Cut(strings.TrimSpace(line), " ")
-		value = strings.TrimSpace(value)
+func parseSubmittedAnswer(command botCommand) (submittedAnswer, error) {
+	answer := submittedAnswer{text: strings.TrimSpace(command.input)}
+	for args := command.args; len(args) > 0; {
+		option, value, hasValue := strings.Cut(args[0], "=")
+		args = args[1:]
 		switch option {
 		case "--rich":
 			answer.rich = true
-			after = value + "\n" + after
-		case "--file":
-			file, caption, _ := strings.Cut(value, " ")
-			if caption = strings.TrimSpace(caption); submitOptionPattern.MatchString(caption) {
-				caption, after = "", caption+"\n"+after
-			}
-			answer.files = append(answer.files, submittedFile{path: file, caption: caption})
-		case "--name", "--as":
-			if len(answer.files) == 0 {
-				return answer, errSubmitNoFile
-			}
-			file := &answer.files[len(answer.files)-1]
-			if option == "--name" {
-				file.name = value
-			} else {
-				file.sendAs = value
-			}
+			continue
+		case "--file", "--caption", "--name", "--as":
 		default:
-			return answer, safeDomainError("unknown option " + option)
+			if strings.HasPrefix(option, "--") {
+				return answer, safeDomainError("unknown option " + option)
+			}
+			return answer, errSubmitArgument
 		}
-		rest = strings.TrimSpace(after)
+		if !hasValue {
+			if len(args) == 0 {
+				return answer, errSubmitNoValue + safeDomainError(option)
+			}
+			value, args = args[0], args[1:]
+		}
+		value = strings.TrimSpace(value)
+		if option == "--file" {
+			answer.files = append(answer.files, submittedFile{path: value})
+			continue
+		}
+		if len(answer.files) == 0 {
+			return answer, errSubmitNoFile
+		}
+		file := &answer.files[len(answer.files)-1]
+		switch option {
+		case "--caption":
+			file.caption = value
+		case "--name":
+			file.name = value
+		case "--as":
+			file.sendAs = value
+		}
 	}
-	answer.text = rest
 	switch {
-	case rest == "" && len(answer.files) == 0:
+	case answer.text == "" && len(answer.files) == 0:
 		return answer, errSubmitEmpty
-	case strings.Contains(rest, "\n--file "+workspaceImagePrefix):
-		return answer, errSubmitLateOptions
-	case strings.ContainsAny(rest, "\b\f"):
+	case submitTextOptionPattern.MatchString(answer.text):
+		return answer, errSubmitTextOptions
+	case strings.ContainsAny(answer.text, "\b\f"):
 		// \beta or \frac, whose backslash the JSON has taken as an escape.
 		return answer, errSubmitBackslash
 	}
@@ -138,7 +156,7 @@ func parseSubmittedAnswer(args string) (submittedAnswer, error) {
 }
 
 // submitAnswer runs the submit skill. A complete answer ends the turn, see runLoop.
-func submitAnswer(ctx context.Context, usage, args string) string {
+func submitAnswer(ctx context.Context, usage string, command botCommand) string {
 	tc := GetTurnContext(ctx)
 	var sent []string
 	notSent := func(err error) string {
@@ -153,7 +171,7 @@ func submitAnswer(ctx context.Context, usage, args string) string {
 		return "Not sent: " + reason + "."
 	}
 
-	answer, err := parseSubmittedAnswer(args)
+	answer, err := parseSubmittedAnswer(command)
 	if err != nil {
 		return notSent(err)
 	}
@@ -161,7 +179,7 @@ func submitAnswer(ctx context.Context, usage, args string) string {
 		return notSent(errSubmitNoRich)
 	}
 	if visible, _ := ctx.Value(agentV3VisibleSkillsKey{}).(agentV3VisibleSkills); answer.rich && visible.responses[agentV3SubmitSkillName] != usage {
-		return "Not sent: the syntax of rich text is not in this conversation. Check your text against it and submit again, unchanged if it is right.\n\n" + usage
+		return richSyntaxNotice + "\n\n" + usage
 	}
 	if limit := config.BotConfig.AgentV3.RuntimeMaxSendFilesPerTurn(); len(answer.files) > limit {
 		return notSent(safeDomainError("more than " + strconv.Itoa(limit) + " files"))
@@ -223,22 +241,4 @@ func (a *submittedAnswer) sendText(ctx context.Context, tc *TurnContext) (telegr
 		}
 		return sendTelegramAnswer(ctx, tc.Bot, tc.Message, parts, &tc.Config.Format)
 	}
-}
-
-// submitArgs returns the args of a call that loads the skill submit.
-func submitArgs(call schema.ToolCall) (string, bool) {
-	var args loadSkillArgs
-	ok := call.Function.Name == agentV3ToolLoadSkill && json.Unmarshal([]byte(call.Function.Arguments), &args) == nil &&
-		normalizeAgentV3SkillName(args.Name) == agentV3SubmitSkillName
-	return args.Args, ok
-}
-
-func isSubmission(call schema.ToolCall) bool {
-	args, ok := submitArgs(call)
-	return ok && args != ""
-}
-
-func readsSubmitUsage(call schema.ToolCall) bool {
-	args, ok := submitArgs(call)
-	return ok && args == ""
 }

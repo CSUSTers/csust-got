@@ -217,7 +217,7 @@ cannot invoke either cron tool. They use fresh synthetic context, no reply-chain
 lookup, and do not save synthetic turns into ordinary chat history.
 
 Generation and reporting are independent. The runner hands in its result with the
-built-in skill `submit`, like every main agent ([details](agent_delivery.md)). The
+command `bot submit` in `bash`, like every main agent ([details](agent_delivery.md)). The
 text (not the reasoning) is saved before Telegram sending, capped at 12000 runes plus
 an explicit truncation marker, and goes out with the report. `cron_tasks get` returns
 it in `latest_result.text`. Files that the runner adds with `--file` go to the chat at
@@ -232,7 +232,7 @@ require multiple 1800-rune chunks). A submission with images of the workspace in
 text is refused; the runner sends them with `--file`.
 The saved format fixes the delivery layout: later configuration changes cannot upgrade
 old results or downgrade a rich retry. Formats that this version does not know, such as
-rich results saved before `submit`, are sent as plain text.
+rich results saved before `bot submit`, are sent as plain text.
 Confirmed message IDs form one cursor across metadata chunks and the rich body;
 failed delivery resumes only unsent parts, including on a `report_only` retry,
 without rerunning generation. Rich API failure does not fall back to plain text.

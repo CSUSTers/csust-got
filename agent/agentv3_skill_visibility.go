@@ -15,6 +15,13 @@ type agentV3VisibleSkills struct {
 	ordered   []string
 }
 
+func (visible *agentV3VisibleSkills) add(name, response string) {
+	if _, seen := visible.responses[name]; !seen {
+		visible.ordered = append(visible.ordered, name)
+	}
+	visible.responses[name] = response
+}
+
 // Visibility belongs to one model input, not the TurnContext shared with subagents.
 func withAgentV3VisibleSkills(ctx context.Context, input []*schema.Message) context.Context {
 	visible := agentV3VisibleSkills{responses: make(map[string]string)}
@@ -37,6 +44,14 @@ func withAgentV3VisibleSkills(ctx context.Context, input []*schema.Message) cont
 			case schema.Tool:
 				call, ok := calls[message.ToolCallID]
 				delete(calls, message.ToolCallID)
+				if ok && call.Function.Name == agentV3ToolBash && message.ToolName == agentV3ToolBash {
+					// A refused submission returns the usage of submit behind a notice.
+					submit := tc.V3.SkillCatalog.ByName[agentV3SubmitSkillName]
+					if full := agentV3LoadedSkillResponse(submit); submit.run != nil && strings.Contains(message.Content, richSyntaxNotice+"\n\n"+full) {
+						visible.add(submit.Name, full)
+					}
+					continue
+				}
 				if !ok || call.Function.Name != agentV3ToolLoadSkill || message.ToolName != agentV3ToolLoadSkill {
 					continue
 				}
@@ -49,12 +64,9 @@ func withAgentV3VisibleSkills(ctx context.Context, input []*schema.Message) cont
 					continue
 				}
 				skill, ok := tc.V3.SkillCatalog.ByName[name]
-				// submit returns its usage behind a notice.
+				// A call with args returns the skill behind a notice.
 				if full := agentV3LoadedSkillResponse(skill); ok && strings.HasSuffix(message.Content, full) {
-					if _, seen := visible.responses[name]; !seen {
-						visible.ordered = append(visible.ordered, name)
-					}
-					visible.responses[name] = full
+					visible.add(name, full)
 				}
 			default:
 				calls = nil

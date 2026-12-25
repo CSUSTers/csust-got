@@ -1,9 +1,11 @@
 package agentv3
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"path"
@@ -23,9 +25,10 @@ import (
 	tb "gopkg.in/telebot.v3"
 )
 
-// submitFixture is a chat with an agent that hands in its answers with the skill submit.
+// submitFixture is a chat with an agent that hands in its answers with the command bot submit.
 type submitFixture struct {
 	*agentSessionFixture
+	runtime *fakeWorkspaceRuntimeServer
 	cfg    *config.AgentConfig
 	model  *submitModel
 	calls  []string // What went to the chat, in order
@@ -58,9 +61,7 @@ func newSubmitFixture(t *testing.T, rich bool, files map[string][]byte) *submitF
 	telegram := httptest.NewServer(http.HandlerFunc(f.telegram))
 	t.Cleanup(telegram.Close)
 	f.bot.URL = telegram.URL
-	runtime := newFakeWorkspaceRuntimeServer(t, files, 12000)
-	runtime.enableReadBytes = true
-	config.BotConfig.AgentV3.Runtime = config.AgentV3RuntimeConfig{Enable: true, Mode: "remote_http", Endpoint: runtime.server.URL}
+	f.runtime = useBotRuntime(t, files)
 
 	f.model = &submitModel{agentSessionModel: &agentSessionModel{scriptedToolModel: &scriptedToolModel{}}, tools: &[][]string{}}
 	f.limit(t, 5)
@@ -71,7 +72,7 @@ func newSubmitFixture(t *testing.T, rich bool, files map[string][]byte) *submitF
 func (f *submitFixture) limit(t *testing.T, steps int) {
 	t.Helper()
 	agent, err := NewCustomAgent(t.Context(), &CustomAgentConfig{
-		Name: f.cfg.Name, Model: f.model, Tools: []tool.BaseTool{&loadSkillTool{}, lookupTool{}}, MaxSteps: steps, SkillAdmission: &agentV3SkillAdmission{}, Submits: true,
+		Name: f.cfg.Name, Model: f.model, Tools: []tool.BaseTool{&loadSkillTool{}, lookupTool{}, &remoteBashTool{bot: true}}, MaxSteps: steps, SkillAdmission: &agentV3SkillAdmission{}, Submits: true,
 	})
 	require.NoError(t, err)
 	compiledAgents.Store(f.cfg.Name, &CompiledAgent{
@@ -159,36 +160,48 @@ func (f *submitFixture) ask(t *testing.T, replyTo int, script ...*schema.Message
 	})
 }
 
-func submission(id, args string) *schema.Message {
-	arguments, _ := json.Marshal(loadSkillArgs{Name: agentV3SubmitSkillName, Args: args})
-	return &schema.Message{Role: schema.Assistant, ToolCalls: []schema.ToolCall{{ID: id, Type: "function", Function: schema.FunctionCall{Name: agentV3ToolLoadSkill, Arguments: string(arguments)}}}}
+// submission hands in a text with options as they stand in the shell.
+func submission(id, text string, options ...string) *schema.Message {
+	command := strings.Join(append([]string{"bot submit"}, options...), " ")
+	if text != "" {
+		command += " <<'ANSWER'\n" + text + "\nANSWER"
+	}
+	return bashCall(id, command)
+}
+
+func bashCall(id, command string) *schema.Message {
+	arguments, _ := json.Marshal(remoteBashArgs{Command: command})
+	return &schema.Message{Role: schema.Assistant, ToolCalls: []schema.ToolCall{{ID: id, Type: "function", Function: schema.FunctionCall{Name: agentV3ToolBash, Arguments: string(arguments)}}}}
 }
 
 func TestParseSubmittedAnswer(t *testing.T) {
-	report := submittedFile{path: "/workspace/report.md", caption: "报错 明细"}
+	args := func(args ...string) []string { return args }
 	for _, tt := range []struct {
-		name, args string
-		want       submittedAnswer
-		err        string
+		name string
+		args []string
+		text string
+		want submittedAnswer
+		err  string
 	}{
-		{"text", "\n第一行\n\n--第二段-- \n", submittedAnswer{text: "第一行\n\n--第二段--"}, ""},
-		{"rich", "--rich\n\n# 标题\n正文", submittedAnswer{text: "# 标题\n正文", rich: true}, ""},
-		{"rich in the line of the text", "--rich # 标题\n正文", submittedAnswer{text: "# 标题\n正文", rich: true}, ""},
-		{"a rule before the text", "--rich\n---\n正文", submittedAnswer{text: "---\n正文", rich: true}, ""},
-		{"files", "--file /workspace/report.md 报错 明细\r\n--file /workspace/a.csv\n--name 数据 1.csv\n--as document\n--rich\n正文", submittedAnswer{
-			text: "正文", rich: true, files: []submittedFile{report, {path: "/workspace/a.csv", name: "数据 1.csv", sendAs: "document"}},
+		{"text", nil, "\n第一行\n\n--第二段-- \n", submittedAnswer{text: "第一行\n\n--第二段--"}, ""},
+		{"rich", args("--rich"), "# 标题\n正文\n", submittedAnswer{text: "# 标题\n正文", rich: true}, ""},
+		{"files", args("--file", "/workspace/report.md", "--caption", "报错 明细", "--file=/workspace/a.csv", "--name=数据 1.csv", "--as", "document", "--rich"), "正文", submittedAnswer{
+			text: "正文", rich: true, files: []submittedFile{{path: "/workspace/report.md", caption: "报错 明细"}, {path: "/workspace/a.csv", name: "数据 1.csv", sendAs: "document"}},
 		}, ""},
-		{"options in one line", "--file /workspace/a.csv --as document", submittedAnswer{files: []submittedFile{{path: "/workspace/a.csv", sendAs: "document"}}}, ""},
-		{"a file in the text", "用 --file /workspace/a.csv 就行", submittedAnswer{text: "用 --file /workspace/a.csv 就行"}, ""},
-		{"nothing", "--rich\n", submittedAnswer{}, "the answer is empty"},
-		{"unknown option", "--title 日报\n正文", submittedAnswer{}, "unknown option --title"},
-		{"name without file", "--name a.csv\n正文", submittedAnswer{}, "--name and --as belong after a --file line"},
-		{"file after the text", "正文\n--file /workspace/a.csv", submittedAnswer{}, "--file lines stand before the text"},
-		{"formula", `--rich $\frac{a}{b}$`, submittedAnswer{text: `$\frac{a}{b}$`, rich: true}, ""},
-		{"formula after a lost backslash", "--rich $\frac{a}{b}$", submittedAnswer{}, `a backslash got lost: in the JSON of the call \frac is written \\frac`},
+		{"only a file", args("--file", "/workspace/a.csv"), "", submittedAnswer{files: []submittedFile{{path: "/workspace/a.csv"}}}, ""},
+		{"a file in the text", nil, "用 --file /workspace/a.csv 就行", submittedAnswer{text: "用 --file /workspace/a.csv 就行"}, ""},
+		{"nothing", args("--rich"), "\n", submittedAnswer{}, string(errSubmitEmpty)},
+		{"unknown option", args("--title", "日报"), "正文", submittedAnswer{}, "unknown option --title"},
+		{"no value", args("--file"), "正文", submittedAnswer{}, "a value is missing after --file"},
+		{"name without file", args("--name", "a.csv"), "正文", submittedAnswer{}, string(errSubmitNoFile)},
+		{"text on the command line", args("正文"), "", submittedAnswer{}, string(errSubmitArgument)},
+		{"options before the text", nil, "--rich\n正文", submittedAnswer{}, string(errSubmitTextOptions)},
+		{"options after the text", nil, "正文\n--file /workspace/a.csv", submittedAnswer{}, string(errSubmitTextOptions)},
+		{"formula", args("--rich"), `$\frac{a}{b}$`, submittedAnswer{text: `$\frac{a}{b}$`, rich: true}, ""},
+		{"formula after a lost backslash", args("--rich"), "$\frac{a}{b}$", submittedAnswer{}, `a backslash got lost: in the JSON of the call \frac is written \\frac`},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
-			got, err := parseSubmittedAnswer(tt.args)
+			got, err := parseSubmittedAnswer(botCommand{args: tt.args, input: tt.text})
 			if tt.err != "" {
 				require.EqualError(t, err, tt.err)
 				return
@@ -212,17 +225,17 @@ func TestSubmitSendsTheAnswerAndEndsTheTurn(t *testing.T) {
 		results []string
 	}{
 		{"text", []*schema.Message{submission("1", "一共 12 处报错。")}, []string{"sendMessage (topic 9) 一共 12 处报错。"}, []string{"Submitted."}},
-		{"text and files", []*schema.Message{submission("1", "--file /workspace/report.md 明细\n--file /workspace/a.csv\n--name 数据.csv\n一共 12 处报错。")}, []string{
-			"sendMessage (topic 9) 一共 12 处报错。", "sendDocument [report.md] (topic 9) 明细", "sendDocument [数据.csv] (topic 9)",
+		{"text and files", []*schema.Message{submission("1", "一共 12 处报错。", "--file /workspace/report.md --caption 明细 --file /workspace/a.csv --name '数据 1.csv'")}, []string{
+			"sendMessage (topic 9) 一共 12 处报错。", "sendDocument [report.md] (topic 9) 明细", "sendDocument [数据 1.csv] (topic 9)",
 		}, []string{"Submitted."}},
-		{"only a file", []*schema.Message{submission("1", "--file /workspace/report.md")}, []string{"sendDocument [report.md] (topic 9)"}, []string{"Submitted."}},
+		{"only a file", []*schema.Message{submission("1", "", "--file /workspace/report.md")}, []string{"sendDocument [report.md] (topic 9)"}, []string{"Submitted."}},
 		{"other calls in the same response", []*schema.Message{both}, []string{"sendMessage (topic 9) 一共 12 处报错。"}, []string{
 			"tool result", "Submitted.", "[Tool Error] Not run: the answer is already submitted.",
 		}},
 		{"nothing goes out if a file is wrong", []*schema.Message{
-			submission("1", "--file /workspace/report.md\n--file /workspace/empty.md\n正文"),
-			submission("2", "--file /workspace/a.csv\n--file /workspace/a.csv\n--file /workspace/a.csv\n--file /workspace/a.csv\n正文"),
-			submission("3", "--rich\n正文"),
+			submission("1", "正文", "--file /workspace/report.md --file /workspace/empty.md"),
+			submission("2", "正文", strings.Repeat("--file /workspace/a.csv ", 4)),
+			submission("3", "正文", "--rich"),
 			submission("4", "正文"),
 		}, []string{"sendMessage (topic 9) 正文"}, []string{
 			"Not sent: /workspace/empty.md: workspace file is empty.", "Not sent: more than 3 files.", "Not sent: --rich is not enabled for this agent.", "Submitted.",
@@ -237,7 +250,7 @@ func TestSubmitSendsTheAnswerAndEndsTheTurn(t *testing.T) {
 	}
 
 	f.refuse = "[a.csv]"
-	calls, results := f.ask(t, 0, submission("1", "--file /workspace/report.md\n--file /workspace/a.csv\n正文"), submission("2", "还差一个文件。"))
+	calls, results := f.ask(t, 0, submission("1", "正文", "--file /workspace/report.md --file /workspace/a.csv"), submission("2", "还差一个文件。"))
 	require.Equal(t, []string{"sendMessage (topic 9) 正文", "sendDocument [report.md] (topic 9)", "sendDocument [a.csv] (topic 9) -> refused", "sendMessage (topic 9) 还差一个文件。"}, calls)
 	require.Equal(t, []string{
 		"Not sent: /workspace/a.csv: telegram: Bad Request: refused by the fixture (400). Already in the chat: the text, /workspace/report.md. Submit only the rest.", "Submitted.",
@@ -245,7 +258,7 @@ func TestSubmitSendsTheAnswerAndEndsTheTurn(t *testing.T) {
 	last := f.finalID
 	require.Equal(t, f.node(t, last).Ref, f.node(t, last-2).Ref, "a reply to any message of the answer continues the conversation")
 
-	calls, _ = f.ask(t, 0, submission("1", "--file /workspace/a.csv\n正文"), schema.AssistantMessage("文件发不出去。", nil))
+	calls, _ = f.ask(t, 0, submission("1", "正文", "--file /workspace/a.csv"), schema.AssistantMessage("文件发不出去。", nil))
 	require.Equal(t, []string{"sendMessage (topic 9) 正文", "sendDocument [a.csv] (topic 9) -> refused", "sendMessage (topic 9) 文件发不出去。"}, calls)
 	require.Len(t, f.model.inputs, 2, "no reminder to hand in an answer whose text is out")
 	require.Equal(t, f.node(t, f.finalID).Ref, f.node(t, f.finalID-1).Ref)
@@ -254,7 +267,7 @@ func TestSubmitSendsTheAnswerAndEndsTheTurn(t *testing.T) {
 func TestSubmitSaysWhatIsWrongWithAFile(t *testing.T) {
 	f := newSubmitFixture(t, false, map[string][]byte{"/workspace/big.md": make([]byte, 2<<20)})
 	config.BotConfig.AgentV3.Runtime.MaxSendFileBytes = 1 << 20
-	_, results := f.ask(t, 0, submission("1", "--file /workspace/a+b.md"), submission("2", "--file /workspace/a.py"), submission("3", "--file /workspace/big.md"), submission("4", "好。"))
+	_, results := f.ask(t, 0, submission("1", "", "--file /workspace/a+b.md"), submission("2", "", "--file /workspace/a.py"), submission("3", "", "--file /workspace/big.md"), submission("4", "好。"))
 	require.Equal(t, []string{
 		"Not sent: /workspace/a+b.md: invalid workspace file path: must be under /workspace/ and have only ASCII letters, digits, . _ - and no hidden parts.",
 		"Not sent: /workspace/a.py: files of this type cannot be sent, pack it into a .zip.",
@@ -262,12 +275,18 @@ func TestSubmitSaysWhatIsWrongWithAFile(t *testing.T) {
 		"Submitted.",
 	}, results)
 
-	proxy := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+	proxy := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, _ := io.ReadAll(r.Body)
+		if r.URL.Path == "/v1/bash" || !strings.Contains(string(body), "big.md") {
+			r.Body = io.NopCloser(bytes.NewReader(body))
+			f.runtime.server.Config.Handler.ServeHTTP(w, r)
+			return
+		}
 		http.Error(w, "<html>Bad Gateway</html>", http.StatusBadGateway)
 	}))
 	t.Cleanup(proxy.Close)
 	config.BotConfig.AgentV3.Runtime.Endpoint = proxy.URL
-	_, results = f.ask(t, 0, submission("1", "--file /workspace/big.md"), submission("2", "好。"))
+	_, results = f.ask(t, 0, submission("1", "", "--file /workspace/big.md"), submission("2", "好。"))
 	require.Equal(t, "Not sent: /workspace/big.md: failed to read workspace file from runtime: HTTP 502.", results[0])
 }
 
@@ -275,15 +294,15 @@ func TestSubmitWaitsForTheFloodLimit(t *testing.T) {
 	f := newSubmitFixture(t, true, map[string][]byte{"/workspace/a.mp4": []byte("video"), "/workspace/a.png": []byte("\x89PNG\r\n\x1a\n")})
 	slept := stubFloodSleep(t)
 	for _, tt := range []struct {
-		flood, args string
-		calls       []string
+		flood, text, options string
+		calls                []string
 	}{
-		{"sendVideo", "--file /workspace/a.mp4\n正文", []string{"sendMessage (topic 9) 正文", "sendVideo [a.mp4] (topic 9) -> flood", "sendVideo [a.mp4] (topic 9)"}},
-		{"sendRichMessage", "--rich\n正文", []string{"sendRichMessage (topic 9) 正文 -> flood", "sendRichMessage (topic 9) 正文"}},
-		{"sendRichMessage", "--rich\n![](workspace://a.png)", []string{"sendRichMessage [a.png] (topic 9) ![](tg://photo?id=kf_1) -> flood", "sendRichMessage [a.png] (topic 9) ![](tg://photo?id=kf_1)"}},
+		{"sendVideo", "正文", "--file /workspace/a.mp4", []string{"sendMessage (topic 9) 正文", "sendVideo [a.mp4] (topic 9) -> flood", "sendVideo [a.mp4] (topic 9)"}},
+		{"sendRichMessage", "正文", "--rich", []string{"sendRichMessage (topic 9) 正文 -> flood", "sendRichMessage (topic 9) 正文"}},
+		{"sendRichMessage", "![](workspace://a.png)", "--rich", []string{"sendRichMessage [a.png] (topic 9) ![](tg://photo?id=kf_1) -> flood", "sendRichMessage [a.png] (topic 9) ![](tg://photo?id=kf_1)"}},
 	} {
 		*slept, f.flood = nil, tt.flood
-		calls, results := f.ask(t, 0, skillVisibilityCall("1", agentV3SubmitSkillName), submission("2", tt.args))
+		calls, results := f.ask(t, 0, skillVisibilityCall("1", agentV3SubmitSkillName), submission("2", tt.text, tt.options))
 		require.Equal(t, tt.calls, calls)
 		require.Equal(t, "Submitted.", results[1])
 		require.Equal(t, []time.Duration{2 * time.Second}, *slept)
@@ -381,9 +400,9 @@ func TestRichAnswerNeedsItsSyntaxInTheConversation(t *testing.T) {
 	require.NoError(t, err)
 	usage := agentV3LoadedSkillResponse(catalog.ByName[agentV3SubmitSkillName])
 	require.Contains(t, usage, "At most 3 files of 20 MiB each.")
-	refusal := "Not sent: the syntax of rich text is not in this conversation. Check your text against it and submit again, unchanged if it is right.\n\n" + usage
+	refusal := richSyntaxNotice + "\n\n" + usage
 	sent := []string{"sendRichMessage (topic 9) # 标题"}
-	rich := func(id string) *schema.Message { return submission(id, "--rich\n# 标题") }
+	rich := func(id string) *schema.Message { return submission(id, "# 标题", "--rich") }
 
 	calls, results := f.ask(t, 0, rich("1"), rich("2"))
 	require.Equal(t, sent, calls)
@@ -423,7 +442,7 @@ func TestReminderToSubmit(t *testing.T) {
 		{"it says nothing", []*schema.Message{say("一共 12 处报错。")}, "一共 12 处报错。", 3},
 		{"only one reminder", []*schema.Message{say("我先看看日志。"), sessionToolMessage("1"), say("一共 12 处报错。")}, "一共 12 处报错。", 3},
 		{"it reads how to submit and says nothing", []*schema.Message{say("一共 12 处报错。"), skillVisibilityCall("1", agentV3SubmitSkillName)}, "一共 12 处报错。", 4},
-		{"it could not submit and says why", []*schema.Message{say("我先看看日志。"), submission("1", "--file /workspace/none.md"), say("一共 12 处报错。")}, "一共 12 处报错。", 3},
+		{"it could not submit and says why", []*schema.Message{say("我先看看日志。"), submission("1", "", "--file /workspace/none.md"), say("一共 12 处报错。")}, "一共 12 处报错。", 3},
 		{"only thoughts before", []*schema.Message{{Role: schema.Assistant, ReasoningContent: "先数一数"}, say("一共 12 处报错。")}, "一共 12 处报错。", 2},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
@@ -457,7 +476,7 @@ func TestReminderToSubmit(t *testing.T) {
 func TestSubmitInTheLastRound(t *testing.T) {
 	f := newSubmitFixture(t, false, nil)
 	f.limit(t, 2)
-	all, last := []string{agentV3ToolLoadSkill, "lookup"}, []string{agentV3ToolLoadSkill}
+	all, last := []string{agentV3ToolLoadSkill, "lookup", agentV3ToolBash}, []string{agentV3ToolBash}
 
 	calls, _ := f.ask(t, 0, sessionToolMessage("1"), submission("2", "一共 12 处报错。"))
 	require.Equal(t, []string{"sendMessage (topic 9) 一共 12 处报错。"}, calls)
@@ -477,7 +496,7 @@ func TestSubmitInTheLastRound(t *testing.T) {
 	require.Equal(t, []string{"sendMessage (topic 9) 一共 12 处报错。"}, calls, "no round is left to submit")
 	require.Len(t, f.model.inputs, 2)
 
-	calls, results = f.ask(t, 0, sessionToolMessage("1"), submission("2", "--file /workspace/missing.md\n正文"), schema.AssistantMessage("文件没有生成。", nil))
+	calls, results = f.ask(t, 0, sessionToolMessage("1"), submission("2", "正文", "--file /workspace/missing.md"), schema.AssistantMessage("文件没有生成。", nil))
 	require.Equal(t, []string{"sendMessage (topic 9) 文件没有生成。"}, calls)
 	require.Len(t, results, 2)
 	require.Contains(t, results[1], "Not sent: /workspace/missing.md: ")
@@ -486,11 +505,11 @@ func TestSubmitInTheLastRound(t *testing.T) {
 
 func TestSubmittedAnswerIsInTheCacheOfTheChat(t *testing.T) {
 	f := newSubmitFixture(t, true, map[string][]byte{"/workspace/a.csv": []byte("a,b")})
-	f.ask(t, 0, submission("1", "--file /workspace/a.csv 明细"))
+	f.ask(t, 0, submission("1", "", "--file /workspace/a.csv --caption 明细"))
 	cached, err := orm.GetMessage(-100, f.finalID)
 	require.NoError(t, err)
 	require.Equal(t, f.finalID, cached.ID)
-	f.ask(t, 0, skillVisibilityCall("2", agentV3SubmitSkillName), submission("3", "--rich\n# 标题"))
+	f.ask(t, 0, skillVisibilityCall("2", agentV3SubmitSkillName), submission("3", "# 标题", "--rich"))
 	cached, err = orm.GetMessage(-100, f.finalID)
 	require.NoError(t, err)
 	require.Equal(t, "# 标题", cached.Text)
@@ -498,13 +517,14 @@ func TestSubmittedAnswerIsInTheCacheOfTheChat(t *testing.T) {
 
 func TestConfiguredAgentSubmits(t *testing.T) {
 	f := newAgentSessionFixture(t)
+	useBotRuntime(t, nil)
 	requests := 0
 	provider := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		var body fakeOpenAIRequest
 		_ = json.NewDecoder(r.Body).Decode(&body)
 		requests++
 		writeFakeOpenAIResponse(w, body.Stream, map[string]any{"role": "assistant", "content": "", "tool_calls": []any{map[string]any{
-			"index": 0, "id": "1", "type": "function", "function": map[string]any{"name": agentV3ToolLoadSkill, "arguments": `{"name":"submit","args":"answer"}`},
+			"index": 0, "id": "1", "type": "function", "function": map[string]any{"name": agentV3ToolBash, "arguments": `{"command":"bot submit <<'ANSWER'\nanswer\nANSWER"}`},
 		}}}, "tool_calls")
 	}))
 	t.Cleanup(provider.Close)

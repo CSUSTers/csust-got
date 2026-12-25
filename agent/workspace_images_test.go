@@ -145,6 +145,11 @@ func newFakeWorkspaceRuntimeServer(t *testing.T, files map[string][]byte, maxOut
 		f.mu.Lock()
 		f.bashCalls++
 		cmd := req.Command
+		if f.storeBotCommands(cmd) {
+			f.mu.Unlock()
+			_ = json.NewEncoder(w).Encode(runtimeBashResponse{})
+			return
+		}
 		matchPath := fakeRuntimeProbePathRe.FindStringSubmatch(cmd)
 		if len(matchPath) != 2 {
 			f.mu.Unlock()

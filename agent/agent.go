@@ -45,9 +45,11 @@ const deadlineTurnGuidance = "本次任务的时间预算即将用完。这一�
 
 const forcedSummaryGuidance = "工具调用已经关闭，没有执行的调用也不会再执行。请不要再输出工具调用，直接根据已有信息给出最终总结。"
 
-const submitGuidance = "最终答案照常用 load_skill 的 submit 提交。"
+const submitGuidance = "最终答案照常在 bash 里用 bot submit 提交。"
 
-const submitReminder = "结果还没有提交，上面的文字没有发出去。做完了就用 load_skill 的 submit 提交完整的答案，没做完就继续工作。"
+const submitReminder = "结果还没有提交，上面的文字没有发出去。做完了就在 bash 里用 bot submit 提交完整的答案，没做完就继续工作。"
+
+const submitFailedNotice = "\nThe answer was not sent. Do not submit again: write the whole answer as plain text without a tool call, then it goes to the chat."
 
 const agentV3MinToolMaxSteps = 4
 

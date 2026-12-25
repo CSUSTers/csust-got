@@ -9,7 +9,7 @@
   不会另开命名空间。`bash` 的 fetch 指引跟随全局 `agent_v3.runtime.fetch_enabled`。
 - `skills: [...]`：子 agent 获得 `load_skill` 工具，但只能加载列出的 agent-v3 技能（builtin / bot-local / runtime-global 目录中的同名技能）。
   其它技能名一律返回 `[Skill Error] requested skill is not available.`。子 agent 的 system prompt 末尾会追加一段静态的
-  `<subagent_skills>` 列表；技能内容仍需 `load_skill` 后才生效，加载后只在本轮有效。不要列 `submit`：它会把子 agent 的结果直接发到群里。
+  `<subagent_skills>` 列表；技能内容仍需 `load_skill` 后才生效，加载后只在本轮有效。不要列 `submit` 和 `token-usage`：它们靠 `bash` 里的 `bot` 命令，只有主 agent 能用。
 - `skill_bundles: [...]`：静态组合包，复用主 agent 的 `SkillConfig` 结构，支持 `name`、`tools`、`tool_models`、`system_prompt_addon`。
   它不改变 `skills` 的字符串列表形状，也不授予组合包同名 agent-v3 技能的加载权限。
 - `max_result_chars` 默认 4000 字符。过长的回答保留首尾各一半，中间插入省略标记。调用失败时主 agent 收到同一长度限制内的错误摘要。

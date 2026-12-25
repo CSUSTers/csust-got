@@ -22,9 +22,9 @@ func buildAgentV3BuiltinSkillSnapshot(chatCfg *config.AgentConfig, cfg *config.A
 	}
 	descriptors = append(descriptors, agentV3SkillDescriptor{
 		Name:        "token-usage",
-		Description: "Tell how many tokens this conversation or the whole chat has used, or with args=YYYY-MM-DD what every conversation and every hour of that day has used. Must be explicitly loaded via load_skill for every such question (never auto-restored); the current numbers come with it.",
+		Description: "Tell how many tokens this conversation or the whole chat has used, or what every conversation and every hour of a day has used. Load it to learn how to read the numbers, then run the command bot token-usage in bash for every such question, also if earlier numbers are visible.",
 		Content:     agentV3TokenUsageSkillContract,
-		live:        turnTokenUsage,
+		run:         runTokenUsage,
 	})
 
 	snapshot, err := newAgentV3SkillSnapshot(agentV3SkillSourceBuiltin, descriptors)
@@ -36,9 +36,14 @@ func buildAgentV3BuiltinSkillSnapshot(chatCfg *config.AgentConfig, cfg *config.A
 
 const agentV3TokenUsageSkillContract = `# Token usage
 
-Without args you find below what this conversation has used per model, without the current question, and what the whole chat has used per model and per day.
+Run in bash for the current numbers:
 
-With args=YYYY-MM-DD you find below what the whole chat has used on that day in Beijing time: per model, per hour, and per conversation, there also with the time and the tokens of each of its questions. A conversation is named after its very first question; other people can have asked the later ones. Load the skill once for each day that you need; a conversation can go on over several days. The last 30 days are kept.
+bot token-usage
+bot token-usage 2026-12-24
+
+Without a day it prints what this conversation has used per model, without the current question, and what the whole chat has used per model and per day.
+
+With a day it prints what the whole chat has used on that day in Beijing time: per model, per hour, and per conversation, there also with the time and the tokens of each of its questions. A conversation is named after its very first question; other people can have asked the later ones. Run it once for each day that you need; a conversation can go on over several days. The last 30 days are kept.
 
 缓存 is the share of 输入 that came from the cache; 推理 is part of 输出. A number alone is 输入 plus 输出, or 0 if the provider reported none. Answer from the numbers that fit the question and say what they cover. Numbers of earlier turns are outdated.
 

@@ -43,7 +43,7 @@ type TurnContext struct {
 	lastEditAt       atomic.Int64               // Unix nanoseconds of the last Telegram edit; shared rate-limit floor.
 	placeholderVer   atomic.Uint64              // Bumped when a non-stream writer overwrites progressMsg.
 	answer           telegramResponseResult     // What of the answer is in the chat
-	submitted        bool                       // The skill submit has sent the whole answer, which ends the turn
+	submitted        bool                       // The command bot submit has sent the whole answer, which ends the turn
 }
 
 type progressStep struct {

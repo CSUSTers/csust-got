@@ -109,12 +109,13 @@ make run       # Deploy + execute
 2. The agent parses input and message context, preserving Telegram link entities and reply history, then renders configured templates and the Agent v3 stable prefix.
 3. Eino creates the model and `CustomAgent` executes the compiled agent. Its tools can include fixed remote Runtime tools, built-in tools, subagents, and skills.
 4. Agent v3 manages chat-scoped memory, prompt-cache state, trace data, and built-in SearXNG guidance. Runtime tools call the configured remote Runtime.
-5. The agent hands in its answer with the built-in skill `submit` (`agent/submit.go`): text, files, and optional rich Markdown go out together and the turn ends. `agent/streaming.go` sends text in the configured Markdown or HTML format and streams it only if built-in skills are off.
+5. The agent hands in its answer with the shell command `bot submit`, which the built-in skill `submit` describes (`agent/bot_command.go`, `agent/submit.go`): text, files, and optional rich Markdown go out together and the turn ends. `agent/streaming.go` sends text in the configured Markdown or HTML format and streams it only if built-in skills are off.
 
 #### Extending the Agent
 1. Add filters in `agent/filter.go` and register their configuration handling there.
 2. Update Agent v3 context/template construction in `agent/agentv3_context.go` when a new prompt field is necessary.
-3. Update `agent/submit.go`, `agent/format.go`, `agent/streaming.go`, or `agent/rich_message_media.go` for output behavior.
+3. Give a built-in skill a `run` function to make it a command of `bot` in the shell (`agent/bot_command.go`). `load_skill` only returns instructions.
+4. Update `agent/submit.go`, `agent/format.go`, `agent/streaming.go`, or `agent/rich_message_media.go` for output behavior.
 
 ## Pull Request Guidelines
 1. **Base branch**: Always create PRs against `dev` (not `master`)

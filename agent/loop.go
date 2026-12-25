@@ -50,7 +50,7 @@ type CustomAgentConfig struct {
 	FinalReserve time.Duration
 	// SkillAdmission must match the installed loader; nil disables automatic restoration.
 	SkillAdmission *agentV3SkillAdmission
-	// Submits tells that the agent hands in its answers with the skill submit.
+	// Submits tells that the agent hands in its answers with the command bot submit.
 	Submits bool
 }
 
@@ -113,9 +113,9 @@ func NewCustomAgent(ctx context.Context, cfg *CustomAgentConfig) (*CustomAgent, 
 	}
 	if cfg.Submits {
 		var err error
-		final, err = cfg.Model.WithTools(lo.Filter(infos, func(info *schema.ToolInfo, _ int) bool { return info.Name == agentV3ToolLoadSkill }))
+		final, err = cfg.Model.WithTools(lo.Filter(infos, func(info *schema.ToolInfo, _ int) bool { return info.Name == agentV3ToolBash }))
 		if err != nil {
-			return nil, fmt.Errorf("custom agent %q: bind load_skill: %w", cfg.Name, err)
+			return nil, fmt.Errorf("custom agent %q: bind bash: %w", cfg.Name, err)
 		}
 	}
 
@@ -334,12 +334,17 @@ func (a *CustomAgent) runLoop(ctx context.Context, input []*schema.Message, sw *
 				toolMsg = schema.ToolMessage("[Tool Error] Not run: the answer is already submitted.", tc.ID, schema.WithToolName(tc.Function.Name))
 			case a.submits && isSubmission(tc):
 				toolMsg = a.executeToolCall(submitCtx, tc)
-				submitted = GetTurnContext(ctx).submitted
+				if !GetTurnContext(ctx).submitted && strings.HasPrefix(toolMsg.Content, "[Tool Error]") {
+					// Without a working shell the next text is the answer.
+					toolMsg.Content += submitFailedNotice
+					reminded = true
+				}
 			case final || toolCtx.Err() != nil || deadlineWithinReserve(ctx, reserve):
 				toolMsg = schema.ToolMessage("[Tool Error] Skipped to reserve time for the final answer.", tc.ID, schema.WithToolName(tc.Function.Name))
 			default:
 				toolMsg = a.executeToolCall(toolCtx, tc)
 			}
+			submitted = a.submits && GetTurnContext(ctx).submitted
 			history = append(history, toolMsg)
 			capture.record(toolMsg, false)
 		}
@@ -662,11 +667,11 @@ func agentV3ToolStageLabel(call schema.ToolCall) string {
 	case agentV3ToolEdit:
 		return "正在编辑 runtime 文件"
 	case agentV3ToolBash:
-		return toolCallStageLabel(call)
-	case agentV3ToolLoadSkill:
 		if isSubmission(call) {
 			return ""
 		}
+		return toolCallStageLabel(call)
+	case agentV3ToolLoadSkill:
 		if name := extractToolCallStringArg(call.Function.Arguments, agentV3ToolSkillNameField); name != "" {
 			return "正在加载 skill: " + truncateStageText(maskDisplayURLs(name), 80)
 		}

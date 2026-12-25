@@ -1,27 +1,48 @@
 # Agent v3 Telegram 投递
 
-本文描述 Agent v3 怎样把答案送到 Telegram：主 agent 用内置 skill `submit` 提交答案，发送时的重试、回退与分段，以及流式预览。实现位于 `agent/submit.go`、`agent/streaming.go`、`agent/format.go` 与 `agent/rich_message_media.go`。
+本文描述 Agent v3 怎样把答案送到 Telegram：主 agent 用 shell 命令 `bot submit` 提交答案，发送时的重试、回退与分段，以及流式预览。实现位于 `agent/bot_command.go`、`agent/submit.go`、`agent/streaming.go`、`agent/format.go` 与 `agent/rich_message_media.go`。
 
 ## 1. 提交答案（`submit`）
 
-主 agent 做完一整轮工作后，用 `load_skill(name="submit", args="…")` 一次交出结果：正文和文件一起发到群里，本轮随即结束。普通问答和闲聊也这样回答。干活的过程只出现在状态消息里（`format.progress_summary`，见「部署与配置」），答案发出后状态消息删除。
+主 agent 做完一整轮工作后，在 `bash` 里运行 `bot submit` 一次交出结果：正文和文件一起发到群里，本轮随即结束。内置 skill `submit` 是它的说明，`load_skill` 只读说明，不发送任何东西。普通问答和闲聊也这样回答。干活的过程只出现在状态消息里（`format.progress_summary`，见「部署与配置」），答案发出后状态消息删除。
 
-`args` 开头每行一个选项，其余是正文：
+```bash
+bot submit --file /workspace/report.md --caption '报错明细' <<'ANSWER'
+一共 12 处报错，都来自连接池。
+ANSWER
+```
+
+正文只从标准输入读取，选项写在命令行上：
 
 | 选项 | 作用 |
 | --- | --- |
-| `--file <路径> [附言]` | 附上 `/workspace` 中的一个文件，可以写多行，限制见 [agent_media.md](agent_media.md#5-用-submit-发送工作区文件) |
+| `--file <路径>` | 附上 `/workspace` 中的一个文件，可以写多次，限制见 [agent_media.md](agent_media.md#5-用-submit-发送工作区文件) |
+| `--caption <附言>` | 写在 `--file` 之后：这个文件的附言 |
 | `--name <文件名>` | 写在 `--file` 之后：聊天里显示的文件名 |
 | `--as document\|audio\|video` | 写在 `--file` 之后：发送方式 |
-| `--rich` | 正文按 Telegram Rich Markdown 渲染，需要 `agents[].agent.rich: true`，见 §1.1 |
+| `--rich` | 正文按 Telegram Rich Markdown 渲染，需要 `agents[].agent.rich: true`，见 §1.2 |
 
+- 结束标记要加引号（`<<'ANSWER'`），否则 shell 会改动正文里的 `$`、反引号和反斜杠；没加引号而后文又有这些字符的提交不会执行。
+- 命令编码后超过 28 KiB（Runtime 的上限是 32 KiB）时不会执行，模型改为先用 `write` 把正文存成文件，再运行 `bot submit < /workspace/answer.md`。
 - 不带 `--rich` 的正文按 `format` 配置显示，发送规则见 §2。
 - 选项和文件先全部检查，有一处不对就什么都不发。发到一半才失败时，结果会列出已经在群里的部分，模型只补交剩下的。出错原因都作为工具结果返回，模型改好后重新提交；Telegram 限流则由 Bot 等待后重试，见 §2.1。
 - 模型没有提交就结束时会收到一次提醒，仍不提交就发送它的第一条回复，见 [agent_loop.md](agent_loop.md#1-步骤预算max_steps)。
 - 回复答案的任意一条消息（正文、各分段或文件）都能续接会话。
 - 子 agent 的结果只交给主 agent，不提交。定时任务的正文随报告发送，见 [agent-cron.md](agent-cron.md)。
 
-### 1.1 富文本（`--rich`）
+### 1.1 `bot` 命令怎样到达 Bot
+
+Runtime 不能访问 Bot，所以 `bot` 只负责把参数和标准输入留在工作区，由 Bot 取走：
+
+1. 主 agent 每次调用 `bash` 时，Bot 在命令前面加上 shell 函数 `bot`。它随 Bot 发布，Runtime 镜像里不需要安装。子 agent 没有这个函数。
+2. 每次运行 `bot …` 都把参数和标准输入写进 `/workspace/.bot/<随机 ID>/<序号>/request`。一次 `bash` 最多 8 次，每次最多 256 KiB。
+3. `bash` 返回后，Bot 用 `POST /v1/read_bytes` 按顺序取走并执行，结果写在同一次 `bash` 的工具结果里。
+
+`bot` 后面的名字就是内置 skill 的名字，目前有 `submit` 和 [`token-usage`](agent_token_usage.md#直接问-agent)。超过 60 分钟的请求目录在下次运行 `bot` 时清理。函数只在这条命令的 shell 里有效，模型自己写的脚本文件里不能用。
+
+提交时 Runtime 不可用（`bash` 返回 `[Tool Error]`）的话，结果会让模型直接写出答案，这段文字照常发到群里，不再提醒它提交。
+
+### 1.2 富文本（`--rich`）
 
 Telegram 的 Rich Markdown 与通用 Markdown 有差别，写错了大多不报错，只是排版不对。因此模型在每个对话里要先看过语法：当前模型输入中没有 `submit` 的完整说明时，带 `--rich` 的提交不会发出，结果附上完整说明，模型对照检查后重新提交。说明留在对话历史里，后续轮次可直接提交；新对话、压缩或重建之后需要再看一次。
 
@@ -80,6 +101,7 @@ Telegram 的 Rich Markdown 与通用 Markdown 有差别，写错了大多不报�
 
 ## 5. 测试
 
+- `agent/bot_command_test.go`：shell 函数、多次调用、会被 shell 改坏或过长的提交、Runtime 不可用、旧的 `load_skill` 提交方式。
 - `agent/submit_test.go`：选项解析、正文与文件、部分失败后的补交、富文本语法检查、提醒、最后一轮、状态消息。
 - `agent/media_send_test.go`、`agent/rich_message_media_test.go`、`agent/rich_message_test.go`：文件与图片上传、请求字段、错误脱敏。
 - `agent/streaming_delivery_test.go`、`agent/format_test.go`：flood 重试、格式回退、分段、部分投递、流式去重与退避。
@@ -97,9 +119,21 @@ Telegram 的 Rich Markdown 与通用 Markdown 有差别，写错了大多不报�
 | `agents[].agent.tools` 中的 `update_progress` | 已有配置项 | 未启用 | 模型不能主动上报进度；与上一项一起使用 | 无 |
 | `agents[].agent.tools` 中的 `send_telegram_file` | 已移除 | 无 | 由 `submit` 的 `--file` 取代，无需配置；仍然保留时启动失败 | 无 |
 
+Runtime：提交答案需要 `agent-runtime` 提供 `POST /v1/read_bytes`，且沙箱内有 `bash`、`find` 和 coreutils（官方镜像都有）。工作区新增目录 `/workspace/.bot`，自动清理，无需挂载。
+
 Redis key：无新增。时区：不依赖 `TZ`。
 
 ### 对已有部署的迁移步骤
+
+从用 `load_skill(name="submit", args="…")` 提交的版本升级：
+
+1. 升级前确认 `agent-runtime` 有 `POST /v1/read_bytes`，没有就先升级它。缺少时模型的提交都会失败，只能直接写出答案，而且不能附文件，也没有富文本。
+2. 在 `system_prompt`、`system_prompt_addon`、触发器的 `hint`、`soul_path` 文件和自己写的 `SKILL.md` 中查找 `load_skill(name="submit"`，改成「在 `bash` 里运行 `bot submit`」。原来写在 `args` 开头的选项移到命令行，附言改用 `--caption`；`load_skill(name="token-usage", args="日期")` 改成 `bot token-usage 日期`。这些文件只在启动时读取，改完要重启 Bot。
+3. 没有改到的地方不会导致启动失败，也不会误发：带 `args` 的 `load_skill` 不发送任何东西，只返回新的用法，模型每次因此多一轮调用。升级前的对话里有旧的提交方式，情况相同。
+4. 从 `subagents[].skills` 中删除 `submit` 和 `token-usage`，子 agent 不能运行 `bot`。
+5. 系统提示词和工具说明改变，升级后首次请求不命中提示词缓存。
+
+从没有 `submit` 的更早版本升级：
 
 1. 升级前：
    - 从 `agents[].agent.tools`、`agents[].agent.skills[].tools`，以及子 agent 的 `tools` 和 `skill_bundles[].tools` 中删除 `send_telegram_file`。留在主 agent 里会使启动因未知工具失败，留在子 agent 里会使该子 agent 被跳过。
@@ -114,6 +148,7 @@ Redis key：无新增。时区：不依赖 `TZ`。
 
 ### 回滚方式
 
-- 换回旧版本，需要时把 `send_telegram_file` 加回 `agents[].agent.tools`，并把改成 `submit` 的提示词改回。
+- 换回用 `load_skill(name="submit", args="…")` 提交的版本：把提示词和 `SKILL.md` 中的 `bot submit` 改回并重启，两个版本保存的对话可以互相续接。工作区里剩下的 `/workspace/.bot` 不影响旧版本。
+- 换回没有 `submit` 的版本，需要时把 `send_telegram_file` 加回 `agents[].agent.tools`，并把改成 `submit` 的提示词改回。
 - 升级后保存的对话以提交的工具结果结尾，旧版本读不了。回复这些答案时整体回退到 `context_mode` 的上下文；到期后旧版本也删不掉它们，会反复记录 `session recovery failed; will retry`。要清理就停掉 Bot，清空 `agent_v3.session.directory`（所有对话都不能再续接），旧版本启动后会清掉 Redis 中的登记。
 - 升级后生成、尚未发出的富文本定时任务报告在旧版本中按普通文本发送。
