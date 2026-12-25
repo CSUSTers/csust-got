@@ -295,7 +295,7 @@ func (a *CustomAgent) runLoop(ctx context.Context, input []*schema.Message, sw *
 		}
 
 		// The forced summary never sends these tool calls to the model, so they stay out of the capture too.
-		if final && !(a.submits && lo.ContainsBy(assistantMsg.ToolCalls, isSubmission)) {
+		if final && (!a.submits || lo.NoneBy(assistantMsg.ToolCalls, isSubmission)) {
 			a.forceSummary(ctx, history, sw, capture, end)
 			return
 		}

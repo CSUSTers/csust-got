@@ -99,9 +99,9 @@ func (f *submitFixture) telegram(w http.ResponseWriter, r *http.Request) {
 		_, _ = w.Write([]byte(`{"ok":true,"result":true}`))
 		return
 	}
-	call := method + file
+	parts := []string{method + file}
 	if topic := values["message_thread_id"]; topic != nil {
-		call += fmt.Sprintf(" (topic %v)", topic)
+		parts = append(parts, fmt.Sprintf("(topic %v)", topic))
 	}
 	for _, name := range []string{"text", "caption", "rich_message", "message_id"} {
 		value := values[name]
@@ -112,9 +112,10 @@ func (f *submitFixture) telegram(w http.ResponseWriter, r *http.Request) {
 			value = rich["markdown"]
 		}
 		if value != nil {
-			call += fmt.Sprintf(" %v", value)
+			parts = append(parts, fmt.Sprint(value))
 		}
 	}
+	call := strings.Join(parts, " ")
 	if f.refuse != "" && strings.Contains(call, f.refuse) {
 		f.calls = append(f.calls, call+" -> refused")
 		_, _ = w.Write([]byte(`{"ok":false,"error_code":400,"description":"Bad Request: refused by the fixture"}`))
