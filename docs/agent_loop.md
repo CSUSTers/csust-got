@@ -36,7 +36,7 @@
 
 - 配置键：`model.stream_idle_timeout`，默认 `60s`；`"0s"` 关闭看门狗。
 - 配置键：`model.request_timeout`，默认 `0`（不限制），作用于 OpenAI HTTP client 的整请求超时。流式请求的总时长可能很长，一般只需 `stream_idle_timeout`，`request_timeout` 保持可选。
-- 仓库 `config.yaml` 示例在 `&main_model` 锚点处列出了这两个键及默认值，复用该锚点的 agent 自动继承。
+- 仓库 `config.yaml` 示例在 `&main_model` 锚点处列出了这两个键，其中 `stream_idle_timeout` 放宽为 `180s`，复用该锚点的 agent 自动继承。
 
 ## 4. 空响应
 

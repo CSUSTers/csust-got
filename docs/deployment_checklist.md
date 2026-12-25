@@ -27,6 +27,7 @@
 | `agents[].model.features.image` | 配置项 | `false`（仓库示例 `&main_model` 设为 `true`） | 省略时模型不启用识图能力；仓库示例已与 `agents[0].features.image: true` 对齐，开箱支持视觉输入 | 无 |
 | `config.yaml` | 配置文件 | 可选 | 缺失时不再中断，继续合并 `custom.yaml` 与 `BOT_*` 环境变量（支持纯环境变量启动）；`get_voice.meili` 亦可在全局 `meili.address` 为空时独立工作 | 可选挂载 |
 | `docker-compose.yml`（`ghcr.io/csusters/csust-got:latest`、`stop_grace_period: 75s`、移除未用端口 `7777:7777`） | Compose | `ghcr.io/csusters/csust-got:latest`、`stop_grace_period: 75s` | 默认预留大于 `agent_v3.shutdown_grace`（`60s`）的优雅关停窗口；不再暴露未监听的 `7777` 端口 | 无 |
+| 仓库示例 `config.yaml` 的取值（2026-12-25 按 dev bot 实际配置更新） | 示例取值 | 键的程序默认值不变；示例改为启用 `cron-runner` 与 `/mc`，并调整超时、步数、并发和内置工具 | 挂载自己 `config.yaml` 的部署不受影响；只用 `custom.yaml` 或 `BOT_*` 覆盖镜像内置示例的部署会随新镜像改用新取值，不想要的项请在 `custom.yaml` 中写明。其中 `custom.yaml` 自带 `agents` 列表但没有 `cron-runner` 时，须加上 `agent_v3.cron.runner_agent: ""`，否则启动失败 | 无 |
 
 ### 对已有部署的迁移步骤
 

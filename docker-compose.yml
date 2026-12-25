@@ -17,6 +17,10 @@ services:
     volumes:
       - ./config.yaml:/app/config.yaml
       - ./logs:/app/logs
+      # Optional: custom soul file and Bot-local skills. Create the host directories, uncomment,
+      # then set agent_v3.soul_path / agent_v3.skills.root in config.yaml.
+      # - ./prompts:/app/prompts:ro
+      # - ./bot-skills:/app/skills:ro
       - type: bind
         source: ./agent-sessions
         target: /app/data/agent-sessions
