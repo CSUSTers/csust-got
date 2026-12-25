@@ -62,11 +62,6 @@ agents:
           skills: [searxng]
           max_result_chars: 100
           unknown_sub: 1
-      mcp_servers:
-        - enable: true
-          tools:
-            - time
-            - searxng: [search]
 `)))
 	require.Equal(t, []string{
 		"agent_v3.memory.bogus",

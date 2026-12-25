@@ -6,8 +6,9 @@ Telegram chat and forum topic. It is off while `agent_v3.cron.runner_agent` is e
 
 ## Configuration
 
-Uncomment and enable the example `cron-runner` agent in `config.yaml`, give it the intended model,
-tools and permissions, and set `agent_v3.cron.runner_agent: cron-runner`. It needs no
+The example `config.yaml` enables the `cron-runner` agent and sets
+`agent_v3.cron.runner_agent: cron-runner`. Give the runner the intended model, tools and
+permissions; to turn cron off, empty `runner_agent` and disable the runner. It needs no
 command/regex/reply triggers. The name must identify exactly one enabled, compiled
 agent; invalid configuration fails startup even if no agents are enabled.
 
@@ -94,15 +95,16 @@ The `cron` field accepts these schedules:
 | `@at <duration>` | Once after a delay, e.g. `@at 10m` or `@at 1h30m` |
 | `@at <datetime>` | Once at RFC3339 with offset/Z, or local `YYYY-MM-DD HH:MM` |
 | `@at HH:MM` | Once at the next strictly future occurrence of this local time |
-| `@at tomorro HH:MM` | Once on the next local calendar day, e.g. `@at tomorro 09:00` |
+| `@at tomorrow HH:MM` | Once on the next local calendar day, e.g. `@at tomorrow 09:00` (case-insensitive; legacy `tomorro` still accepted) |
 | `@daily HH:MM` | Daily, e.g. `@daily 09:05` |
 | `@month <1-31> HH:MM` / `@monthly <1-31> HH:MM` | Monthly on this day; skip months without it |
 | `@week <0-7\|weekday> HH:MM` / `@weekly <0-7\|weekday> HH:MM` | Weekly, e.g. `@weekly 1 09:00` or `@weekly Wednesday 09:00`; 0/7 is Sunday |
 | `@every <weekday> HH:MM` | Weekly calendar schedule, e.g. `@every Wed 09:00`; weekday must be a name, not a number |
 | `@every <duration>` | Fixed delay, e.g. `@every 90s` |
 
-Times are 24-hour `HH:MM`, without seconds. `tomorro` is the exact accepted spelling;
-`tomorrow`, bare `@daily`, and other macros are not supported. Weekly aliases require
+Times are 24-hour `HH:MM`, without seconds. `tomorrow` is case-insensitive
+(legacy spelling `tomorro` remains accepted for compatibility); bare `@daily`
+and other macros are not supported. Weekly aliases require
 both a weekday and `HH:MM` (e.g. `@every Wed` and `@weekly Wed` are invalid); there
 is no default time. Names are case-insensitive, with exactly three-letter or full
 English forms (`Sun`/`Sunday` through `Sat`/`Saturday`). Numeric weekdays 0–7 remain
@@ -119,7 +121,7 @@ timezone. New absolute deadlines at or before now are rejected. Once resolved,
 relative delay on restart. Equal absolute deadlines deduplicate; the same `@at 10m`
 at different request times does **not** promise idempotency.
 
-Explicit local dates and `tomorro` reject nonexistent DST times. Repeated local
+Explicit local dates and `tomorrow` reject nonexistent DST times. Repeated local
 times choose the earliest strictly future instant and execute once only. Bare
 `@at HH:MM` skips a nonexistent local time to the next date where it exists.
 Tomorrow means the next calendar date, not a 24-hour delay. Daily/monthly/weekly
@@ -150,8 +152,9 @@ One-time tasks that were never claimed keep their original deadline across downt
 and run once when eligible. Success, failure, skip, and interrupted-lease recovery
 all end ordinary scheduling: no next deadline or due-index entry remains. Without `until`, results,
 reports and eligible explicit retries remain available; retries do not create a new
-ordinary occurrence. Reports say “无下一次计划（一次性已结束）”. Completed tasks remain
-stored and **still count toward the chat quota** until explicitly deleted. There is
+ordinary occurrence. Reports say “无下一次计划（一次性已结束）”. Completed one-time tasks remain
+stored for inspection or explicit retry, and no longer count toward the chat quota (`max_tasks_per_chat`)
+once their report is no longer blocking and no retry is queued. There is
 no automatic cleanup for tasks without `until`, and no automatic execution retry.
 Tasks with `until` instead follow the final-report retention and cleanup rules below.
 
@@ -214,24 +217,23 @@ delivery is suppressed. Background turns, including nested subagents and skills,
 cannot invoke either cron tool. They use fresh synthetic context, no reply-chain
 lookup, and do not save synthetic turns into ordinary chat history.
 
-Generation and reporting are independent: final output (not reasoning) is saved
-before Telegram sending, capped at 12000 runes plus an explicit truncation marker.
-Ordinary text, older results, failures, and skipped runs keep their plain-text
-report layout. `cron_tasks get` always returns the original bounded response in
-`latest_result.text`, including any envelope and surrounding text; its fields
-are unchanged. Only a successful run with rich enabled and a successful
-`load_skill(name="rich-message")` in that same turn may save a rich delivery
-marker, and only if its bounded original text still contains the complete,
-nonempty first envelope selected by the generation-time resolver. Truncation
-through the envelope or a different selected body keeps the plain layout.
-Rich reports send task/run status and next schedule as plain metadata first,
-then only the envelope's Markdown body via a separate `sendRichMessage` in the
+Generation and reporting are independent. The runner hands in its result with the
+command `bot submit` in `bash`, like every main agent ([details](agent_delivery.md)). The
+text (not the reasoning) is saved before Telegram sending, capped at 12000 runes plus
+an explicit truncation marker, and goes out with the report. `cron_tasks get` returns
+it in `latest_result.text`. Files that the runner adds with `--file` go to the chat at
+once, before the report. A retry of the report does not send them again, a new
+execution can.
+Ordinary text, failures, and skipped runs keep the plain-text report layout. If the
+runner submits its text with `--rich` (needs `agent.rich: true` on the runner) and the
+text was not truncated, the report has the rich layout: task/run status and next
+schedule as plain metadata first, then the text via a separate `sendRichMessage` in the
 original chat/topic/reply context (normally two messages; long metadata may
-require multiple 1800-rune chunks). The saved format fixes the delivery layout:
-later configuration changes cannot upgrade old results or downgrade a rich retry.
-Any text outside the envelope remains available through `get` but is not sent
-in the rich body. A damaged stored rich envelope fails before any report send;
-it is never reclassified as plain during delivery.
+require multiple 1800-rune chunks). A submission with images of the workspace in its
+text is refused; the runner sends them with `--file`.
+The saved format fixes the delivery layout: later configuration changes cannot upgrade
+old results or downgrade a rich retry. Formats that this version does not know, such as
+rich results saved before `bot submit`, are sent as plain text.
 Confirmed message IDs form one cursor across metadata chunks and the rich body;
 failed delivery resumes only unsent parts, including on a `report_only` retry,
 without rerunning generation. Rich API failure does not fall back to plain text.
@@ -254,13 +256,14 @@ recreating it. It cannot undo remote side effects or a Telegram message already 
 flight. Lease fencing protects persisted state, **not exactly-once external effects**.
 A crash after Telegram accepts a chunk but before its receipt is persisted can
 duplicate that chunk. A retry may repeat earlier external effects.
-Older binaries cannot resume partially delivered rich reports using the new
-layout marker; drain or safely handle these reports before rolling back.
+Other versions of the bot send a pending rich report as plain text. If its metadata is
+already in the chat, the rest is counted by the chunks of the plain layout and can miss
+the beginning of the text; let pending reports go out before changing the version.
 
 `agent.Init` validates configuration and captures static policy before the existing
 Redis list caches are loaded. `agent.StartCron` runs only after bot identity exists.
 Interrupt/SIGTERM stops the bot; `agent.Close` cancels and waits for scheduler work
-before closing MCP resources. Persistence retry is bounded and never regenerates
+before flushing trace and closing session resources. Persistence retry is bounded and never regenerates
 the model response. Live Telegram/LLM/Runtime smoke testing requires separately
 authorized test credentials; automated tests use local HTTP fixtures.
 The local scheduler reserves capacity before each claim; a rejected cooldown/rate
@@ -270,6 +273,10 @@ Candidate discovery selects at most one eligible task per chat per poll and scan
 past duplicates, so one chat's task backlog cannot fill the candidate batch and
 hide other eligible chats. Background tool errors are also redacted before being
 returned to the model, including through the production error-wrapper path.
+In interactive cron tool calls (`delegate` / `cron_tasks`), validation and domain
+errors return both `code` and a specific static `message` (for example missing
+prompt sections, invalid schedule syntax, or version conflicts), while raw
+storage/transport errors remain redacted as `unavailable: task operation was not completed`.
 
 ## 部署与配置
 

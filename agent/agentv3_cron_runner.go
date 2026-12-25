@@ -5,25 +5,19 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
-	"net/url"
 	"slices"
 	"strings"
 	"time"
 	"unicode/utf8"
 
-	"csust-got/config"
 	"csust-got/cronjob"
 
 	tb "gopkg.in/telebot.v3"
 )
 
-var (
-	errCronEmptyFinalResponse = errors.New("empty final response")
-	errCronMissingResult      = errors.New("missing result")
-	errCronInvalidRichResult  = errors.New("invalid stored cron rich result")
-)
+var errCronMissingResult = errors.New("missing result")
 
-const cronRichFormatV1 = "telegram_rich_message_v1"
+const cronRichFormatV2 = "telegram_rich_message_v2"
 
 type agentCronRunResult struct {
 	Text     string
@@ -42,7 +36,7 @@ func (s *agentCronService) generate(ctx context.Context, lease cronjob.Lease) (r
 	defer cancel()
 	task := lease.Task
 	tc := &TurnContext{Bot: s.bot, BotUser: s.bot.Me, ChatID: task.Scope.ChatID, Config: compiled.Config, Background: true, RunID: lease.RunID,
-		Message: &tb.Message{Text: task.Prompt, Unixtime: s.now().Unix(), ThreadID: int(task.ThreadID), Sender: &tb.User{ID: task.CreatorID}, Chat: &tb.Chat{ID: task.Scope.ChatID, Type: tb.ChatType(task.ChatType)}}}
+		Message: &tb.Message{Text: task.Prompt, Unixtime: s.now().Unix(), ThreadID: int(task.ThreadID), TopicMessage: task.ThreadID != 0, Sender: &tb.User{ID: task.CreatorID}, Chat: &tb.Chat{ID: task.Scope.ChatID, Type: tb.ChatType(task.ChatType)}}}
 	ctx = WithTurnContext(ctx, tc)
 	messages, err := prepareAgentV3Turn(ctx, compiled, tc, &RichHistory{})
 	if tc.V3 != nil && tc.V3.Trace != nil {
@@ -62,14 +56,16 @@ func (s *agentCronService) generate(ctx context.Context, lease cronjob.Lease) (r
 		result.Err = err
 		return result
 	}
-	if response == nil || strings.TrimSpace(response.Content) == "" {
-		result.Err = errCronEmptyFinalResponse
-		return result
+	if !tc.submitted {
+		if strings.TrimSpace(response.Content) == "" {
+			result.Err = errEmptyFinalResponse
+			return result
+		}
+		tc.answer.add(telegramResponseResult{response: response.Content})
 	}
-	result.Text = boundedCronText(response.Content)
-	delivery := resolveTelegramRichDelivery(response.Content, response.ReasoningContent, &compiled.Config.Format, compiled.Config.IsAgentV3RichEnabled(), tc.richMessageSkillLoadedForFinal())
-	if markdown, err := cronRichMarkdown(result.Text); delivery.ShouldSendRich && err == nil && markdown == delivery.RichMessage.Markdown {
-		result.Format = cronRichFormatV1
+	result.Text = boundedCronText(tc.answer.response)
+	if tc.answer.rich && result.Text == tc.answer.response {
+		result.Format = cronRichFormatV2
 	}
 	return result
 }
@@ -81,21 +77,6 @@ func boundedCronText(text string) string {
 		return string(runes[:limit]) + "\n[truncated by bot]"
 	}
 	return text
-}
-
-func cronRichMarkdown(text string) (string, error) {
-	_, rest, found := strings.Cut(text, telegramRichEnvelopeStart)
-	if !found {
-		return "", errCronInvalidRichResult
-	}
-	if _, _, complete := strings.Cut(rest, telegramRichEnvelopeEnd); !complete {
-		return "", errCronInvalidRichResult
-	}
-	parsed, ok := parseTelegramRichMessageEnvelope(text)
-	if !ok || parsed.Err != nil || parsed.RichMessage.Markdown == "" {
-		return "", errCronInvalidRichResult
-	}
-	return parsed.RichMessage.Markdown, nil
 }
 
 func cronReportMetadata(task cronjob.Task) string {
@@ -137,28 +118,24 @@ type cronReportPart struct {
 	rich bool
 }
 
-func cronReportParts(task cronjob.Task) ([]cronReportPart, error) {
+func cronReportParts(task cronjob.Task) []cronReportPart {
 	if task.LatestResult == nil {
-		return nil, nil
+		return nil
 	}
-	if task.LatestResult.Outcome == cronjob.OutcomeSucceeded && task.LatestResult.Format == cronRichFormatV1 {
-		markdown, err := cronRichMarkdown(task.LatestResult.Text)
-		if err != nil {
-			return nil, err
-		}
-		chunks := cronReportChunks(cronReportMetadata(task))
-		parts := make([]cronReportPart, 0, len(chunks)+1)
-		for _, chunk := range chunks {
-			parts = append(parts, cronReportPart{text: chunk})
-		}
-		return append(parts, cronReportPart{text: markdown, rich: true}), nil
+	rich := task.LatestResult.Outcome == cronjob.OutcomeSucceeded && task.LatestResult.Format == cronRichFormatV2
+	text := cronReportText(task)
+	if rich {
+		text = cronReportMetadata(task)
 	}
-	chunks := cronReportChunks(cronReportText(task))
-	parts := make([]cronReportPart, 0, len(chunks))
+	chunks := cronReportChunks(text)
+	parts := make([]cronReportPart, 0, len(chunks)+1)
 	for _, chunk := range chunks {
 		parts = append(parts, cronReportPart{text: chunk})
 	}
-	return parts, nil
+	if rich {
+		parts = append(parts, cronReportPart{text: task.LatestResult.Text, rich: true})
+	}
+	return parts
 }
 
 type cronReportTransport struct {
@@ -175,22 +152,13 @@ func (s *agentCronService) sendReport(ctx context.Context, task cronjob.Task) (*
 	if task.Report != nil && task.Report.Receipt != nil {
 		receipt.MessageIDs = slices.Clone(task.Report.Receipt.MessageIDs)
 	}
-	parts, err := cronReportParts(task)
-	if err != nil {
-		return receipt, err
-	}
+	parts := cronReportParts(task)
 	if len(parts) == 0 {
 		return receipt, errCronMissingResult
 	}
-	transport := http.DefaultTransport
-	if config.BotConfig != nil && config.BotConfig.Proxy != "" {
-		proxy, err := url.Parse(config.BotConfig.Proxy)
-		if err != nil {
-			return receipt, err
-		}
-		proxyTransport := &http.Transport{Proxy: http.ProxyURL(proxy)}
-		defer proxyTransport.CloseIdleConnections()
-		transport = proxyTransport
+	transport, err := sharedBotHTTPTransport()
+	if err != nil {
+		return receipt, err
 	}
 	// Telebot's Send lacks a context argument. A private sender binds every HTTP
 	// request to the report deadline without mutating the interactive bot client.

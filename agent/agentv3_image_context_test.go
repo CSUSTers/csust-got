@@ -1,6 +1,7 @@
 package agentv3
 
 import (
+	"context"
 	"strings"
 	"testing"
 
@@ -256,4 +257,46 @@ func TestSaveAgentV3TurnPairPersistsImageRefsForNextTurn(t *testing.T) {
 	nextTurnMessages := agentV3TurnsToMessages(turns)
 	require.Len(t, nextTurnMessages, 2)
 	assert.Contains(t, nextTurnMessages[0].Content, "file_id: telegram-file-id")
+}
+
+func TestBuildAgentV3UserMessagePollsAlbumOnce(t *testing.T) {
+	oldReader := newAlbumMessageReader
+	oldEncoder := encodeTelegramPhotoDataURL
+	oldWait := currentAlbumCompletionWait
+	t.Cleanup(func() {
+		newAlbumMessageReader = oldReader
+		encodeTelegramPhotoDataURL = oldEncoder
+		currentAlbumCompletionWait = oldWait
+	})
+	currentAlbumCompletionWait = 0
+	var readerOpens int
+	newAlbumMessageReader = func(context.Context) albumMessageReader {
+		readerOpens++
+		return &testAlbumMessageReader{load: func(chatID int64, _ []int) (map[int]*tb.Message, error) {
+			return map[int]*tb.Message{
+				101: {ID: 101, Chat: &tb.Chat{ID: chatID}, AlbumID: "album-1", Photo: &tb.Photo{File: tb.File{FileID: "p2"}}},
+			}, nil
+		}}
+	}
+	encodeTelegramPhotoDataURL = func(_ *TurnContext, photo *tb.Photo) (string, error) {
+		return "data:image/jpeg;base64," + photo.FileID, nil
+	}
+
+	tc := &TurnContext{
+		ChatID: -100,
+		Message: &tb.Message{
+			ID: 100, Chat: &tb.Chat{ID: -100}, AlbumID: "album-1", Text: "看图",
+			Photo: &tb.Photo{File: tb.File{FileID: "p1"}},
+		},
+		Config: &config.AgentConfig{
+			Model:    &config.Model{Features: config.ModelFeatures{Image: true}},
+			Features: config.FeatureSetting{Image: true},
+		},
+		V3: &AgentV3TurnState{renderCtx: t.Context(), albumCache: &agentV3AlbumCache{}},
+	}
+	msg, err := buildAgentV3UserMessage(&CompiledAgent{}, tc, nil, nil)
+	require.NoError(t, err)
+	require.Equal(t, 1, readerOpens, "album polling must run at most once per turn")
+	require.Len(t, tc.V3.ImageRefs, 2)
+	require.Len(t, msg.UserInputMultiContent, 3)
 }

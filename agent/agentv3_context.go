@@ -8,8 +8,10 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"strings"
+	"sync"
 	"time"
 	"unicode/utf8"
 
@@ -34,6 +36,14 @@ var (
 	errAgentV3SkillsModeUnsupported  = errors.New("agent v3 skills mode is unsupported")
 )
 
+type agentV3AlbumCache struct {
+	mu      sync.Mutex
+	chatID  int64
+	msgID   int
+	albumID string
+	msgs    []*tb.Message
+}
+
 // AgentV3TurnState stores per-turn agent-v3 context metadata.
 type AgentV3TurnState struct {
 	Scope          orm.AgentV3Scope
@@ -51,6 +61,7 @@ type AgentV3TurnState struct {
 	runtimeEnv     map[string]string
 	renderCtx      context.Context
 	frameTime      time.Time
+	albumCache     *agentV3AlbumCache
 }
 
 func prepareAgentV3Turn(ctx context.Context, cc *CompiledAgent, tc *TurnContext, history *RichHistory) ([]*schema.Message, error) {
@@ -95,9 +106,10 @@ func prepareAgentV3Turn(ctx context.Context, cc *CompiledAgent, tc *TurnContext,
 		runtimeEnv:   cloneAgentV3SkillEnvironment(cfg.Runtime.Env),
 		renderCtx:    ctx,
 		frameTime:    beijingNow(),
+		albumCache:   &agentV3AlbumCache{},
 	}
-	finishContextSpan := trace.StartSpan("context_build", map[string]any{
-		"agent": cc.Name,
+	finishContextSpan := trace.StartSpan(ctx, "context_build", map[string]any{
+		agentV3FieldAgent: cc.Name,
 	})
 	soul, err := renderAgentV3Soul(cc, tc)
 	if err != nil {
@@ -105,7 +117,7 @@ func prepareAgentV3Turn(ctx context.Context, cc *CompiledAgent, tc *TurnContext,
 		return nil, err
 	}
 	var directory string
-	finishMemorySpan := trace.StartSpan("memory_directory", map[string]any{"enabled": cfg.Memory.Enable})
+	finishMemorySpan := trace.StartSpan(ctx, "memory_directory", map[string]any{"enabled": cfg.Memory.Enable})
 	if cfg.Memory.Enable {
 		directories, err := orm.GroupMemoryCatalog(ctx, scope)
 		if err != nil {
@@ -116,7 +128,7 @@ func prepareAgentV3Turn(ctx context.Context, cc *CompiledAgent, tc *TurnContext,
 		}
 		lines := make([]string, 0, len(directories))
 		for _, dir := range directories {
-			lines = append(lines, fmt.Sprintf("- %s > %s：%s", dir.Category, dir.Directory, dir.Description))
+			lines = append(lines, fmt.Sprintf("- %s > %s：%s（%d条）", dir.Category, dir.Directory, dir.Description, len(dir.IDs)))
 		}
 		directory = strings.Join(lines, "\n")
 	}
@@ -132,52 +144,17 @@ func prepareAgentV3Turn(ctx context.Context, cc *CompiledAgent, tc *TurnContext,
 	prefixText := buildAgentV3StablePrefix(soul, skillPromptBlock, fetchEnabled)
 	prefixHash := hashString(prefixText)
 	modelName := agentV3ModelName(tc.Config)
-	prefixVersion := int64(1)
-	promptCacheKey := ""
-
-	cacheHit := false
-	finishCacheSpan := trace.StartSpan("context_cache", map[string]any{
+	finishCacheSpan := trace.StartSpan(ctx, "context_cache", map[string]any{
 		"enabled": cfg.ContextCache.Enable,
 		"model":   modelName,
 	})
-	if cfg.ContextCache.Enable {
-		current, err := orm.AgentV3GetPrefixCurrent(ctx, scope, cc.Name, modelName)
-		if err != nil {
-			err = fmt.Errorf("agent v3 prefix current: %w", err)
-			finishCacheSpan(err, nil)
-			finishContextSpan(err, nil)
-			return nil, err
-		}
-		if current != nil {
-			if current.Hash == prefixHash {
-				prefixVersion = current.Version
-				promptCacheKey = current.PromptCacheKey
-				cacheHit = true
-			} else {
-				prefixVersion = current.Version + 1
-			}
-		}
-		if promptCacheKey == "" {
-			promptCacheKey = buildAgentV3PromptCacheKey(scope, modelName, prefixVersion)
-		}
-		rec := orm.AgentV3PrefixRecord{
-			Agent:          cc.Name,
-			Model:          modelName,
-			Version:        prefixVersion,
-			Hash:           prefixHash,
-			SoulHash:       soulHash,
-			ToolDefsHash:   toolDefsHash,
-			PromptCacheKey: promptCacheKey,
-			UpdatedAt:      time.Now(),
-		}
-		if err := orm.AgentV3SetPrefix(ctx, scope, rec, cfg.ContextCacheTTL()); err != nil {
-			err = fmt.Errorf("agent v3 prefix set: %w", err)
-			finishCacheSpan(err, nil)
-			finishContextSpan(err, nil)
-			return nil, err
-		}
-	} else {
-		promptCacheKey = buildAgentV3PromptCacheKey(scope, modelName, prefixVersion)
+	prefixVersion, promptCacheKey, cacheHit, err := resolveAgentV3PrefixCache(
+		ctx, cfg, scope, cc.Name, modelName, prefixHash, soulHash, toolDefsHash,
+	)
+	if err != nil {
+		finishCacheSpan(err, nil)
+		finishContextSpan(err, nil)
+		return nil, err
 	}
 	finishCacheSpan(nil, map[string]any{
 		"cache_hit":             cacheHit,
@@ -227,6 +204,8 @@ func prepareAgentV3Turn(ctx context.Context, cc *CompiledAgent, tc *TurnContext,
 			}
 			return op.Err()
 		})
+		// A conversation whose context has to be rebuilt keeps its ID, and with it its token usage.
+		tc.SessionID = loaded.SessionID
 		if loadErr == nil {
 			state.parent, state.replay = loaded.Parent, loaded.Messages
 			tc.V3.ImageRefs = prepared.imageRefs
@@ -238,12 +217,15 @@ func prepareAgentV3Turn(ctx context.Context, cc *CompiledAgent, tc *TurnContext,
 			logAgentV3SessionLoadError(tc, loadErr)
 		}
 	}
+	if tc.SessionID == "" {
+		tc.SessionID = session.NewModelSessionID()
+	}
 	if err := ctx.Err(); err != nil {
 		finishContextSpan(err, nil)
 		return nil, err
 	}
 
-	finishHotAppendSpan := trace.StartSpan("hot_append", nil)
+	finishHotAppendSpan := trace.StartSpan(ctx, "hot_append", nil)
 	replyChain := tc.Config != nil && tc.Config.UsesReplyChain()
 	sessionLoaded := tc.Session != nil && tc.Session.parent != nil && !tc.Background
 	summary := ""
@@ -358,10 +340,6 @@ func prepareAgentV3Turn(ctx context.Context, cc *CompiledAgent, tc *TurnContext,
 		}
 	}
 	if !tc.Background {
-		tc.memoryHasHistory = lo.ContainsBy(messages[len(frame):currentStart], func(m *schema.Message) bool {
-			return (m.Role == schema.User || m.Role == schema.Assistant) && len(m.ToolCalls) == 0 &&
-				(strings.TrimSpace(m.Content) != "" || len(m.UserInputMultiContent) != 0)
-		})
 		setAgentV3SessionBaseline(tc, messages, len(frame), currentStart)
 	}
 
@@ -448,44 +426,113 @@ func buildAgentV3UserMessage(cc *CompiledAgent, tc *TurnContext, history *RichHi
 	return sealAgentV3SenderBlock(msg, senderMarker, senderBlock), nil
 }
 
+type agentV3SoulFileCache struct {
+	mu      sync.Mutex
+	path    string
+	size    int64
+	modTime time.Time
+	content string
+}
+
+var soulFileCache agentV3SoulFileCache
+
+func readAgentV3SoulFile(path string) (string, error) {
+	info, err := os.Stat(path)
+	if err != nil {
+		return "", fmt.Errorf("agent v3 read soul_path: %w", err)
+	}
+	soulFileCache.mu.Lock()
+	if soulFileCache.path == path && soulFileCache.size == info.Size() && soulFileCache.modTime.Equal(info.ModTime()) {
+		cached := soulFileCache.content
+		soulFileCache.mu.Unlock()
+		return cached, nil
+	}
+	soulFileCache.mu.Unlock()
+
+	f, err := os.Open(path)
+	if err != nil {
+		return "", fmt.Errorf("agent v3 read soul_path: %w", err)
+	}
+	defer func() { _ = f.Close() }()
+
+	openedInfo, err := f.Stat()
+	if err != nil {
+		return "", fmt.Errorf("agent v3 read soul_path: %w", err)
+	}
+	data, err := io.ReadAll(f)
+	if err != nil {
+		return "", fmt.Errorf("agent v3 read soul_path: %w", err)
+	}
+	content := strings.TrimSpace(string(data))
+
+	soulFileCache.mu.Lock()
+	soulFileCache.path = path
+	soulFileCache.size = openedInfo.Size()
+	soulFileCache.modTime = openedInfo.ModTime()
+	soulFileCache.content = content
+	soulFileCache.mu.Unlock()
+	return content, nil
+}
+
 func renderAgentV3Soul(cc *CompiledAgent, tc *TurnContext) (string, error) {
+	var agentCfg *config.AgentConfig
+	if cc != nil && cc.Config != nil {
+		agentCfg = cc.Config
+	} else if tc != nil {
+		agentCfg = tc.Config
+	}
+	background := tc != nil && tc.Background
+
 	soul := ""
-	if config.BotConfig != nil && config.BotConfig.AgentV3 != nil && strings.TrimSpace(config.BotConfig.AgentV3.SoulPath) != "" {
-		data, err := os.ReadFile(strings.TrimSpace(config.BotConfig.AgentV3.SoulPath))
-		if err != nil {
-			return "", fmt.Errorf("agent v3 read soul_path: %w", err)
-		}
-		soul = strings.TrimSpace(string(data))
-	} else if cc.SystemTemplate != nil {
-		if tc != nil && tc.Config != nil && tc.Config.UsesReplyChain() {
-			if err := validateReplySessionTemplate(cc.SystemTemplate); err != nil {
-				return "", fmt.Errorf("agent %q: %w", cc.Name, err)
-			}
-			rendered, err := renderReplySessionTemplate(cc.SystemTemplate, tc)
+	if agentCfg.ShouldUseSoul(background) && config.BotConfig != nil && config.BotConfig.AgentV3 != nil {
+		if soulPath := strings.TrimSpace(config.BotConfig.AgentV3.SoulPath); soulPath != "" {
+			var err error
+			soul, err = readAgentV3SoulFile(soulPath)
 			if err != nil {
 				return "", err
 			}
-			soul = rendered
-			return joinAgentV3PromptBlocks(soul, cc.SkillPromptAddons), nil
 		}
-		templateText := ""
-		if cc.SystemTemplate.Tree != nil && cc.SystemTemplate.Tree.Root != nil {
-			templateText = cc.SystemTemplate.Tree.Root.String()
-		}
-		if field := agentV3DynamicSystemField(templateText); field != "" {
-			return "", fmt.Errorf("%w %s; move it to prompt_template or dynamic suffix", errAgentV3DynamicSystemPrompt, field)
-		}
-		pd := PromptData{}
-		if tc.BotUser != nil {
-			pd.BotUsername = tc.BotUser.Username
-		}
-		var buf bytes.Buffer
-		if err := cc.SystemTemplate.Execute(&buf, pd); err != nil {
-			return "", fmt.Errorf("failed to render system prompt: %w", err)
-		}
-		soul = strings.TrimSpace(buf.String())
 	}
-	return joinAgentV3PromptBlocks(soul, cc.SkillPromptAddons), nil
+
+	systemPrompt := ""
+	if cc != nil && cc.SystemTemplate != nil {
+		var err error
+		systemPrompt, err = renderAgentV3SystemTemplate(cc, tc, agentCfg)
+		if err != nil {
+			return "", err
+		}
+	}
+
+	var addons string
+	if cc != nil {
+		addons = cc.SkillPromptAddons
+	}
+	return joinAgentV3PromptBlocks(soul, systemPrompt, addons), nil
+}
+
+func renderAgentV3SystemTemplate(cc *CompiledAgent, tc *TurnContext, agentCfg *config.AgentConfig) (string, error) {
+	if agentCfg != nil && agentCfg.UsesReplyChain() {
+		if err := validateReplySessionTemplate(cc.SystemTemplate); err != nil {
+			return "", fmt.Errorf("agent %q: %w", cc.Name, err)
+		}
+		return renderReplySessionTemplate(cc.SystemTemplate, tc)
+	}
+	templateText := ""
+	if cc.SystemTemplate.Tree != nil && cc.SystemTemplate.Tree.Root != nil {
+		templateText = cc.SystemTemplate.Tree.Root.String()
+	}
+	if field := agentV3DynamicSystemField(templateText); field != "" {
+		return "", fmt.Errorf("%w %s; move it to prompt_template or dynamic suffix", errAgentV3DynamicSystemPrompt, field)
+	}
+	pd := PromptData{}
+	if tc != nil && tc.BotUser != nil {
+		pd.BotUsername = tc.BotUser.Username
+	}
+	var buf bytes.Buffer
+	if err := cc.SystemTemplate.Execute(&buf, pd); err != nil {
+		return "", fmt.Errorf("failed to render system prompt: %w", err)
+	}
+	return strings.TrimSpace(buf.String()), nil
 }
 
 func joinAgentV3PromptBlocks(blocks ...string) string {
@@ -535,7 +582,7 @@ func saveAgentV3TurnPair(ctx context.Context, tc *TurnContext, userInput, assist
 				attrs["output_preview"] = preview
 			}
 		}
-		finishSpan = tc.V3.Trace.StartSpan("final_output", attrs)
+		finishSpan = tc.V3.Trace.StartSpan(ctx, "final_output", attrs)
 	}
 	if agentV3SessionLoadedTurn(tc) {
 		if finishSpan != nil {
@@ -544,7 +591,6 @@ func saveAgentV3TurnPair(ctx context.Context, tc *TurnContext, userInput, assist
 		return nil
 	}
 	ttl := config.BotConfig.AgentV3.ContextCacheTTL()
-	maxTurns := config.BotConfig.AgentV3.ContextCache.RawTurns
 	hasUserInput := strings.TrimSpace(userInput) != ""
 	hasAssistantOutput := strings.TrimSpace(assistantOutput) != ""
 	switch {
@@ -566,7 +612,7 @@ func saveAgentV3TurnPair(ctx context.Context, tc *TurnContext, userInput, assist
 			Content:   assistantOutput,
 			MessageID: assistantMsgID,
 			CreatedAt: now,
-		}, maxTurns, ttl); err != nil {
+		}, ttl); err != nil {
 			err = fmt.Errorf("agent v3 append turn pair: %w", err)
 			if finishSpan != nil {
 				finishSpan(err, nil)
@@ -585,7 +631,7 @@ func saveAgentV3TurnPair(ctx context.Context, tc *TurnContext, userInput, assist
 			Sender:    agentV3TurnSender(tc),
 			ImageRefs: agentV3TurnImageRefs(tc),
 			CreatedAt: time.Now(),
-		}, maxTurns, ttl); err != nil {
+		}, ttl); err != nil {
 			err = fmt.Errorf("agent v3 append user turn: %w", err)
 			if finishSpan != nil {
 				finishSpan(err, nil)
@@ -598,7 +644,7 @@ func saveAgentV3TurnPair(ctx context.Context, tc *TurnContext, userInput, assist
 			Content:   assistantOutput,
 			MessageID: assistantMsgID,
 			CreatedAt: time.Now(),
-		}, maxTurns, ttl); err != nil {
+		}, ttl); err != nil {
 			err = fmt.Errorf("agent v3 append assistant turn: %w", err)
 			if finishSpan != nil {
 				finishSpan(err, nil)
@@ -705,6 +751,57 @@ func agentV3NamespaceFromScope(scope orm.AgentV3Scope) string {
 
 func buildAgentV3PromptCacheKey(scope orm.AgentV3Scope, model string, version int64) string {
 	return fmt.Sprintf("csust:%s:%d:%s:v%d", scope.Bot, scope.ChatID, model, version)
+}
+
+func resolveAgentV3PrefixCache(
+	ctx context.Context,
+	cfg *config.AgentV3Config,
+	scope orm.AgentV3Scope,
+	agentName, modelName, prefixHash, soulHash, toolDefsHash string,
+) (int64, string, bool, error) {
+	if !cfg.ContextCache.Enable {
+		return 1, buildAgentV3PromptCacheKey(scope, modelName, 1), false, nil
+	}
+	current, err := orm.AgentV3GetPrefixCurrent(ctx, scope, agentName, modelName)
+	if err != nil {
+		return 0, "", false, fmt.Errorf("agent v3 prefix current: %w", err)
+	}
+	prefixVersion := int64(1)
+	promptCacheKey := ""
+	cacheHit := false
+	if current != nil && current.Hash == prefixHash {
+		prefixVersion = current.Version
+		promptCacheKey = current.PromptCacheKey
+		cacheHit = true
+	} else if current != nil {
+		prefixVersion = current.Version + 1
+	}
+	if promptCacheKey == "" {
+		promptCacheKey = buildAgentV3PromptCacheKey(scope, modelName, prefixVersion)
+	}
+	if cacheHit && current.PromptCacheKey != "" && current.ToolDefsHash == toolDefsHash && current.SoulHash == soulHash {
+		touched, err := orm.AgentV3TouchPrefixCache(ctx, scope, agentName, modelName, cfg.ContextCacheTTL())
+		if err != nil {
+			return 0, "", false, fmt.Errorf("agent v3 prefix touch: %w", err)
+		}
+		if touched {
+			return prefixVersion, promptCacheKey, true, nil
+		}
+	}
+	rec := orm.AgentV3PrefixRecord{
+		Agent:          agentName,
+		Model:          modelName,
+		Version:        prefixVersion,
+		Hash:           prefixHash,
+		SoulHash:       soulHash,
+		ToolDefsHash:   toolDefsHash,
+		PromptCacheKey: promptCacheKey,
+		UpdatedAt:      time.Now(),
+	}
+	if err := orm.AgentV3SetPrefix(ctx, scope, rec, cfg.ContextCacheTTL()); err != nil {
+		return 0, "", false, fmt.Errorf("agent v3 prefix set: %w", err)
+	}
+	return prefixVersion, promptCacheKey, cacheHit, nil
 }
 
 func rebuildAgentV3Summary(ctx context.Context, tc *TurnContext) error {

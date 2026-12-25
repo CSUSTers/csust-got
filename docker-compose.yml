@@ -7,23 +7,25 @@ x-common: &common
 services:
 
   bot:
-    image: csust/csust-got:latest
+    image: ghcr.io/csusters/csust-got:latest
     container_name: bot
     <<: *common
-    restart: always
+    stop_grace_period: 75s
     depends_on:
       - redis
       - agent-runtime
     volumes:
       - ./config.yaml:/app/config.yaml
       - ./logs:/app/logs
+      # Optional: custom soul file and Bot-local skills. Create the host directories, uncomment,
+      # then set agent_v3.soul_path / agent_v3.skills.root in config.yaml.
+      # - ./prompts:/app/prompts:ro
+      # - ./bot-skills:/app/skills:ro
       - type: bind
         source: ./agent-sessions
         target: /app/data/agent-sessions
         bind:
           create_host_path: false
-    ports:
-      - "7777:7777"
     environment:
       - AGENT_RUNTIME_TOKEN=${AGENT_RUNTIME_TOKEN:?AGENT_RUNTIME_TOKEN must be set and non-empty}
       - TZ=${BOT_TZ:-Asia/Shanghai}
@@ -33,10 +35,8 @@ services:
       - bot-egress
 
   agent-runtime:
-    build:
-      context: .
-      dockerfile: agent-runtime/Dockerfile
-      target: runtime
+    # Keep the tag equal to the one of the Broker and to ./deploy/agent-runtime-seccomp.json.
+    image: ghcr.io/csusters/agent-runtime:v0.3.0
     container_name: agent-runtime
     init: true
     <<: *common
@@ -51,6 +51,9 @@ services:
       - ALL
     security_opt:
       - no-new-privileges:true
+      - seccomp:./deploy/agent-runtime-seccomp.json
+      # The sandbox mounts a new /proc, which the kernel refuses while parts of the outer one are masked.
+      - systempaths=unconfined
     ulimits:
       nofile:
         soft: 256
@@ -65,9 +68,16 @@ services:
       - AGENT_RUNTIME_LOG_FS_MAX_BYTES=${AGENT_RUNTIME_LOG_FS_MAX_BYTES:?Runtime log filesystem byte ceiling is required}
       - AGENT_RUNTIME_SKILLS_ROOT=/runtime/skills
       - AGENT_RUNTIME_TRACE_JSONL=/runtime/logs/runtime-traces.jsonl
-      - AGENT_RUNTIME_BASH_SANDBOX=proot
+      - AGENT_RUNTIME_TRACE_MAX_BYTES=10485760
+      # Leave unset to use the JSON file or the Runtime's defaults: namespace, without a fallback to proot.
+      - AGENT_RUNTIME_BASH_SANDBOX
+      - AGENT_RUNTIME_BASH_LANDLOCK
+      # Optional: mount ./config.json:/runtime/config.json:ro under volumes.
+      - AGENT_RUNTIME_CONFIG_FILE
       - AGENT_RUNTIME_CGROUP_AGGREGATE_ROOT=/sys/fs/cgroup/${AGENT_RUNTIME_CGROUP_PARENT}
       - AGENT_RUNTIME_CGROUP_ROOT=/sys/fs/cgroup/${AGENT_RUNTIME_CGROUP_PARENT}/commands
+      # Three commands fit into the limits above. One chat must not take all of them.
+      - AGENT_RUNTIME_MAX_COMMANDS_PER_NAMESPACE=2
       - AGENT_RUNTIME_COMMAND_TIMEOUT_SECS=120
       - AGENT_RUNTIME_COMMAND_PIDS_MAX=64
       - AGENT_RUNTIME_COMMAND_MEMORY_MAX_BYTES=268435456

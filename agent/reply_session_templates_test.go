@@ -54,14 +54,14 @@ func TestCompileAgentReplySessionTemplateValidationPrecedesModel(t *testing.T) {
 		Name:           "session",
 		ContextMode:    "reply_chain",
 		PromptTemplate: config.JoinableString("{{.Input}}"),
-	}, nil, nil)
+	}, nil)
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "session")
 	assert.Contains(t, err.Error(), "reply_chain")
 	assert.NotContains(t, err.Error(), "model config is nil")
 }
 
-func TestCompileAgentSoulOverridesForbiddenReplySystemTemplate(t *testing.T) {
+func TestCompileAgentValidatesReplySystemTemplateEvenWithSoulPath(t *testing.T) {
 	old := config.BotConfig
 	t.Cleanup(func() { config.BotConfig = old })
 
@@ -69,16 +69,16 @@ func TestCompileAgentSoulOverridesForbiddenReplySystemTemplate(t *testing.T) {
 	require.NoError(t, os.WriteFile(soulPath, []byte("static soul"), 0o600))
 	config.BotConfig = &config.Config{AgentV3: &config.AgentV3Config{SoulPath: soulPath}}
 
-	cc, err := CompileAgent(t.Context(), &config.AgentConfig{
+	_, err := CompileAgent(t.Context(), &config.AgentConfig{
 		Name:           "session",
 		ContextMode:    "reply_chain",
 		SystemPrompt:   config.JoinableString("{{.Input}}"),
 		Model:          &config.Model{BaseUrl: "http://model.invalid/v1", ApiKey: "test", Model: "fixture"},
 		Agent:          &config.AgentOptions{Enable: true},
 		PromptTemplate: config.JoinableString("date={{.CurrentDateCN}}"),
-	}, nil, nil)
-	require.NoError(t, err)
-	require.NotNil(t, cc)
+	}, nil)
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "reply_chain")
 }
 
 func TestRenderAgentV3SoulReplySessionRendersMetadata(t *testing.T) {

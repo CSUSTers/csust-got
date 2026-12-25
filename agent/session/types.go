@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"sync"
 	"time"
 
 	"github.com/cloudwego/eino/schema"
@@ -34,6 +35,34 @@ var (
 	// ErrStale reports that no delivered message still maps to the redirect source node.
 	ErrStale = errors.New("session redirect source is no longer mapped")
 )
+
+// IsPureError reports whether err is non-nil and every leaf in its unwrap tree matches target.
+func IsPureError(err, target error) bool {
+	if err == nil {
+		return false
+	}
+	if joined, ok := err.(interface{ Unwrap() []error }); ok {
+		causes := joined.Unwrap()
+		if len(causes) == 0 {
+			return false
+		}
+		for _, cause := range causes {
+			if !IsPureError(cause, target) {
+				return false
+			}
+		}
+		return true
+	}
+	if cause := errors.Unwrap(err); cause != nil {
+		return IsPureError(cause, target)
+	}
+	return errors.Is(err, target)
+}
+
+// MaintenanceInspector optionally reports whether a scope has pending or deleting maintenance work.
+type MaintenanceInspector interface {
+	HasMaintenanceWork(context.Context, Scope) (pending, deleting bool, err error)
+}
 
 // Scope isolates storage by deployment, bot, platform, and chat.
 type Scope struct {
@@ -105,6 +134,27 @@ func NewID() (string, error) {
 		return "", err
 	}
 	return hex.EncodeToString(b[:]), nil
+}
+
+var (
+	modelSessionMu    sync.Mutex
+	modelSessionStamp int64
+)
+
+// NewModelSessionID uses OpenCode's descending millisecond/sequence prefix and random base62 suffix.
+func NewModelSessionID() string {
+	modelSessionMu.Lock()
+	stamp := max(time.Now().UnixMilli()<<12, modelSessionStamp) + 1
+	modelSessionStamp = stamp
+	modelSessionMu.Unlock()
+
+	const alphabet = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz"
+	var suffix [14]byte
+	_, _ = rand.Read(suffix[:])
+	for i, b := range suffix {
+		suffix[i] = alphabet[int(b)%len(alphabet)]
+	}
+	return fmt.Sprintf("ses_%012x%s", ^stamp&0xffffffffffff, suffix[:])
 }
 
 func hexID(s string) bool {
@@ -201,17 +251,20 @@ type Intent struct {
 
 // Reservation requests a new root or a child under a pinned loaded parent.
 type Reservation struct {
-	Scope  Scope
-	Agent  string
-	RunID  string
-	Parent *NodeRef
-	Lease  *Lease
+	Scope     Scope
+	Agent     string
+	RunID     string
+	SessionID string
+	Parent    *NodeRef
+	Lease     *Lease
 }
 
 // Pinned contains root-to-selected ancestor metadata protected by a lease.
 type Pinned struct {
 	Nodes []Node
 	Lease Lease
+	// SessionID is known even if the context of the conversation was rejected.
+	SessionID string
 }
 
 // Deletion is the frozen manifest of an irreversibly deleting DAG.
@@ -229,7 +282,8 @@ type Repository interface {
 	// Chain returns root-to-node metadata of an active DAG without pinning or refreshing activity.
 	Chain(context.Context, Scope, NodeRef) ([]Node, error)
 	RejectContext(context.Context, Scope, NodeRef, string) error
-	ConfirmLoaded(context.Context, Scope, Lease, time.Duration) error
+	// ConfirmLoaded records activity and returns the model session ID of the accepted conversation.
+	ConfirmLoaded(context.Context, Scope, Lease, time.Duration) (string, error)
 	Renew(context.Context, Scope, Lease, time.Duration) error
 	Release(context.Context, Scope, Lease) error
 	Reserve(context.Context, Reservation, time.Duration) (Intent, error)
@@ -256,12 +310,13 @@ type Repository interface {
 
 // CommitRequest combines a complete capture, delivery proof, and optional loaded parent.
 type CommitRequest struct {
-	Scope   Scope
-	Agent   string
-	RunID   string
-	Parent  *LoadedParent
-	Capture TurnCapture
-	Receipt DeliveryReceipt
+	Scope     Scope
+	Agent     string
+	RunID     string
+	SessionID string
+	Parent    *LoadedParent
+	Capture   TurnCapture
+	Receipt   DeliveryReceipt
 }
 
 // LoadCandidate borrows complete validated replay, but provides no Commit parent proof.
@@ -282,6 +337,7 @@ func (c *LoadCandidate) ContainsReplyMessageID(id int) bool {
 
 // LoadResult provides complete replay and its opaque, renewable parent proof.
 type LoadResult struct {
-	Messages []*schema.Message
-	Parent   *LoadedParent
+	Messages  []*schema.Message
+	Parent    *LoadedParent
+	SessionID string // Also set if the history of a known conversation could not be loaded.
 }

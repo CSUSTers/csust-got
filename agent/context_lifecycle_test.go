@@ -26,7 +26,7 @@ func TestContextUsesDeliveredFinalInsteadOfLivePlaceholder(t *testing.T) {
 	reader, writer := schema.Pipe[*schema.Message](1)
 	writer.Send(schema.AssistantMessage("reliable final", nil), nil)
 	writer.Close()
-	result, err := streamToTelegramWithDelivery(t.Context(), d.bot.NewContext(tb.Update{Message: user}), reader, &config.AgentOutputConfig{}, nil, false)
+	result, err := streamToTelegramWithDelivery(t.Context(), d.bot.NewContext(tb.Update{Message: user}), reader, &config.AgentOutputConfig{}, nil)
 	require.NoError(t, err)
 	require.NotNil(t, result.sent)
 	result.sent.Text = result.response
@@ -51,9 +51,16 @@ func TestContextUsesDeliveredFinalInsteadOfLivePlaceholder(t *testing.T) {
 	require.NotNil(t, answer)
 	require.Equal(t, "reliable final", answer.Text)
 	require.Contains(t, contextMessageIDs(contextMessages), 9)
-	full := loadFullContextMessages(current, []*ContextMessage{answer})
-	require.Len(t, full, 1)
-	require.Equal(t, "reliable final", full[0].Text)
+	history, err := LoadHistory(t.Context(), d.bot, current, 10)
+	require.NoError(t, err)
+	var answerFull *tb.Message
+	for _, msg := range history.FullMessages {
+		if msg != nil && msg.ID == stale.ID {
+			answerFull = msg
+		}
+	}
+	require.NotNil(t, answerFull)
+	require.Equal(t, "reliable final", answerFull.Text)
 	require.Equal(t, "...", current.ReplyTo.Text)
 }
 
@@ -65,7 +72,7 @@ func TestContextSkipsSuccessfullySentProcessAndKeepsAncestors(t *testing.T) {
 	reader, writer := schema.Pipe[*schema.Message](1)
 	writer.Send(nil, assert.AnError)
 	writer.Close()
-	result, err := streamToTelegramWithDelivery(t.Context(), d.bot.NewContext(tb.Update{Message: user}), reader, &config.AgentOutputConfig{}, nil, false)
+	result, err := streamToTelegramWithDelivery(t.Context(), d.bot.NewContext(tb.Update{Message: user}), reader, &config.AgentOutputConfig{}, nil)
 	require.Error(t, err)
 	require.NotNil(t, result.sent)
 	process := *result.sent
@@ -124,8 +131,16 @@ func TestContextLifecycleSurvivesActiveStreamAndRestart(t *testing.T) {
 			require.Equal(t, !final, excluded)
 			if final {
 				require.Equal(t, "persisted final", resolved.Text)
-				full := loadFullContextMessages(current, []*ContextMessage{{ID: process.ID}})
-				require.Equal(t, "persisted final", full[0].Text)
+				history, err := LoadHistory(t.Context(), d.bot, current, 10)
+				require.NoError(t, err)
+				var found *tb.Message
+				for _, msg := range history.FullMessages {
+					if msg != nil && msg.ID == process.ID {
+						found = msg
+					}
+				}
+				require.NotNil(t, found)
+				require.Equal(t, "persisted final", found.Text)
 			}
 			loaded, err := loadReplySession(t.Context(), current, 10)
 			require.NoError(t, err)
@@ -211,7 +226,10 @@ func TestSaveResponseCacheFailuresDoNotResendOrExposeOldProcess(t *testing.T) {
 			stale := *process
 			stale.Text = "outdated progress"
 			stale.ReplyTo = parent
-			result, err := nonStreamResponseWithDelivery(t.Context(), d.bot, d.bot.NewContext(tb.Update{Message: parent}), "accepted final", "", &config.AgentOutputConfig{}, process, false, false)
+			reader, writer := schema.Pipe[*schema.Message](1)
+			writer.Send(schema.AssistantMessage("accepted final", nil), nil)
+			writer.Close()
+			result, err := streamToTelegramWithDelivery(t.Context(), d.bot.NewContext(tb.Update{Message: parent}), reader, &config.AgentOutputConfig{}, process)
 			require.NoError(t, err)
 			require.NotNil(t, result.sent)
 			result.sent.Text = result.response

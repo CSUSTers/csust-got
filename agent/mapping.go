@@ -1,8 +1,10 @@
 package agentv3
 
 import (
-	"csust-got/config"
+	"cmp"
+	"csust-got/entities"
 	"fmt"
+	"strconv"
 	"strings"
 	"time"
 
@@ -18,7 +20,7 @@ func buildPromptData(tc *TurnContext, contextMsgs []*ContextMessage) PromptData 
 	pd := PromptData{
 		DateTime:        now.Format("2006-01-02 15:04:05"),
 		CurrentDateCN:   now.Format("2006年01月02日"),
-		Input:           extractInput(tc.Message, tc.Trigger),
+		Input:           extractInput(tc.Message),
 		ContextMessages: contextMsgs,
 		ContextText:     FormatContextMessages(contextMsgs),
 		ContextXml:      FormatContextMessagesWithXml(contextMsgs),
@@ -61,28 +63,14 @@ func beijingNow() time.Time {
 	return time.Now().In(loc)
 }
 
-// extractInput gets the user's text input from the Telegram message.
-// When a trigger with a command is provided, it uses msg.Payload directly
-// (which telebot already parses as the argument after the command).
-func extractInput(msg *tb.Message, trigger ...*config.AgentTrigger) string {
-	text := msg.Text
-	if text == "" {
-		text = msg.Caption
+// extractInput gets the user's text input from the Telegram message without the command at its beginning.
+// The Payload of telebot is not used because it ends at the first line break.
+func extractInput(msg *tb.Message) string {
+	text := strings.TrimSpace(cmp.Or(msg.Text, msg.Caption))
+	if _, rest, err := entities.CommandFromText(text, 0); err == nil {
+		return rest
 	}
-	// If a command trigger is provided, use Payload (telebot's parsed argument)
-	if len(trigger) > 0 && trigger[0] != nil && trigger[0].Command != "" {
-		return strings.TrimSpace(msg.Payload)
-	}
-	// Strip command prefix if present (regex trigger fallback)
-	if strings.HasPrefix(text, "/") {
-		parts := strings.SplitN(text, " ", 2)
-		if len(parts) > 1 {
-			text = parts[1]
-		} else {
-			text = ""
-		}
-	}
-	return strings.TrimSpace(text)
+	return text
 }
 
 // contextToSchemaMessages converts ContextMessage slice to eino schema.Message slice.
@@ -115,36 +103,63 @@ func contextToSchemaMessages(msgs []*ContextMessage, tc *TurnContext) []*schema.
 	return result
 }
 
+type subAgentImageInput struct {
+	Label   string
+	DataURI string
+}
+
 // BuildMessagesForSubAgent creates a minimal message set for a subagent invocation.
 // Used when the subagent needs to process specific content (e.g., image analysis).
 func BuildMessagesForSubAgent(systemPrompt, userInput string, imageData string, base64Raw bool) []*schema.Message {
+	if imageData == "" {
+		return BuildMessagesForSubAgentWithImages(systemPrompt, userInput, nil, base64Raw)
+	}
+	return BuildMessagesForSubAgentWithImages(systemPrompt, userInput, []subAgentImageInput{{DataURI: imageData}}, base64Raw)
+}
+
+// BuildMessagesForSubAgentWithImages builds a single-turn user message carrying zero or more images.
+func BuildMessagesForSubAgentWithImages(systemPrompt, userInput string, images []subAgentImageInput, base64Raw bool) []*schema.Message {
 	var messages []*schema.Message
 
 	if systemPrompt != "" {
 		messages = append(messages, schema.SystemMessage(systemPrompt))
 	}
 
-	if imageData != "" {
-		urlStr := imageData
+	parts := make([]schema.MessageInputPart, 0, 1+len(images)*2)
+	for i, img := range images {
+		if img.DataURI == "" {
+			continue
+		}
+		if len(parts) == 0 {
+			parts = append(parts, schema.MessageInputPart{
+				Type: schema.ChatMessagePartTypeText,
+				Text: userInput,
+			})
+		}
+		if label := strings.TrimSpace(img.Label); label != "" {
+			parts = append(parts, schema.MessageInputPart{
+				Type: schema.ChatMessagePartTypeText,
+				Text: "[Image " + strconv.Itoa(i+1) + ": " + label + "]",
+			})
+		}
+		urlStr := img.DataURI
 		if base64Raw {
 			urlStr = stripDataURIPrefix(urlStr)
 		}
-		messages = append(messages, &schema.Message{
-			Role: schema.User,
-			UserInputMultiContent: []schema.MessageInputPart{
-				{
-					Type: schema.ChatMessagePartTypeText,
-					Text: userInput,
-				},
-				{
-					Type: schema.ChatMessagePartTypeImageURL,
-					Image: &schema.MessageInputImage{
-						MessagePartCommon: schema.MessagePartCommon{
-							URL: &urlStr,
-						},
-					},
+		parts = append(parts, schema.MessageInputPart{
+			Type: schema.ChatMessagePartTypeImageURL,
+			Image: &schema.MessageInputImage{
+				MessagePartCommon: schema.MessagePartCommon{
+					URL: &urlStr,
 				},
 			},
+		})
+	}
+
+	if len(parts) > 0 {
+		messages = append(messages, &schema.Message{
+			Role:                  schema.User,
+			UserInputMultiContent: parts,
 		})
 	} else {
 		messages = append(messages, schema.UserMessage(userInput))

@@ -42,12 +42,12 @@ func computeSas(idx int) int {
 }
 
 func reburnHelper(chatID, prayer int64) (bool, []*mcSascrfice, error) {
-	// check bot dead or not
-	souls, err := orm.GetMcDead(chatID)
+	souls, err := orm.PopMcDeadSouls(chatID)
 	if err != nil {
 		log.Error("reburn get souls failed", zap.Int64("chat", chatID), zap.Error(err))
 		return false, nil, err
-	} else if len(souls) == 0 {
+	}
+	if len(souls) == 0 {
 		return false, nil, nil
 	}
 
@@ -103,11 +103,6 @@ func reburnHelper(chatID, prayer int64) (bool, []*mcSascrfice, error) {
 			sascrfice.Odds = config.BotConfig.McConfig.Odds
 		}
 		_ = orm.ClearPrayer(sascrfice.ChatID, sascrfice.UserID)
-	}
-
-	err = orm.ClearMcDead(chatID)
-	if err != nil {
-		log.Error("reburn clear dead failed", zap.Int64("chat", chatID), zap.Error(err))
 	}
 
 	// set current reburn prayer in orm

@@ -14,7 +14,9 @@ import (
 	"csust-got/config"
 
 	"github.com/cloudwego/eino/components/tool"
+	"github.com/cloudwego/eino/schema"
 	"github.com/stretchr/testify/require"
+	tb "gopkg.in/telebot.v3"
 )
 
 func TestCapSubAgentResult(t *testing.T) {
@@ -38,7 +40,7 @@ func TestCapSubAgentResult(t *testing.T) {
 }
 
 func TestSubAgentSkillNameValidationAgreesWithRuntime(t *testing.T) {
-	names := []string{"exa-search", "Web_Search", " rich-message ", "searxng", "../disk", "Bad Name", "", "-lead", "a/b", "好", strings.Repeat("a", 64), strings.Repeat("a", 65)}
+	names := []string{"exa-search", "Web_Search", " submit ", "searxng", "../disk", "Bad Name", "", "-lead", "a/b", "好", strings.Repeat("a", 64), strings.Repeat("a", 65)}
 	for _, name := range names {
 		_, runtimeErr := parseAgentV3CanonicalSkillName(name)
 		cfgErr := (&config.SubAgentConfig{Name: "r", Skills: []string{name}}).ValidateSkills()
@@ -47,8 +49,10 @@ func TestSubAgentSkillNameValidationAgreesWithRuntime(t *testing.T) {
 }
 
 type fakeOpenAIRequest struct {
-	Stream   bool `json:"stream"`
-	Messages []struct {
+	Model          string `json:"model"`
+	PromptCacheKey string `json:"prompt_cache_key"`
+	Stream         bool   `json:"stream"`
+	Messages       []struct {
 		Role    string `json:"role"`
 		Content any    `json:"content"`
 	} `json:"messages"`
@@ -114,7 +118,7 @@ func TestSubAgentRuntimeToolsAndFilteredSkills(t *testing.T) {
 		calls := []any{}
 		for i, call := range []struct{ name, args string }{
 			{"load_skill", `{"name":"searxng"}`},
-			{"load_skill", `{"name":"rich-message"}`},
+			{"load_skill", `{"name":"submit","args":"answer"}`},
 			{"read", `{"path":"/workspace/notes.txt"}`},
 		} {
 			calls = append(calls, map[string]any{"index": i, "id": fmt.Sprintf("call-%d", i), "type": "function", "function": map[string]any{"name": call.name, "arguments": call.args}})
@@ -125,7 +129,7 @@ func TestSubAgentRuntimeToolsAndFilteredSkills(t *testing.T) {
 
 	catalog, _, err := mergeAgentV3SkillSnapshots(testSkillSnapshot(agentV3SkillSourceBotLocal, []agentV3SkillDescriptor{
 		{Name: "searxng", Description: "Search the web.", Content: "# searxng\nSearch the web.\n\nSEARXNG_SKILL_BODY\n", VirtualPath: "/skills/searxng/SKILL.md"},
-		{Name: "rich-message", Description: "Rich output.", Content: "# rich-message\nRich output.\n\nRICH_SKILL_BODY\n", VirtualPath: "/skills/rich-message/SKILL.md"},
+		{Name: "submit", Description: "Hand in the answer.", Content: "# submit\nHand in the answer.\n\nSUBMIT_SKILL_BODY\n", VirtualPath: "/skills/submit/SKILL.md"},
 	}))
 	require.NoError(t, err)
 	tc := &TurnContext{
@@ -145,7 +149,7 @@ func TestSubAgentRuntimeToolsAndFilteredSkills(t *testing.T) {
 		Runtime:        true,
 		Skills:         []string{"searxng"},
 		MaxResultChars: 300,
-	}, nil)
+	})
 	require.NoError(t, err)
 
 	out, err := sub.(tool.InvokableTool).InvokableRun(ctx, `{"request":"research this"}`)
@@ -160,10 +164,10 @@ func TestSubAgentRuntimeToolsAndFilteredSkills(t *testing.T) {
 	require.Contains(t, joined, `<loaded_skill name="searxng"`)
 	require.Contains(t, joined, "SEARXNG_SKILL_BODY")
 	require.Contains(t, joined, "[Skill Error] requested skill is not available.")
-	require.NotContains(t, joined, "RICH_SKILL_BODY")
+	require.NotContains(t, joined, "SUBMIT_SKILL_BODY")
 	require.Contains(t, joined, "NOTES_CONTENT /workspace/notes.txt")
-	require.False(t, tc.hasLoadedSkill("searxng"), "subagent activation must stay private")
-	require.False(t, tc.hasLoadedSkill("rich-message"))
+	require.False(t, tc.skills.loaded("searxng"), "subagent activation must stay private")
+	require.False(t, tc.skills.loaded("submit"))
 
 	require.Less(t, len(out), 400)
 	require.Contains(t, out, "[subagent result truncated: ")
@@ -175,17 +179,109 @@ func TestBuildSubAgentToolRejectsNonCanonicalSkill(t *testing.T) {
 	model := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusInternalServerError) }))
 	t.Cleanup(model.Close)
 	_, err := buildSubAgentTool(t.Context(), &config.SubAgentConfig{
-		Name:   "bad",
+		Name: "bad", Description: "invalid skill",
 		Model:  &config.Model{Name: "fixture", Model: "fixture", BaseUrl: model.URL, ApiKey: "fixture"},
 		Skills: []string{"../disk"},
-	}, nil)
+	})
 	require.ErrorIs(t, err, errAgentV3InvalidSkillName)
 }
 
-func TestBuildConfiguredAgentToolsSkipsNullSubAgent(t *testing.T) {
-	require.NotPanics(t, func() {
-		got, err := buildConfiguredAgentTools(t.Context(), "v3", &config.AgentOptions{SubAgents: []*config.SubAgentConfig{nil}}, nil)
-		require.NoError(t, err)
-		require.Empty(t, got)
-	})
+func TestSubAgentRejectsEmptyRequestBeforeCallingModel(t *testing.T) {
+	mdl := &scriptedToolModel{}
+	child := newSessionCaptureAgent(t, mdl, nil, 2)
+	delegate := &subAgentTool{agent: child, description: "Research a topic"}
+	for _, args := range []string{`{}`, `{"request":"  "}`, `{"query":"wrong key"}`} {
+		_, err := delegate.InvokableRun(t.Context(), args)
+		require.ErrorIs(t, err, errSubAgentRequest)
+	}
+	require.Empty(t, mdl.capturedInputs())
+}
+
+func TestSubAgentFailureIsolation(t *testing.T) {
+	old := config.BotConfig
+	config.BotConfig = config.NewBotConfig()
+	t.Cleanup(func() { config.BotConfig = old })
+	config.BotConfig.AgentV3.Cron.RunnerAgent = "cron-runner"
+	config.BotConfig.AgentV3.Observability = config.AgentV3ObservabilityConfig{Enable: true, CaptureContent: "preview", PreviewChars: 512}
+	var mu sync.Mutex
+	var requests []fakeOpenAIRequest
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.HasSuffix(r.URL.Path, "/getFile") {
+			panic(http.ErrAbortHandler)
+		}
+		var body fakeOpenAIRequest
+		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+			t.Error(err)
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		mu.Lock()
+		defer mu.Unlock()
+		requests = append(requests, body)
+		switch len(requests) {
+		case 1:
+			writeFakeOpenAIResponse(w, body.Stream, map[string]any{"role": "assistant", "tool_calls": []any{
+				map[string]any{"index": 0, "id": "delegate", "type": "function", "function": map[string]any{"name": "child", "arguments": `{"request":"inspect image"}`}},
+			}}, "tool_calls")
+		case 2:
+			writeFakeOpenAIResponse(w, body.Stream, map[string]any{"role": "assistant", "tool_calls": []any{
+				map[string]any{"index": 0, "id": "progress", "type": "function", "function": map[string]any{"name": "update_progress", "arguments": `{"step":"private-progress"}`}},
+				map[string]any{"index": 1, "id": "file", "type": "function", "function": map[string]any{"name": "get_image", "arguments": `{"file_id":"private-image"}`}},
+			}}, "tool_calls")
+		case 3:
+			w.WriteHeader(http.StatusBadRequest)
+			_, _ = w.Write([]byte(`{"error":{"message":"private-provider-diagnostic","type":"invalid_request_error"}}`))
+		default:
+			writeFakeOpenAIResponse(w, body.Stream, map[string]any{"role": "assistant", "content": "Image unavailable."}, "stop")
+		}
+	}))
+	t.Cleanup(server.Close)
+
+	child := &config.SubAgentConfig{
+		Name: "child", Description: "Inspect images", Model: &config.Model{Model: "child", BaseUrl: server.URL},
+		Tools: []string{"get_image", "update_progress"}, MaxResultChars: 16,
+	}
+	cfg := &config.AgentConfig{
+		Name: "parent", Model: &config.Model{Model: "parent", BaseUrl: server.URL},
+		Agent:  &config.AgentOptions{Enable: true, SubAgents: []*config.SubAgentConfig{nil, {Name: "missing_desc", Model: child.Model}, child}},
+		Format: config.AgentOutputConfig{ProgressSummary: &config.ProgressSummaryConfig{Enable: true}},
+	}
+	parent, err := buildMainAgent(t.Context(), cfg, agentV3SkillCatalog{}, nil)
+	require.NoError(t, err)
+	trace := NewAgentV3Trace("isolation", -100, 1)
+	tc := &TurnContext{
+		Config: cfg, Bot: &tb.Bot{URL: server.URL, Token: "fixture-token"},
+		progressSteps: []progressStep{{Title: "parent step"}},
+		V3:            &AgentV3TurnState{Trace: trace, PromptCacheKey: "parent-key"},
+	}
+	result, err := parent.Generate(WithTurnContext(t.Context(), tc), []*schema.Message{schema.UserMessage("What is in the picture?")})
+	require.NoError(t, err)
+	require.Equal(t, "Image unavailable.", result.Content)
+	require.Equal(t, []progressStep{{Title: "parent step"}}, tc.progressSteps)
+	require.Empty(t, trace.Error)
+	mu.Lock()
+	defer mu.Unlock()
+	require.Len(t, requests, 4)
+	for _, req := range requests {
+		if req.Model == "child" {
+			require.Empty(t, req.PromptCacheKey)
+		} else {
+			require.Equal(t, tc.V3.PromptCacheKey, req.PromptCacheKey)
+		}
+	}
+	require.Equal(t, "child", requests[2].Model)
+	last := requests[3].Messages
+	require.Equal(t, "tool", last[len(last)-1].Role)
+	require.LessOrEqual(t, len([]rune(last[len(last)-1].Content.(string))), child.MaxResultChars)
+	payload, err := json.Marshal(requests)
+	require.NoError(t, err)
+	require.NotContains(t, string(payload), "fixture-token")
+	require.NotContains(t, string(payload), "private-provider-diagnostic")
+	data, err := json.Marshal(trace)
+	require.NoError(t, err)
+	for _, secret := range []string{"fixture-token", "private-progress", "private-image", "private-provider-diagnostic"} {
+		require.NotContains(t, string(data), secret)
+	}
+	require.Contains(t, string(data), "HTTP 400")
+	require.Contains(t, string(data), "network request failed")
 }

@@ -9,6 +9,8 @@ import (
 	"sync/atomic"
 	"testing"
 
+	"csust-got/config"
+
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -66,6 +68,64 @@ func TestAgentV3BashEnvLayersAreTurnLocalAndOrdered(t *testing.T) {
 	assert.NotContains(t, string(requests[0]["skill_env"]), "virtual_path")
 }
 
+func TestRemoteRuntimeStatusParsesAllFields(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		assert.Equal(t, "/v1/status", r.URL.Path)
+		_, _ = w.Write([]byte(`{"runtime_env":true,"bash_env_version":1,"ok":true,"version":"v1","workspace_root":"/workspace","skills_root":"/skills","bash_sandbox":"proot","bash_ready":true,"fetch_enabled":true,"fetch_ready":false,"supervisor_dumpable":false,"policy_version":"policy-v1","readiness_error":"fetch broker unavailable",
+			"bash_sandbox_configured":"auto","bash_sandbox_landlock_policy":"auto","bash_sandbox_fallback_reason":"namespace denied",
+			"bash_sandbox_landlock_abi":6,"bash_sandbox_landlock_error":"not supported","bash_sandbox_ptrace_blocked":true}`))
+	}))
+	defer srv.Close()
+
+	status, err := (&RemoteRuntimeClient{Endpoint: srv.URL, HTTPClient: srv.Client()}).Status(t.Context())
+	require.NoError(t, err)
+	assert.True(t, status.RuntimeEnv)
+	assert.Equal(t, 1, status.BashEnvVersion)
+	assert.True(t, status.OK)
+	assert.Equal(t, "v1", status.Version)
+	assert.Equal(t, "/workspace", status.WorkspaceRoot)
+	assert.Equal(t, "/skills", status.SkillsRoot)
+	assert.Equal(t, "proot", status.BashSandbox)
+	assert.Equal(t, "auto", status.BashSandboxConfigured)
+	assert.Equal(t, "auto", status.BashSandboxLandlockPolicy)
+	assert.Equal(t, "namespace denied", status.BashSandboxFallbackReason)
+	assert.Equal(t, uint32(6), status.BashSandboxLandlockABI)
+	assert.Equal(t, "not supported", status.BashSandboxLandlockError)
+	assert.True(t, status.BashSandboxPtraceBlocked)
+	assert.True(t, status.BashReady)
+	assert.True(t, status.FetchEnabled)
+	assert.False(t, status.FetchReady)
+	assert.False(t, status.SupervisorDumpable)
+	assert.Equal(t, "policy-v1", status.PolicyVersion)
+	assert.Equal(t, "fetch broker unavailable", status.ReadinessError)
+}
+
+func TestRemoteRuntimeRequiredBashSandbox(t *testing.T) {
+	var bashCalls atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/v1/status" {
+			sandbox := "namespace"
+			if bashCalls.Load() != 0 {
+				sandbox = "proot"
+			}
+			_, _ = w.Write([]byte(`{"ok":true,"runtime_env":true,"bash_env_version":1,"bash_sandbox":"` + sandbox + `","bash_sandbox_fallback_reason":"private-detail"}`))
+			return
+		}
+		bashCalls.Add(1)
+		_, _ = w.Write([]byte(`{"exit_code":0,"bash_env_version":1}`))
+	}))
+	defer srv.Close()
+	client := NewRemoteRuntimeClient(&config.AgentV3RuntimeConfig{Endpoint: srv.URL, RequiredBashSandbox: "namespace"}, 0, 0)
+	_, err := client.Bash(t.Context(), runtimeBashRequest{Command: "true", BashEnvVersion: 1})
+	require.NoError(t, err)
+	for _, version := range []int{0, 1} {
+		_, err = client.Bash(t.Context(), runtimeBashRequest{Command: "true", BashEnvVersion: version})
+		require.ErrorContains(t, err, "namespace")
+		assert.NotContains(t, err.Error(), "private-detail")
+	}
+	assert.Equal(t, int32(1), bashCalls.Load())
+}
+
 func mustSnapshot(t *testing.T, d agentV3SkillDescriptor) agentV3SkillSnapshot {
 	t.Helper()
 	snapshot, err := newAgentV3SkillSnapshot(d.Source, []agentV3SkillDescriptor{d})
@@ -87,6 +147,8 @@ func TestAgentV3BashEnvCapabilityAndErrorRedaction(t *testing.T) {
 		{"wrong status version", `{"ok":true,"runtime_env":true,"bash_env_version":2}`, 200, `{"stdout":"ignored"}`, false, "does not support"},
 		{"missing response version", `{"ok":true,"runtime_env":true,"bash_env_version":1}`, 200, `{"stdout":"ok"}`, true, "does not support"},
 		{"bad status body", `{"ok":true,"runtime_env":true,"bash_env_version":1}`, 400, secret, true, "request failed"},
+		{"error code", `{"ok":true,"runtime_env":true,"bash_env_version":1}`, 429, `{"code":"too_many_commands","retryable":true,"error":"` + secret + `"}`, true, "HTTP 429, code too_many_commands, retryable true"},
+		{"invalid error code", `{"ok":true,"runtime_env":true,"bash_env_version":1}`, 400, `{"code":"Not a code: ` + secret + `"}`, true, "request failed"},
 		{"runtime error", `{"ok":true,"runtime_env":true,"bash_env_version":1}`, 200, `{"bash_env_version":1,"error":"` + secret + `"}`, true, "request failed"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -192,7 +254,7 @@ func TestAgentV3BotLocalSkillWithoutEnvKeepsLegacyRuntimeBash(t *testing.T) {
 			ctx := WithTurnContext(t.Context(), tc)
 			_, err := (&loadSkillTool{}).InvokableRun(ctx, `{"name":"alpha"}`)
 			require.NoError(t, err)
-			require.True(t, tc.hasLoadedSkill("alpha"))
+			require.True(t, tc.skills.loaded("alpha"))
 			_, layers := tc.runtimeEnvironment()
 			assert.Empty(t, layers)
 			out, err := (&remoteBashTool{}).InvokableRun(ctx, `{"command":"true"}`)

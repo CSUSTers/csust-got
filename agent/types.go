@@ -17,21 +17,20 @@ type turnContextKey struct{}
 // TurnContext holds per-request runtime data passed through Go context.
 // Tools and subagents access this to interact with Telegram, Redis, etc.
 type TurnContext struct {
-	Bot                *tb.Bot
-	Message            *tb.Message
-	ChatID             int64
-	Config             *config.AgentConfig
-	Trigger            *config.AgentTrigger
-	BotUser            *tb.User
-	RunID              string
-	Namespace          string
-	RuntimeClient      *RemoteRuntimeClient
-	V3                 *AgentV3TurnState
-	Session            *agentV3SessionTurn
-	Background         bool
-	skills             agentV3SkillState
-	memoryWriteClaimed atomic.Bool
-	memoryHasHistory   bool
+	Bot           *tb.Bot
+	Message       *tb.Message
+	ChatID        int64
+	Config        *config.AgentConfig
+	Trigger       *config.AgentTrigger
+	BotUser       *tb.User
+	RunID         string
+	SessionID     string
+	Namespace     string
+	RuntimeClient *RemoteRuntimeClient
+	V3            *AgentV3TurnState
+	Session       *agentV3SessionTurn
+	Background    bool
+	skills        agentV3SkillState
 	// Progress tracking — used by update_progress tool and streaming handlers.
 	// editMu serializes ALL edits to progressMsg to avoid Telegram race conditions.
 	editMu           sync.Mutex
@@ -40,10 +39,11 @@ type TurnContext struct {
 	progressModel    model.ToolCallingChatModel // Lazily-built small model for summarization
 	progressOnce     sync.Once                  // Ensures progressModel is built once
 	progressModelErr error                      // Error from building progressModel
-	streamingStarted atomic.Bool                // Set true when streaming/final output begins
 	finalized        atomic.Bool                // Set true after final response sent
 	lastEditAt       atomic.Int64               // Unix nanoseconds of the last Telegram edit; shared rate-limit floor.
 	placeholderVer   atomic.Uint64              // Bumped when a non-stream writer overwrites progressMsg.
+	answer           telegramResponseResult     // What of the answer is in the chat
+	submitted        bool                       // The command bot submit has sent the whole answer, which ends the turn
 }
 
 type progressStep struct {
@@ -89,52 +89,11 @@ func (tc *TurnContext) placeholderContentVersion() uint64 {
 	return tc.placeholderVer.Load()
 }
 
-func (tc *TurnContext) richMessageSkillLoadedForFinal() bool {
-	if tc == nil || tc.Config == nil || !tc.Config.IsAgentV3RichEnabled() {
-		return false
-	}
-	return tc.hasLoadedSkill("rich-message")
-}
-
-func (tc *TurnContext) markSkillLoaded(name string) {
-	if tc == nil {
-		return
-	}
-	canonical, err := parseAgentV3CanonicalSkillName(name)
-	if err != nil {
-		return
-	}
-	if tc.V3 == nil {
-		return
-	}
-	state := &tc.skills
-	state.mu.Lock()
-	defer state.mu.Unlock()
-	if state.names == nil {
-		state.names = make(map[string]struct{})
-	}
-	state.names[canonical] = struct{}{}
-}
-
 func (tc *TurnContext) runtimeEnvironment() (map[string]string, []runtimeSkillEnvLayer) {
 	if tc == nil || tc.V3 == nil {
 		return nil, nil
 	}
 	return cloneAgentV3SkillEnvironment(tc.V3.runtimeEnv), tc.skills.environment()
-}
-
-func (tc *TurnContext) hasLoadedSkill(name string) bool {
-	if tc == nil {
-		return false
-	}
-	canonical, err := parseAgentV3CanonicalSkillName(name)
-	if err != nil {
-		return false
-	}
-	if tc.V3 == nil {
-		return false
-	}
-	return tc.skills.loaded(canonical)
 }
 
 // WithTurnContext stores TurnContext in a Go context.

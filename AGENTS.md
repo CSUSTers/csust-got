@@ -3,7 +3,7 @@ This repo is a modern Telegram bot for CSUST built with Go 1.27+, featuring AI c
 ## Architecture Overview
 
 ### Core Components
-- **Entry Point**: `main.go` - Initializes all services, registers handlers, and configures middleware chain
+- **Entry Point**: `main.go` (plus `middleware.go` and `agent_dispatch.go`) - Initializes all services, registers handlers, and configures middleware chain
 - **Bot Framework**: `gopkg.in/telebot.v3` - All commands registered via `bot.Handle()`
 - **Configuration**: `config.yaml` → structs in `config/` → global `config.BotConfig`
 - **Data Layer**: `orm/` - Redis-based persistence (NOT a SQL ORM); stores chat state, user lists, caches
@@ -11,19 +11,19 @@ This repo is a modern Telegram bot for CSUST built with Go 1.27+, featuring AI c
 - **Feature Packages**: `agent/` (package `agentv3`), `restrict/`, `base/`, `inline/`
 
 ### Middleware Pipeline
-All requests flow through this ordered chain (see `main.go:108-111`):
+All requests flow through this ordered chain (registered in `initBot()` in `main.go`, implemented in `middleware.go`):
 ```go
-loggerMiddleware → skipMiddleware → blockMiddleware → fakeBanMiddleware →
-rateMiddleware → noStickerMiddleware → shutdownMiddleware →
-messageStoreMiddleware → byeWorldMiddleware → mcMiddleware
+middleware.Recover() → loggerMiddleware → skipMiddleware → blockMiddleware →
+chatFlagsMiddleware → fakeBanMiddleware → rateMiddleware → noStickerMiddleware →
+shutdownMiddleware → messageStoreMiddleware → byeWorldMiddleware → mcMiddleware
 ```
-**Key Insight**: Middleware order matters! `blockMiddleware` must run before permission checks.
+**Key Insight**: Middleware order matters! `blockMiddleware` must run before permission checks, and `chatFlagsMiddleware` batches Redis chat/member flags before downstream middlewares.
 
 ### Handler Registration Patterns
-1. **Static Commands**: `bot.Handle("/hello", base.Hello)` in `registerBaseHandler()`
-2. **Dynamic Agent Commands**: Generated from top-level `agents:` entries in `config.yaml` by `registerAgentConfigHandler()`
-3. **Regex Triggers**: Initialized via `initAgentRegexHandlers()` and matched in `customHandler()`
-4. **Event Handlers**: `OnUserJoined`, `OnSticker`, `OnPhoto`, etc. in `registerEventHandler()`
+1. **Static Commands**: `bot.Handle("/hello", base.Hello)` in `registerBaseHandler()` (`main.go`)
+2. **Dynamic Agent Commands**: Generated from top-level `agents:` entries in `config.yaml` by `registerAgentConfigHandler()` (`agent_dispatch.go`)
+3. **Regex Triggers**: Initialized via `initAgentRegexHandlers()` and matched in `customHandler()` (`agent_dispatch.go`)
+4. **Event Handlers**: `OnUserJoined`, `OnPhoto`, `OnAudio`, `OnVideo`, `OnVoice`, `OnVideoNote`, `OnDocument`, etc. in `registerEventHandler()` (`main.go`); `OnSticker` (private-chat sticker download), `OnText`, `OnEdited`, and `OnEditedChannelPost` are registered in `registerBaseHandler()` (`main.go`)
 
 ### Command Scope Helpers (util/utils.go)
 - `util.PrivateCommand(handler)` - Only in private chats
@@ -39,12 +39,12 @@ messageStoreMiddleware → byeWorldMiddleware → mcMiddleware
 ### Async Task Queues (store/)
 - `TaskQueue[T]` interface: `Push()`, `Cancel()`, `fetch()`, `process()`
 - Example: `ByeWorldQueue` for delayed message deletion
-- Background goroutines: `store.InitQueues(bot)`
+- Background goroutines: `store.InitQueues(ctx, bot)` (stopped via `store.CloseQueues()`)
 
-### Agent Configuration (`config/agent.go`)
+### Agent Configuration (`config/`)
 - Top-level `agents:` entries define models, templates, command/regex/reply triggers, filters, and output settings.
 - Each enabled entry is compiled at startup by the `agentv3` package.
-- Agent options support configured tools, per-agent `ToolServerConfig` MCP or MCPO servers, subagents, and skill configuration.
+- Agent options support configured tools, subagents, and skill configuration.
 - Global `agent_v3` settings control the Runtime, memory, prompt cache, trace output, built-in skills, and SearXNG.
 
 ## Development Workflows
@@ -91,7 +91,7 @@ make run       # Deploy + execute
 
 ### Config Loading (config/config.go)
 - `InitConfig("config.yaml", "BOT")` - Loads file + env vars with `BOT_*` prefix
-- Viper merges: `config.yaml` < `custom.yaml` < env vars
+- Viper merges: `config.yaml` (optional; missing file falls through cleanly) < `custom.yaml` < env vars
 - Special lists: `orm.LoadWhiteList()`, `orm.LoadBlockList()` from Redis
 
 ### Code Style Notes
@@ -102,23 +102,20 @@ make run       # Deploy + execute
 ## Key Integration Points
 
 ### AI Agent Module (`agent/`, package `agentv3`)
-`main.go` imports the package as `agentv3 "csust-got/agent"`. There is one Agent v3 runtime path and no legacy chat fallback or global MCPO client.
+`main.go` imports the package as `agentv3 "csust-got/agent"`. There is one Agent v3 runtime path and no legacy chat fallback.
 
 #### Agent Request Flow
 1. `handleAgentConfig()` selects a compiled enabled agent, then `agentv3.Chat()` runs `ProcessFilters()`.
 2. The agent parses input and message context, preserving Telegram link entities and reply history, then renders configured templates and the Agent v3 stable prefix.
-3. Eino creates the model and executes the compiled agent. Its tools can include fixed remote Runtime tools, configured MCP or MCPO `ToolServerConfig` entries, built-in tools, subagents, and skills.
-4. Agent v3 manages chat-scoped memory, prompt-cache state, trace data, and built-in SearXNG guidance. Runtime tools call the configured remote Runtime rather than a global MCPO service.
-5. `StreamToTelegram()` delivers streamed or final responses with the configured Markdown or HTML format and optional rich output.
-
-#### MCP and MCPO
-MCP and MCPO servers are configured per agent, subagent, or skill with `ToolServerConfig`. `McpManager` builds those tool connections during Agent v3 startup and closes them with the agent package. MCPO is one supported server type, not a global configuration or startup client.
+3. Eino creates the model and `CustomAgent` executes the compiled agent. Its tools can include fixed remote Runtime tools, built-in tools, subagents, and skills.
+4. Agent v3 manages chat-scoped memory, prompt-cache state, trace data, and built-in SearXNG guidance. Runtime tools call the configured remote Runtime, whose code is in the repository `CSUSTers/agent-runtime`.
+5. The agent hands in its answer with the shell command `bot submit`, which the built-in skill `submit` describes (`agent/bot_command.go`, `agent/submit.go`): text, files, and optional rich Markdown go out together and the turn ends. `agent/streaming.go` sends text in the configured Markdown or HTML format and streams it only if built-in skills are off.
 
 #### Extending the Agent
 1. Add filters in `agent/filter.go` and register their configuration handling there.
 2. Update Agent v3 context/template construction in `agent/agentv3_context.go` when a new prompt field is necessary.
-3. Update `agent/format.go`, `agent/streaming.go`, or `agent/rich_message.go` for output behavior.
-4. Add an MCP or MCPO server through the relevant agent, subagent, or skill `ToolServerConfig` entry.
+3. Give a built-in skill a `run` function to make it a command of `bot` in the shell (`agent/bot_command.go`). `load_skill` only returns instructions.
+4. Update `agent/submit.go`, `agent/format.go`, `agent/streaming.go`, or `agent/rich_message_media.go` for output behavior.
 
 ## Pull Request Guidelines
 1. **Base branch**: Always create PRs against `dev` (not `master`)
@@ -134,6 +131,3 @@ MCP and MCPO servers are configured per agent, subagent, or skill with `ToolServ
 3. **`config.yaml` 示例同步更新**：新键必须出现在仓库内的 `config.yaml` 示例中，并带默认值或注释。
 4. **PR 描述勾选部署检查项**：按 `.github/PULL_REQUEST_TEMPLATE.md` 填写，未勾选或勾选不实视为未完成。
 5. 启动时未知配置键会以 warning 记录到日志。运维据此发现"代码已删、文档未改"或"文档写了、代码不认"的不一致，PR 作者在改键名时同样要检查这类告警。
-
-## Files to Ignore
-- `dict/` - Dictionary files, not part of core logic

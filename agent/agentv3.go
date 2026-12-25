@@ -9,7 +9,6 @@ import (
 	"strings"
 	"sync"
 
-	"github.com/cloudwego/eino/compose"
 	"github.com/cloudwego/eino/schema"
 	"go.uber.org/zap"
 	tb "gopkg.in/telebot.v3"
@@ -21,7 +20,6 @@ var streamAgentV3 = (*CustomAgent).Stream
 // compiledAgents stores pre-compiled agent configurations, keyed by agent name.
 var (
 	compiledAgents   sync.Map // map[string]*CompiledAgent
-	mcpManager       *McpManager
 	agentResourcesMu sync.Mutex
 )
 
@@ -61,8 +59,6 @@ func Init(ctx context.Context) error {
 		}
 	}
 
-	mcpManager = NewMcpManager()
-
 	if config.BotConfig == nil || config.BotConfig.Agents == nil || len(*config.BotConfig.Agents) == 0 {
 		return initAgentV3SessionService(ctx)
 	}
@@ -72,7 +68,7 @@ func Init(ctx context.Context) error {
 			continue
 		}
 
-		compiled, err := CompileAgent(ctx, agentConfig, mcpManager, startup)
+		compiled, err := CompileAgent(ctx, agentConfig, startup)
 		if err != nil {
 			return fmt.Errorf("agentv3: compile agent %q: %w", agentConfig.Name, err)
 		}
@@ -83,6 +79,7 @@ func Init(ctx context.Context) error {
 		)
 	}
 
+	tokenUsageSaves.Store(newInflightTurns())
 	initCronService()
 	return initAgentV3SessionService(ctx)
 }
@@ -92,22 +89,37 @@ func validateAgentV3StartupConfig() error {
 		return nil
 	}
 
+	var runtimeChecked bool
+	var needsSoul bool
+	cronRunner := config.BotConfig.AgentV3.CronConfig().RunnerAgent
 	for _, agentConfig := range *config.BotConfig.Agents {
 		if !agentConfig.IsAgentV3Enabled() {
 			continue
 		}
 
-		runtimeCfg := *config.BotConfig.AgentV3
-		runtimeCfg.Skills.Root = ""
-		if err := validateAgentV3RuntimeConfig(&runtimeCfg); err != nil {
-			return fmt.Errorf("agentv3: agent %q cannot use runtime: %w", agentConfig.Name, err)
+		if !runtimeChecked {
+			runtimeCfg := *config.BotConfig.AgentV3
+			runtimeCfg.Skills.Root = ""
+			if err := validateAgentV3RuntimeConfig(&runtimeCfg); err != nil {
+				return fmt.Errorf("agentv3: agent %q cannot use runtime: %w", agentConfig.Name, err)
+			}
+			if config.BotConfig.AgentV3.Skills.BuiltinInjectionEnabled() {
+				if err := config.BotConfig.AgentV3.ValidateSearXNG(); err != nil {
+					return fmt.Errorf("agentv3: agent %q has invalid SearXNG config: %w", agentConfig.Name, err)
+				}
+			}
+			runtimeChecked = true
 		}
-		if config.BotConfig.AgentV3.Skills.BuiltinInjectionEnabled() {
-			if err := config.BotConfig.AgentV3.ValidateSearXNG(); err != nil {
-				return fmt.Errorf("agentv3: agent %q has invalid SearXNG config: %w", agentConfig.Name, err)
+		if agentConfig.ShouldUseSoul(cronRunner != "" && agentConfig.Name == cronRunner) {
+			needsSoul = true
+		}
+	}
+	if needsSoul {
+		if soulPath := strings.TrimSpace(config.BotConfig.AgentV3.SoulPath); soulPath != "" {
+			if _, err := readAgentV3SoulFile(soulPath); err != nil {
+				return fmt.Errorf("agentv3: %w", err)
 			}
 		}
-		return nil
 	}
 
 	return nil
@@ -140,10 +152,9 @@ func Close() {
 	}
 	closeAgentV3TraceWriter(context.Background())
 	closeAgentV3SessionService()
-	if mcpManager != nil {
-		mcpManager.Close()
-	}
+	closeTokenUsageSaves()
 	closeTelegramPhotoDownloaders()
+	closeSharedBotHTTPTransport()
 }
 
 // Chat is the main handler function for agent v3.
@@ -171,7 +182,7 @@ func Chat(tbCtx tb.Context, agentConfig *config.AgentConfig, trigger *config.Age
 	}
 
 	// Extract user input
-	input := extractInput(msg, trigger)
+	input := extractInput(msg)
 	if input == "" {
 		return nil
 	}
@@ -213,7 +224,7 @@ func Chat(tbCtx tb.Context, agentConfig *config.AgentConfig, trigger *config.Age
 			tc.V3.Trace.Finish(ctx, tc.V3.Scope)
 		}
 		zap.L().Error("agentv3: failed to build agent v3 messages", zap.Error(err))
-		return sendAgentErrorMessage(tbCtx, agentConfig, err)
+		return sendAgentErrorMessage(tbCtx, tc, agentConfig, err)
 	}
 	defer tc.V3.Trace.Finish(ctx, tc.V3.Scope)
 	zap.L().Info("agentv3: agent v3 turn started",
@@ -241,7 +252,7 @@ func Chat(tbCtx tb.Context, agentConfig *config.AgentConfig, trigger *config.Age
 		}
 	}
 	// Execute agent
-	if agentConfig.Format.StreamOutput {
+	if agentConfig.Format.StreamOutput && !compiled.Agent.submits {
 		return handleStreaming(ctx, tbCtx, compiled, messages, agentConfig)
 	}
 	return handleNonStreaming(ctx, tbCtx, compiled, messages, agentConfig)
@@ -254,7 +265,7 @@ func loadAgentHistory(tc *TurnContext) (*RichHistory, error) {
 	if tc.Config.UsesReplyChain() {
 		return &RichHistory{}, nil
 	}
-	return LoadHistory(tc.Bot, tc.Message, tc.Config.MessageContext)
+	return LoadHistory(agentV3RenderContext(tc), tc.Bot, tc.Message, tc.Config.MessageContext)
 }
 
 // handleStreaming processes the agent response with streaming output.
@@ -270,24 +281,23 @@ func handleStreaming(
 	if err != nil {
 		if rejectAgentV3SessionContext(tc, err) {
 			zap.L().Warn("agentv3: provider context limit exceeded")
-			return sendAgentErrorMessage(tbCtx, chatCfg, err)
+			return sendAgentErrorMessage(tbCtx, tc, chatCfg, err)
 		}
 		if tc != nil && tc.V3 != nil && tc.V3.Trace != nil {
 			tc.V3.Trace.SetError(err)
 		}
 		zap.L().Error("agentv3: agent stream failed", zap.Error(err))
-		return sendAgentErrorMessage(tbCtx, chatCfg, err)
+		return sendAgentErrorMessage(tbCtx, tc, chatCfg, err)
 	}
 	defer reader.Close()
 
-	tc.streamingStarted.Store(true)
-	delivery, streamErr := streamToTelegramWithDelivery(ctx, tbCtx, reader, &chatCfg.Format, tc.GetProgressMsg(), chatCfg.IsAgentV3RichEnabled())
+	delivery, streamErr := streamToTelegramWithDelivery(ctx, tbCtx, reader, &chatCfg.Format, tc.GetProgressMsg())
 	response, sentMsg := delivery.response, delivery.sent
 	if streamErr != nil {
 		if rejectAgentV3SessionContext(tc, streamErr) {
 			zap.L().Warn("agentv3: provider context limit exceeded")
 			if response == "" {
-				return sendAgentErrorMessage(tbCtx, chatCfg, streamErr)
+				return sendAgentErrorMessage(tbCtx, tc, chatCfg, streamErr)
 			}
 			return agentV3ContextLimitError{cause: streamErr}
 		}
@@ -296,7 +306,7 @@ func handleStreaming(
 		}
 		zap.L().Error("agentv3: streaming failed", zap.Error(streamErr))
 		if response == "" {
-			return sendAgentErrorMessage(tbCtx, chatCfg, streamErr)
+			return sendAgentErrorMessage(tbCtx, tc, chatCfg, streamErr)
 		}
 		return streamErr
 	}
@@ -321,34 +331,34 @@ func handleNonStreaming(
 	if err != nil {
 		if rejectAgentV3SessionContext(tc, err) {
 			zap.L().Warn("agentv3: provider context limit exceeded")
-			return sendAgentErrorMessage(tbCtx, chatCfg, err)
+			return sendAgentErrorMessage(tbCtx, tc, chatCfg, err)
 		}
 		if tc != nil && tc.V3 != nil && tc.V3.Trace != nil {
 			tc.V3.Trace.SetError(err)
 		}
 		zap.L().Error("agentv3: agent generate failed", zap.Error(err))
-		return sendAgentErrorMessage(tbCtx, chatCfg, err)
+		return sendAgentErrorMessage(tbCtx, tc, chatCfg, err)
 	}
-	response := result.Content
-	reasoning := result.ReasoningContent
-
-	tc.streamingStarted.Store(true)
-
-	delivery, sendErr := nonStreamResponseWithDelivery(ctx, tbCtx.Bot(), tbCtx, response, reasoning, &chatCfg.Format, tc.GetProgressMsg(), chatCfg.IsAgentV3RichEnabled(), tc.richMessageSkillLoadedForFinal())
-	sent, visibleResponse := delivery.sent, delivery.response
-	if sendErr != nil {
-		if tc != nil && tc.V3 != nil && tc.V3.Trace != nil {
-			tc.V3.Trace.SetError(sendErr)
+	if !tc.submitted {
+		parts := splitOutputWithReason(result.Content, result.ReasoningContent, &chatCfg.Format)
+		sent, sendErr := sendTelegramAnswer(ctx, tbCtx.Bot(), tbCtx.Message(), parts, &chatCfg.Format)
+		if sendErr != nil {
+			if tc.V3 != nil && tc.V3.Trace != nil {
+				tc.V3.Trace.SetError(sendErr)
+			}
+			zap.L().Error("agentv3: failed to send response", zap.Error(sendErr))
+			return sendAgentErrorMessage(tbCtx, tc, chatCfg, sendErr)
 		}
-		zap.L().Error("agentv3: failed to send response", zap.Error(sendErr))
-		return sendErr
+		tc.answer.add(sent)
 	}
 
-	visibleResponse = commitAgentV3Delivery(tc, delivery, visibleResponse)
-	if sent != nil {
-		saveAgentV3Delivery(ctx, tbCtx, tc, delivery.deliveredAll, sent, visibleResponse)
+	visible := commitAgentV3Delivery(tc, tc.answer, tc.answer.response)
+	if tc.answer.sent != nil {
+		saveAgentV3Delivery(ctx, tbCtx, tc, tc.answer.deliveredAll, tc.answer.sent, visible)
 	}
-
+	if status := tc.GetProgressMsg(); status != nil {
+		util.DeleteMessage(status)
+	}
 	return nil
 }
 
@@ -384,7 +394,7 @@ func saveAgentV3Delivery(ctx context.Context, tbCtx tb.Context, tc *TurnContext,
 		sent.Text = response
 		_ = SaveResponse(sent, tbCtx.Message())
 	}
-	if err := saveAgentV3TurnPair(ctx, tc, extractInput(tbCtx.Message(), tc.Trigger), response, sent.ID); err != nil {
+	if err := saveAgentV3TurnPair(ctx, tc, extractInput(tbCtx.Message()), response, sent.ID); err != nil {
 		if tc != nil && tc.V3 != nil && tc.V3.Trace != nil {
 			tc.V3.Trace.SetError(err)
 		}
@@ -392,19 +402,30 @@ func saveAgentV3Delivery(ctx context.Context, tbCtx tb.Context, tc *TurnContext,
 	}
 }
 
-// sendErrorMessage sends the configured error message to the user.
-func sendErrorMessage(tbCtx tb.Context, chatCfg *config.AgentConfig) error {
-	errMsg := chatCfg.GetErrorMessage()
-	if errMsg == "" {
-		errMsg = "抱歉，处理请求时发生错误。"
-	}
-	return tbCtx.Reply(errMsg)
-}
-
-func sendAgentErrorMessage(tbCtx tb.Context, chatCfg *config.AgentConfig, err error) error {
+func sendAgentErrorMessage(tbCtx tb.Context, tc *TurnContext, chatCfg *config.AgentConfig, err error) error {
 	msg := friendlyAgentErrorMessage(err)
+	if msg == "" && chatCfg != nil {
+		msg = chatCfg.GetErrorMessage()
+	}
 	if msg == "" {
-		return sendErrorMessage(tbCtx, chatCfg)
+		msg = "抱歉，处理请求时发生错误。"
+	}
+	if tc != nil {
+		tc.finalized.Store(true)
+		tc.editMu.Lock()
+		placeholder := tc.progressMsg
+		tc.progressMsg = nil
+		tc.editMu.Unlock()
+		if placeholder != nil && placeholder.Chat != nil {
+			if bot := tbCtx.Bot(); bot != nil {
+				if _, editErr := bot.Edit(placeholder, msg, &tb.SendOptions{ParseMode: tb.ModeDefault}); editErr == nil {
+					return nil
+				}
+				if delErr := bot.Delete(placeholder); delErr != nil {
+					zap.L().Debug("agentv3: failed to delete progress placeholder on error", zap.Error(delErr))
+				}
+			}
+		}
 	}
 	return tbCtx.Reply(msg)
 }
@@ -413,18 +434,8 @@ func friendlyAgentErrorMessage(err error) string {
 	if err == nil {
 		return ""
 	}
-
-	if errors.Is(err, compose.ErrExceedMaxSteps) {
-		return "这次处理卡在 agent 的步骤上限了：它已经跑完了可用轮次，但还没来得及收束成最终答案。请稍后重试；如果这是搜索或总结类 bot，通常需要把对应配置里的 max_steps 调高。"
-	}
-
 	if msg, ok := recoverableImageToolMessage(err); ok {
 		return msg
 	}
-
-	if strings.Contains(err.Error(), "node path: [tools]") {
-		return "工具调用阶段遇到错误，请稍后重试。"
-	}
-
-	return "回答生成阶段遇到错误，请稍后重试。"
+	return ""
 }

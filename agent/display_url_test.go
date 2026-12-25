@@ -15,7 +15,6 @@ import (
 	"github.com/cloudwego/eino/schema"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
-	tb "gopkg.in/telebot.v3"
 )
 
 func TestDisplayURLMask(t *testing.T) {
@@ -185,8 +184,7 @@ func TestDisplayURLMaskDoesNotChangeRuntimeModelOrFinalAnswer(t *testing.T) {
 	require.Len(t, calls, 1)
 	assert.Contains(t, deliveryText(calls[0]), "https://example.c**/a")
 
-	tbCtx := d.bot.NewContext(tb.Update{Message: sessionMessage(10, 7, 0, rawURL)})
-	_, err = nonStreamResponseWithDelivery(ctx, d.bot, tbCtx, result.Content, "", &cfg.Format, tc.progressMsg, false, false)
+	_, err = sendTelegramAnswer(ctx, d.bot, sessionMessage(10, 7, 0, rawURL), outputParts{payload: result.Content}, &cfg.Format)
 	require.NoError(t, err)
 	calls = d.finalCalls()
 	require.Len(t, calls, 2)

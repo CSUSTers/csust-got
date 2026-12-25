@@ -13,30 +13,61 @@ import (
 	. "gopkg.in/telebot.v3"
 )
 
-var (
-	limitMu  sync.Mutex
-	limitMap = make(map[string]*rate.Limiter, 16)
+const (
+	rateEntryIdleTTL  = 10 * time.Minute
+	rateEvictInterval = 5 * time.Minute
 )
+
+type rateEntry struct {
+	limiter  *rate.Limiter
+	lastSeen time.Time
+}
+
+var (
+	limitMu   sync.Mutex
+	limitMap  = make(map[string]*rateEntry, 16)
+	lastEvict time.Time
+)
+
+func evictStaleLimitersLocked(now time.Time, idleTTL time.Duration) {
+	if !lastEvict.IsZero() && now.Sub(lastEvict) < rateEvictInterval {
+		return
+	}
+	for k, entry := range limitMap {
+		if now.Sub(entry.lastSeen) > idleTTL {
+			delete(limitMap, k)
+		}
+	}
+	lastEvict = now
+}
 
 // CheckLimit 限制消息发送的频率，以防止刷屏.
 func CheckLimit(m *Message) bool {
 	rateConfig := config.BotConfig.RateLimitConfig
+	now := time.Now()
+	idleTTL := max(rateEntryIdleTTL, rateConfig.ExpireTime)
+	if rateConfig.Limit > 0 && rateConfig.MaxToken > 0 {
+		refill := time.Duration(float64(rateConfig.MaxToken)/rateConfig.Limit*float64(time.Second)) + time.Second
+		idleTTL = max(idleTTL, refill)
+	}
+
 	key := strconv.FormatInt(m.Chat.ID, 10) + ":" + strconv.FormatInt(m.Sender.ID, 10)
 	limitMu.Lock()
-	limiter, ok := limitMap[key]
+	evictStaleLimitersLocked(now, idleTTL)
+	entry, ok := limitMap[key]
 	if !ok {
-		limiter = rate.NewLimiter(rate.Limit(rateConfig.Limit), rateConfig.MaxToken)
-		limitMap[key] = limiter
+		entry = &rateEntry{
+			limiter: rate.NewLimiter(rate.Limit(rateConfig.Limit), rateConfig.MaxToken),
+		}
+		limitMap[key] = entry
 	}
+	entry.lastSeen = now
+	limiter := entry.limiter
 	limitMu.Unlock()
 
-	if !ok {
-		return true
-	}
 	if checkRate(m, limiter) {
 		return true
 	}
-	// 令牌不足撤回消息
 	util.DeleteMessage(m)
 	return false
 }

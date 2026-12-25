@@ -1,7 +1,7 @@
 # Agent v3 Unified Skills, SearXNG 与 Fetch User-Agent 设计
 
 - 范围: Bot 的 Agent v3、Rust Agent Runtime、Fetch Broker、配置与部署文档
-- 相关契约: [Fetch 隔离](2026-08-25-agent-runtime-fetch-egress-design.md)、[Runtime 与状态安全](2026-08-30-agent-v3-review-remediation-design.md)
+- 相关契约: [Fetch](https://github.com/CSUSTers/agent-runtime/blob/v0.3.0/docs/fetch.md)、[Runtime 的安全](https://github.com/CSUSTers/agent-runtime/blob/v0.3.0/docs/security.md)、[状态安全](2026-08-30-agent-v3-review-remediation-design.md)
 - 使用与部署: [README](../../../README.md#skills-native-searxng-and-fetch-user-agent)
 
 ## 1. 目标与边界
@@ -31,7 +31,7 @@ builtin/chat skills                 validate /skills direct children
                               |
              availability XML: name/source/content SHA
                               |
-                 load_skill reads turn snapshot only
+                 load_skill reads turn snapshot
                               |
               native SearXNG tools, if configured
                  require loaded `searxng` this turn
@@ -169,7 +169,9 @@ Stable Prefix 的 `<agent_v3_skills>` 只列可用的 skill metadata，不嵌入
 
 ### 5.2 `load_skill` 与 rich gate
 
-只要该 chat 在编译时得到的最终合并快照非空，Agent v3 tool list 就暴露 `load_skill`。工具针对 `AgentV3TurnState` 的规范化名称查找 descriptor，只返回本 turn snapshot 中的完整 immutable content 和其 metadata。不存在、被遮蔽或输入无效时返回稳定、无敏感细节的错误；绝不回退到磁盘或 Runtime API。
+> 2026-12-25 起，`rich-message` skill 和本节的 rich gate 由内置 skill `submit` 取代，见 [Agent v3 Telegram 投递](../../agent_delivery.md)。
+
+只要该 chat 在编译时得到的最终合并快照非空，Agent v3 tool list 就暴露 `load_skill`。工具针对 `AgentV3TurnState` 的规范化名称查找 descriptor，返回本 turn snapshot 中的完整 immutable content 和其 metadata。不存在、被遮蔽或输入无效时返回稳定、无敏感细节的错误；绝不回退到磁盘或 Runtime API。
 
 `TurnContext` 泛化为跟踪已加载的 canonical skill names，而不是只追踪 rich-message 的单一状态。成功调用才将名称计入集合。现有 rich turn-scoped final-output gate 必须原样保留：本轮曾成功 `load_skill(name="rich-message")` 即可授权最终 `<telegram_rich_message>`，之后调用其他工具不会清除授权。普通 skill 的加载不放宽也不绕过这个 gate。
 

@@ -5,7 +5,6 @@ import (
 	"csust-got/log"
 	"csust-got/util"
 	"encoding/json"
-	"errors"
 	"strconv"
 
 	"github.com/redis/go-redis/v9"
@@ -15,14 +14,9 @@ import (
 // TimeTaskKeyBody is the redis key for time task.
 const TimeTaskKeyBody = "TIME_TASK_SET"
 
-var (
-	// timeTaskKey *string
+const defaultTimeTaskFetchLimit = 8
 
-	// ErrNoTask means no task in redis.
-	ErrNoTask = errors.New("no task")
-)
-
-// TimeTaskKey returns the redis key for time task, it will initialize the key at first running.
+// TimeTaskKey returns the redis key for time task.
 func TimeTaskKey() string {
 	return wrapKey(TimeTaskKeyBody)
 }
@@ -82,89 +76,61 @@ func AddTasks(tasks ...*TaskNonced) error {
 		})
 	}
 
-	err := rc.ZAdd(context.TODO(), TimeTaskKey(), zs...).Err()
-	return err
+	return rc.ZAdd(context.Background(), TimeTaskKey(), zs...).Err()
 }
 
-// QueryTasks query tasks from redis with a time range.
-func QueryTasks(from, to int64) ([]*RawTask, error) {
-	froms, tos := strconv.FormatInt(from, 10), strconv.FormatInt(to, 10)
-	zs, err := rc.ZRangeArgs(context.TODO(), redis.ZRangeArgs{
+// FetchDueTasks returns up to limit due tasks (score <= maxScore) without deleting valid entries.
+// Corrupt JSON entries are removed immediately so poison pills cannot stall the queue.
+func FetchDueTasks(ctx context.Context, maxScore int64, limit int) (tasks []*RawTask, fetched int, err error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if limit <= 0 {
+		limit = defaultTimeTaskFetchLimit
+	}
+	raws, err := rc.ZRangeArgs(ctx, redis.ZRangeArgs{
 		Key:     TimeTaskKey(),
-		Start:   froms,
-		Stop:    tos,
+		Start:   "-inf",
+		Stop:    strconv.FormatInt(maxScore, 10),
 		ByScore: true,
+		Offset:  0,
+		Count:   int64(limit),
 	}).Result()
 	if err != nil {
-		log.Error("query tasks failed", zap.Error(err))
-		return nil, err
+		return nil, 0, err
 	}
-
-	tasks := make([]*RawTask, 0, len(zs))
-	for _, z := range zs {
+	tasks = make([]*RawTask, 0, len(raws))
+	var corrupt []any
+	for _, raw := range raws {
 		var t RawTask
-		err := json.Unmarshal([]byte(z), &t.Task)
-		if err != nil {
-			log.Error("json unmarshal failed", zap.Error(err), zap.String("task", z))
-			return nil, err
+		if err := json.Unmarshal([]byte(raw), &t.Task); err != nil {
+			log.Error("skip corrupt time task", zap.String("raw", raw), zap.Error(err))
+			corrupt = append(corrupt, raw)
+			continue
 		}
-		t.Raw = z
+		t.Raw = raw
 		tasks = append(tasks, &t)
 	}
-
-	return tasks, nil
+	if len(corrupt) > 0 {
+		if err := rc.ZRem(ctx, TimeTaskKey(), corrupt...).Err(); err != nil {
+			return nil, 0, err
+		}
+	}
+	return tasks, len(raws), nil
 }
 
-// DelTasksInTimeRange deletes tasks from redis with time range, and returns the next task score.
-func DelTasksInTimeRange(from, to int64) (next float64, err error) {
-	froms, tos := strconv.FormatInt(from, 10), strconv.FormatInt(to, 10)
-	err = rc.ZRemRangeByScore(context.TODO(), wrapKey(TimeTaskKeyBody), froms, tos).Err()
-	if err != nil {
-		log.Error("del tasks failed", zap.Error(err))
-		return 0, err
+// DeleteTask removes a single serialized task from Redis after execution.
+func DeleteTask(ctx context.Context, raw string) error {
+	if ctx == nil {
+		ctx = context.Background()
 	}
-
-	zs, err := rc.ZRangeByScoreWithScores(context.TODO(), TimeTaskKey(), &redis.ZRangeBy{
-		Min:   "(" + tos,
-		Max:   "inf",
-		Count: 1,
-	}).Result()
-	if err != nil {
-		log.Error("get tasks count failed", zap.Error(err))
-		return 0, err
-	}
-
-	if len(zs) == 0 {
-		return 0, nil
-	}
-	return zs[0].Score, err
+	return rc.ZRem(ctx, TimeTaskKey(), raw).Err()
 }
 
-// NextTaskTime returns the next task time.
-func NextTaskTime(start int64) (int64, error) {
-	zs, err := rc.ZRangeByScoreWithScores(context.TODO(), TimeTaskKey(), &redis.ZRangeBy{
-		Min:   "(" + strconv.FormatInt(start, 10),
-		Max:   "inf",
-		Count: 1,
-	}).Result()
-	if err != nil {
-		log.Error("get tasks count failed", zap.Error(err))
-		return 0, err
+// PruneExpiredTasks removes all tasks scheduled strictly before beforeMilli.
+func PruneExpiredTasks(ctx context.Context, beforeMilli int64) (int64, error) {
+	if ctx == nil {
+		ctx = context.Background()
 	}
-	if len(zs) == 0 {
-		return 0, ErrNoTask
-	}
-	return int64(zs[0].Score), nil
-}
-
-// DeleteTasks deletes a task from redis.
-func DeleteTasks(raws ...string) error {
-	if len(raws) == 0 {
-		return nil
-	}
-	is := make([]any, 0, len(raws))
-	for _, r := range raws {
-		is = append(is, r)
-	}
-	return rc.ZRem(context.TODO(), TimeTaskKey(), is...).Err()
+	return rc.ZRemRangeByScore(ctx, TimeTaskKey(), "-inf", "("+strconv.FormatInt(beforeMilli, 10)).Result()
 }

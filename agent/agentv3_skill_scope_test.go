@@ -6,7 +6,6 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strconv"
-	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -117,10 +116,10 @@ func TestAgentV3SkillRestorationUsesCurrentAdmissionWithoutPreviewActivation(t *
 			ctx := WithTurnContext(t.Context(), tc)
 			input := []*schema.Message{skillVisibilityCall("old", "alpha"), schema.ToolMessage(full, "old", schema.WithToolName(agentV3ToolLoadSkill)), schema.UserMessage("continue")}
 			a.previewSessionModelInput(ctx, input)
-			require.False(t, tc.hasLoadedSkill("alpha"), "token preview must not grant permissions")
+			require.False(t, tc.skills.loaded("alpha"), "token preview must not grant permissions")
 			_, err = a.Generate(ctx, input)
 			require.NoError(t, err)
-			require.Equal(t, scenario.want, tc.hasLoadedSkill("alpha"))
+			require.Equal(t, scenario.want, tc.skills.loaded("alpha"))
 			_, env := tc.runtimeEnvironment()
 			require.Equal(t, scenario.want, len(env) == 1)
 		})
@@ -160,63 +159,18 @@ func TestAgentV3SkillRestorationPreservesFirstValidLoadOrder(t *testing.T) {
 	require.NoError(t, err)
 }
 
-func TestAgentV3SessionRichRequiresCurrentParentExplicitLoad(t *testing.T) {
-	f := newAgentSessionFixture(t)
-	cfg := &config.AgentConfig{Name: "explicit-rich", ContextMode: "reply_chain", Agent: &config.AgentOptions{Enable: true, Rich: true}}
-	snapshot := buildAgentV3BuiltinSkillSnapshot(cfg, config.BotConfig.AgentV3)
-	rich := mustTelegramRichEnvelope("**Rich result**")
-	mdl := &scriptedToolModel{turns: [][]*schema.Message{
-		{skillVisibilityCall("first-rich", "rich-message")}, {schema.AssistantMessage(rich, nil)},
-		{schema.AssistantMessage(rich, nil)},
-		{skillVisibilityCall("third-rich", "rich-message")}, {schema.AssistantMessage(rich, nil)},
-	}}
-	compiled := f.compile(t, cfg, mdl, &loadSkillTool{})
-	compiled.Agent.skillAdmission = &agentV3SkillAdmission{}
-	compiled.AgentV3SkillSources = []agentV3SkillSnapshot{snapshot}
-	var mu sync.Mutex
-	var deliveries []string
-	transport := f.telegramClient.Transport
-	if transport == nil {
-		transport = http.DefaultTransport
-	}
-	f.telegramClient.Transport = testRoundTripper(func(req *http.Request) (*http.Response, error) {
-		if strings.HasSuffix(req.URL.Path, "/sendRichMessage") || strings.HasSuffix(req.URL.Path, "/sendMessage") {
-			mu.Lock()
-			deliveries = append(deliveries, req.URL.Path)
-			mu.Unlock()
-		}
-		return transport.RoundTrip(req)
-	})
-	first := f.chat(t, cfg, sessionMessage(100, 7, 0, "first rich"), nil)
-	current := sessionMessage(200, 7, 60, "no explicit rich load")
-	current.ReplyTo = sessionMessage(first, 99, 0, "first final")
-	second := f.chat(t, cfg, current, &config.AgentTrigger{Reply: true})
-	current = sessionMessage(300, 7, 120, "explicit rich load again")
-	current.ReplyTo = sessionMessage(second, 99, 60, "second final")
-	f.chat(t, cfg, current, &config.AgentTrigger{Reply: true})
-	mu.Lock()
-	defer mu.Unlock()
-	require.Len(t, deliveries, 3)
-	require.True(t, strings.HasSuffix(deliveries[0], "/sendRichMessage"))
-	require.True(t, strings.HasSuffix(deliveries[1], "/sendMessage"), "historical rich activation must produce a text fallback")
-	require.True(t, strings.HasSuffix(deliveries[2], "/sendRichMessage"))
-	full := skillVisibilityResult(t, mdl.capturedInputs()[1], "first-rich")
-	reused := skillVisibilityResult(t, mdl.capturedInputs()[4], "third-rich")
-	require.Less(t, len(reused), len(full), "explicit rich activation still reuses a visible full body")
-}
-
-func TestADKSubAgentSkillScopeKeepsEnvironmentAndRichPermissionPrivate(t *testing.T) {
+func TestSubAgentSkillScopeKeepsEnvironmentPrivate(t *testing.T) {
 	old := config.BotConfig
 	config.BotConfig = &config.Config{AgentV3: &config.AgentV3Config{Enable: true}}
 	t.Cleanup(func() { config.BotConfig = old })
 	catalog := mustAgentV3SkillCatalog(t, agentV3SkillSourceBotLocal, agentV3SkillDescriptor{
 		Name: "alpha", Description: "Alpha skill.", Content: alphaSkillContent, VirtualPath: "/skills/alpha/SKILL.md", environment: map[string]string{"KEY": "child"},
 	})
-	richSnapshot := buildAgentV3BuiltinSkillSnapshot(richAgentV3ChatConfig(), config.BotConfig.AgentV3)
+	builtin := buildAgentV3BuiltinSkillSnapshot(richAgentV3ChatConfig(), config.BotConfig.AgentV3)
 	parent := mustAgentV3SkillCatalog(t, agentV3SkillSourceBotLocal, agentV3SkillDescriptor{
 		Name: "parent", Description: "Parent skill.", Content: "# Parent\nParent skill.\n", VirtualPath: "/skills/parent/SKILL.md", environment: map[string]string{"KEY": "parent"},
 	})
-	catalog, _, err := mergeAgentV3SkillSnapshots(mustSnapshot(t, catalog.ByName["alpha"]), mustSnapshot(t, parent.ByName["parent"]), richSnapshot)
+	catalog, _, err := mergeAgentV3SkillSnapshots(mustSnapshot(t, catalog.ByName["alpha"]), mustSnapshot(t, parent.ByName["parent"]), builtin)
 	require.NoError(t, err)
 	var mu sync.Mutex
 	var requests []runtimeBashRequest
@@ -255,7 +209,7 @@ func TestADKSubAgentSkillScopeKeepsEnvironmentAndRichPermissionPrivate(t *testin
 			calls = []schema.ToolCall{{ID: "before-load", Type: "function", Function: schema.FunctionCall{Name: "bash", Arguments: `{"command":"printenv KEY"}`}}}
 		case 1:
 			calls = skillVisibilityCall("child-alpha", "alpha").ToolCalls
-			calls = append(calls, skillVisibilityCall("child-rich", "rich-message").ToolCalls...)
+			calls = append(calls, skillVisibilityCall("child-submit", "submit").ToolCalls...)
 		case 3:
 			calls = []schema.ToolCall{{ID: "after-load", Type: "function", Function: schema.FunctionCall{Name: "bash", Arguments: `{"command":"printenv KEY"}`}}}
 		default:
@@ -276,8 +230,8 @@ func TestADKSubAgentSkillScopeKeepsEnvironmentAndRichPermissionPrivate(t *testin
 	require.NoError(t, err)
 	tc.Config.Agent.Tools = []string{"get_image"}
 	tc.Config.Agent.Skills = []*config.SkillConfig{{Tools: []string{"update_progress"}}}
-	tc.Config.Agent.SubAgents = []*config.SubAgentConfig{{Name: "isolated", Description: "scope test", Model: &config.Model{Name: "fixture", Model: "fixture", BaseUrl: model.URL, ApiKey: "fixture"}, Runtime: true, Skills: []string{"alpha", "rich-message"}, SkillBundles: []*config.SkillConfig{{Tools: []string{"get_message"}, SystemPromptAddon: "Keep child work private."}}, MaxSteps: 8}}
-	parentTools, err := buildConfiguredAgentTools(ctx, "parent", tc.Config.Agent, nil)
+	tc.Config.Agent.SubAgents = []*config.SubAgentConfig{{Name: "isolated", Description: "scope test", Model: &config.Model{Name: "fixture", Model: "fixture", BaseUrl: model.URL, ApiKey: "fixture"}, Runtime: true, Skills: []string{"alpha", "submit"}, SkillBundles: []*config.SkillConfig{{Tools: []string{"get_message"}, SystemPromptAddon: "Keep child work private."}}, MaxSteps: 8}}
+	parentTools, err := buildConfiguredAgentTools(ctx, "parent", tc.Config.Agent)
 	require.NoError(t, err)
 	require.Len(t, parentTools, 3)
 	sub := parentTools[2]
@@ -285,8 +239,8 @@ func TestADKSubAgentSkillScopeKeepsEnvironmentAndRichPermissionPrivate(t *testin
 		out, err := sub.(tool.InvokableTool).InvokableRun(ctx, `{"request":"inspect the environment"}`)
 		require.NoError(t, err)
 		require.Equal(t, "child complete", out)
-		require.False(t, tc.hasLoadedSkill("alpha"))
-		require.False(t, tc.richMessageSkillLoadedForFinal(), "successful child rich load cannot authorize the parent")
+		require.False(t, tc.skills.loaded("alpha"))
+		require.False(t, tc.skills.loaded("submit"))
 	}
 	mu.Lock()
 	defer mu.Unlock()
@@ -296,7 +250,7 @@ func TestADKSubAgentSkillScopeKeepsEnvironmentAndRichPermissionPrivate(t *testin
 		require.Equal(t, tc.RunID, request.RunID)
 		require.Equal(t, map[string]string{"BASE": "shared"}, request.Env)
 		if i%2 == 0 {
-			require.Empty(t, request.SkillEnv, "each real ADK invocation starts without parent or sibling skill environment")
+			require.Empty(t, request.SkillEnv, "each invocation starts without parent or sibling skill environment")
 		} else {
 			require.Equal(t, []runtimeSkillEnvLayer{{Source: agentV3SkillSourceBotLocal, Name: "alpha", Env: map[string]string{"KEY": "child"}}}, request.SkillEnv)
 		}
@@ -304,9 +258,6 @@ func TestADKSubAgentSkillScopeKeepsEnvironmentAndRichPermissionPrivate(t *testin
 	require.Same(t, runtimeClient, tc.RuntimeClient)
 	_, layers := tc.runtimeEnvironment()
 	require.Equal(t, []runtimeSkillEnvLayer{{Source: agentV3SkillSourceBotLocal, Name: "parent", Env: map[string]string{"KEY": "parent"}}}, layers)
-	_, err = (&loadSkillTool{}).InvokableRun(ctx, `{"name":"rich-message"}`)
-	require.NoError(t, err)
-	require.True(t, tc.richMessageSkillLoadedForFinal(), "explicit parent load still updates the state read by final delivery")
 }
 
 func TestSearXNGToolsUseCallLocalSkillScope(t *testing.T) {
@@ -315,7 +266,7 @@ func TestSearXNGToolsUseCallLocalSkillScope(t *testing.T) {
 		requests.Add(1)
 		return searXNGNativeHTTPResponse(`["child-result"]`), nil
 	}))
-	tc := &TurnContext{V3: &AgentV3TurnState{SkillCatalog: searXNGNativeToolCatalog(t, false)}}
+	tc := &TurnContext{V3: &AgentV3TurnState{SkillCatalog: searXNGNativeToolCatalog(t)}}
 	parentCtx := WithTurnContext(t.Context(), tc)
 	_, err := (&loadSkillTool{}).InvokableRun(parentCtx, `{"name":"searxng"}`)
 	require.NoError(t, err)
@@ -331,7 +282,7 @@ func TestSearXNGToolsUseCallLocalSkillScope(t *testing.T) {
 	require.NoError(t, err)
 	require.Contains(t, out, "child-result")
 	require.Equal(t, int32(1), requests.Load())
-	require.True(t, tc.hasLoadedSkill("searxng"))
+	require.True(t, tc.skills.loaded("searxng"))
 }
 
 func skillVisibilityCall(id, name string) *schema.Message {
@@ -354,12 +305,12 @@ func skillVisibilityResult(t *testing.T, messages []*schema.Message, id string) 
 func TestLoadSkillReusesVisibleBodyAcrossModelTurns(t *testing.T) {
 	withAgentV3Config(t, &config.AgentV3Config{Enable: true})
 	catalog := mustAgentV3SkillCatalog(t, agentV3SkillSourceBotLocal, agentV3SkillDescriptor{
-		Name: "rich-message", Description: "Use the rich output protocol.", Content: "# Visible rich body\nUse the rich output protocol.\n",
-		VirtualPath: "/skills/rich-message/SKILL.md", environment: map[string]string{"TOKEN": "current"},
+		Name: "alpha", Description: "Alpha skill.", Content: alphaSkillContent,
+		VirtualPath: "/skills/alpha/SKILL.md", environment: map[string]string{"TOKEN": "current"},
 	})
 	mdl := &scriptedToolModel{turns: [][]*schema.Message{
-		{skillVisibilityCall("first", "rich-message")}, {schema.AssistantMessage("first final", nil)},
-		{skillVisibilityCall("second", "rich-message")}, {schema.AssistantMessage("second final", nil)},
+		{skillVisibilityCall("first", "alpha")}, {schema.AssistantMessage("first final", nil)},
+		{skillVisibilityCall("second", "alpha")}, {schema.AssistantMessage("second final", nil)},
 	}}
 	agent, err := NewCustomAgent(t.Context(), &CustomAgentConfig{Model: mdl, Tools: []tool.BaseTool{&loadSkillTool{}}, MaxSteps: 3, SkillAdmission: &agentV3SkillAdmission{}})
 	require.NoError(t, err)
@@ -376,12 +327,12 @@ func TestLoadSkillReusesVisibleBodyAcrossModelTurns(t *testing.T) {
 	inputs := mdl.capturedInputs()
 	full := skillVisibilityResult(t, inputs[1], "first")
 	reused := skillVisibilityResult(t, inputs[3], "second")
-	require.Contains(t, full, catalog.ByName["rich-message"].Content)
-	require.NotContains(t, reused, catalog.ByName["rich-message"].Content)
+	require.Contains(t, full, alphaSkillContent)
+	require.NotContains(t, reused, alphaSkillContent)
 	require.Less(t, len(reused), len(full))
-	require.True(t, second.richMessageSkillLoadedForFinal())
+	require.True(t, second.skills.loaded("alpha"))
 	_, layers := second.runtimeEnvironment()
-	require.Equal(t, []runtimeSkillEnvLayer{{Source: agentV3SkillSourceBotLocal, Name: "rich-message", Env: map[string]string{"TOKEN": "current"}}}, layers)
+	require.Equal(t, []runtimeSkillEnvLayer{{Source: agentV3SkillSourceBotLocal, Name: "alpha", Env: map[string]string{"TOKEN": "current"}}}, layers)
 }
 
 func TestLoadSkillRequiresCompleteCurrentPairedVisibleResponse(t *testing.T) {
@@ -489,7 +440,7 @@ func TestLoadSkillVisibilityIsLocalToParentAndChildModelInput(t *testing.T) {
 					require.Equal(t, !parentVisible, len(layers) == 1)
 				}
 				childSteps++
-				require.Equal(t, parentVisible, GetTurnContext(ctx).hasLoadedSkill("alpha"))
+				require.Equal(t, parentVisible, GetTurnContext(ctx).skills.loaded("alpha"))
 				return nil
 			}
 			child, err := NewCustomAgent(t.Context(), &CustomAgentConfig{Model: childModel, Tools: []tool.BaseTool{&loadSkillTool{}}, MaxSteps: 3, SkillAdmission: &agentV3SkillAdmission{}})
@@ -535,7 +486,7 @@ func TestLoadSkillReuseStillChecksCurrentCatalogAndAllowedSet(t *testing.T) {
 			out, err := loader.InvokableRun(ctx, `{"name":"alpha"}`)
 			require.NoError(t, err)
 			require.Equal(t, agentV3SkillUnavailableText, out)
-			require.False(t, tc.hasLoadedSkill("alpha"))
+			require.False(t, tc.skills.loaded("alpha"))
 			_, env := tc.runtimeEnvironment()
 			require.Empty(t, env)
 		})

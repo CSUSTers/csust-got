@@ -1,7 +1,6 @@
 package agentv3
 
 import (
-	"context"
 	"encoding/json"
 	"io"
 	"net/http"
@@ -12,7 +11,6 @@ import (
 	"csust-got/config"
 
 	"github.com/cloudwego/eino/components/tool"
-	"github.com/cloudwego/eino/schema"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -43,7 +41,7 @@ func TestSearXNGNativeToolSchemasAreExactAndDefaultOff(t *testing.T) {
 func TestSearXNGBuiltinRequiresEnableAndBuiltinInjection(t *testing.T) {
 	cfg := &config.AgentV3Config{Skills: config.AgentV3SkillsConfig{SearXNG: testSearXNGConfig("https://search.example.org")}}
 	snapshot := buildAgentV3BuiltinSkillSnapshot(nonRichAgentV3ChatConfig(), cfg)
-	require.Len(t, snapshot.Skills, 1)
+	require.Len(t, snapshot.Skills, 3)
 	skill := snapshot.Skills[0]
 	assert.Equal(t, "searxng", skill.Name)
 	assert.Equal(t, agentV3SkillSourceBuiltin, skill.Source)
@@ -58,7 +56,7 @@ func TestSearXNGBuiltinRequiresEnableAndBuiltinInjection(t *testing.T) {
 	assert.Empty(t, buildAgentV3BuiltinSkillSnapshot(nonRichAgentV3ChatConfig(), &noInjection).Skills)
 	noEnable := *cfg
 	noEnable.Skills.SearXNG.Enable = false
-	assert.Empty(t, buildAgentV3BuiltinSkillSnapshot(nonRichAgentV3ChatConfig(), &noEnable).Skills)
+	assert.Len(t, buildAgentV3BuiltinSkillSnapshot(nonRichAgentV3ChatConfig(), &noEnable).Skills, 2)
 
 	startup, err := loadAgentV3StartupSkillSnapshots(t.Context(), cfg, nil)
 	require.NoError(t, err)
@@ -83,7 +81,7 @@ func TestSearXNGToolsRequireSuccessfulCurrentTurnLoadWithZeroIO(t *testing.T) {
 		return searXNGNativeHTTPResponse(`{"results":[]}`), nil
 	})}
 	tools := buildAgentV3Tools(nonRichAgentV3ChatConfig(), &config.AgentV3Config{}, agentV3SkillCatalog{}, client)
-	tc := &TurnContext{V3: &AgentV3TurnState{SkillCatalog: searXNGNativeToolCatalog(t, false)}}
+	tc := &TurnContext{V3: &AgentV3TurnState{SkillCatalog: searXNGNativeToolCatalog(t)}}
 	ctx := WithTurnContext(t.Context(), tc)
 
 	for index, args := range []string{`{"query":"tea"}`, `{"query":"tea"}`, `{}`} {
@@ -96,7 +94,6 @@ func TestSearXNGToolsRequireSuccessfulCurrentTurnLoadWithZeroIO(t *testing.T) {
 	assert.Equal(t, agentV3SearXNGActivationRequired, out)
 	assert.Zero(t, getenvCalls.Load())
 	assert.Zero(t, transportCalls.Load())
-	assert.False(t, tc.richMessageSkillLoadedForFinal())
 
 	_, err = tools[0].(tool.InvokableTool).InvokableRun(t.Context(), `{"query":"tea"}`)
 	require.ErrorIs(t, err, errNoTurnContext)
@@ -104,7 +101,7 @@ func TestSearXNGToolsRequireSuccessfulCurrentTurnLoadWithZeroIO(t *testing.T) {
 	assert.Zero(t, transportCalls.Load())
 }
 
-func TestSearXNGToolsWorkAfterLoadAndDoNotAuthorizeRichOutput(t *testing.T) {
+func TestSearXNGToolsWorkAfterLoad(t *testing.T) {
 	oldConfig := config.BotConfig
 	config.BotConfig = &config.Config{AgentV3: &config.AgentV3Config{Enable: true}}
 	t.Cleanup(func() { config.BotConfig = oldConfig })
@@ -124,13 +121,12 @@ func TestSearXNGToolsWorkAfterLoadAndDoNotAuthorizeRichOutput(t *testing.T) {
 		}
 	}))
 	tools := buildAgentV3Tools(richAgentV3ChatConfig(), &config.AgentV3Config{}, agentV3SkillCatalog{}, client)
-	tc := &TurnContext{Config: richAgentV3ChatConfig(), V3: &AgentV3TurnState{SkillCatalog: searXNGNativeToolCatalog(t, true)}}
+	tc := &TurnContext{Config: richAgentV3ChatConfig(), V3: &AgentV3TurnState{SkillCatalog: searXNGNativeToolCatalog(t)}}
 	ctx := WithTurnContext(t.Context(), tc)
 
 	loaded, err := (&loadSkillTool{}).InvokableRun(ctx, `{"name":"searxng"}`)
 	require.NoError(t, err)
 	assert.Contains(t, loaded, `<loaded_skill name="searxng"`)
-	assert.False(t, tc.richMessageSkillLoadedForFinal())
 
 	web, err := tools[0].(tool.InvokableTool).InvokableRun(ctx, `{"query":"tea"}`)
 	require.NoError(t, err)
@@ -163,26 +159,6 @@ func TestSearXNGToolsWorkAfterLoadAndDoNotAuthorizeRichOutput(t *testing.T) {
 		})
 	}
 	assert.Equal(t, int32(3), calls.Load())
-
-	_, err = (&loadSkillTool{}).InvokableRun(ctx, `{"name":"rich-message"}`)
-	require.NoError(t, err)
-	assert.True(t, tc.richMessageSkillLoadedForFinal())
-}
-
-func TestSearXNGNativeToolsPrecedeAndShadowSameNameMCPO(t *testing.T) {
-	client := newSearXNGNativeToolTestClient(t, testRoundTripper(func(*http.Request) (*http.Response, error) {
-		return nil, assert.AnError
-	}))
-	configured := &searXNGNamedTestTool{name: agentV3ToolSearXNGWebSearch}
-	native := buildAgentV3Tools(nonRichAgentV3ChatConfig(), &config.AgentV3Config{}, agentV3SkillCatalog{}, client)
-	agent, err := NewCustomAgent(t.Context(), &CustomAgentConfig{
-		Name:     "search-chat",
-		Model:    &scriptedToolModel{turns: [][]*schema.Message{{schema.AssistantMessage("ok", nil)}}},
-		Tools:    append(native, configured),
-		MaxSteps: 4,
-	})
-	require.NoError(t, err)
-	assert.IsType(t, &searXNGWebSearchTool{}, agent.invokables[agentV3ToolSearXNGWebSearch])
 }
 
 func TestSearXNGSkillAndToolStateAreIsolatedAcrossTurns(t *testing.T) {
@@ -196,7 +172,7 @@ func TestSearXNGSkillAndToolStateAreIsolatedAcrossTurns(t *testing.T) {
 		return searXNGNativeHTTPResponse(`{"results":[]}`), nil
 	}))
 	webTool := buildAgentV3Tools(richAgentV3ChatConfig(), &config.AgentV3Config{}, agentV3SkillCatalog{}, client)[0].(tool.InvokableTool)
-	catalog := searXNGNativeToolCatalog(t, true)
+	catalog := searXNGNativeToolCatalog(t)
 	first := &TurnContext{Config: richAgentV3ChatConfig(), V3: &AgentV3TurnState{SkillCatalog: catalog}}
 	second := &TurnContext{Config: richAgentV3ChatConfig(), V3: &AgentV3TurnState{SkillCatalog: catalog}}
 	firstCtx, secondCtx := WithTurnContext(t.Context(), first), WithTurnContext(t.Context(), second)
@@ -210,13 +186,6 @@ func TestSearXNGSkillAndToolStateAreIsolatedAcrossTurns(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, agentV3SearXNGActivationRequired, secondOut)
 	assert.Equal(t, int32(1), calls.Load())
-	assert.False(t, first.richMessageSkillLoadedForFinal())
-	assert.False(t, second.richMessageSkillLoadedForFinal())
-
-	_, err = (&loadSkillTool{}).InvokableRun(firstCtx, `{"name":"rich-message"}`)
-	require.NoError(t, err)
-	assert.True(t, first.richMessageSkillLoadedForFinal())
-	assert.False(t, second.richMessageSkillLoadedForFinal())
 }
 
 func newSearXNGNativeToolTestClient(t *testing.T, transport http.RoundTripper) *searXNGClient {
@@ -226,21 +195,13 @@ func newSearXNGNativeToolTestClient(t *testing.T, transport http.RoundTripper) *
 	return client
 }
 
-func searXNGNativeToolCatalog(t *testing.T, includeRich bool) agentV3SkillCatalog {
+func searXNGNativeToolCatalog(t *testing.T) agentV3SkillCatalog {
 	t.Helper()
-	descriptors := []agentV3SkillDescriptor{{
+	snapshot, err := newAgentV3SkillSnapshot(agentV3SkillSourceBuiltin, []agentV3SkillDescriptor{{
 		Name:        "searxng",
 		Description: "Search through the configured SearXNG tools.",
 		Content:     "# SearXNG\nSearch through the configured SearXNG tools.\n",
-	}}
-	if includeRich {
-		descriptors = append(descriptors, agentV3SkillDescriptor{
-			Name:        "rich-message",
-			Description: "Render rich output.",
-			Content:     agentV3RichMessageSkillContract(true),
-		})
-	}
-	snapshot, err := newAgentV3SkillSnapshot(agentV3SkillSourceBuiltin, descriptors)
+	}})
 	require.NoError(t, err)
 	catalog, _, err := mergeAgentV3SkillSnapshots(snapshot)
 	require.NoError(t, err)
@@ -288,14 +249,4 @@ func requireSearXNGNativeToolFailure(t *testing.T, err error, name, category str
 	for _, forbidden := range []string{"invalid character", "unexpected end", "searXNGWebSearchArgs", "searXNGSuggestionsArgs", "searXNGInstanceInfoArgs", "https://", "secret-token", "/workspace/private", "client is unavailable"} {
 		assert.NotContains(t, err.Error(), forbidden)
 	}
-}
-
-type searXNGNamedTestTool struct{ name string }
-
-func (t *searXNGNamedTestTool) Info(context.Context) (*schema.ToolInfo, error) {
-	return &schema.ToolInfo{Name: t.name, Desc: "configured duplicate"}, nil
-}
-
-func (t *searXNGNamedTestTool) InvokableRun(context.Context, string, ...tool.Option) (string, error) {
-	return "configured", nil
 }

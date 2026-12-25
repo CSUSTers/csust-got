@@ -94,6 +94,11 @@ func TestCodecFullMessagesLongLinesAndSnapshot(t *testing.T) {
 	require.ErrorIs(t, ValidateCapture(bad, true), ErrCorrupt)
 	bad = TurnCapture{Delta: History(schema.UserMessage("input"), schema.AssistantMessage("", nil)), Complete: true}
 	require.ErrorIs(t, ValidateCapture(bad, true), ErrCorrupt)
+	call := schema.AssistantMessage("", []schema.ToolCall{{ID: "submit", Function: schema.FunctionCall{Name: "load_skill"}}})
+	submitted := TurnCapture{Delta: History(schema.UserMessage("input"), call, schema.ToolMessage("Submitted.", "submit")), Complete: true}
+	require.NoError(t, ValidateCapture(submitted, true))
+	submitted.Delta = submitted.Delta[:2]
+	require.ErrorIs(t, ValidateCapture(submitted, true), ErrCorrupt)
 }
 
 func TestFilesAtomicIsolationAndUnknownPreservation(t *testing.T) {

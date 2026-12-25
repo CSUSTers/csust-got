@@ -144,7 +144,11 @@ func (s *Service) LoadWithAcceptance(ctx context.Context, selection Selection, a
 	}
 	var pinned Pinned
 	defer func() {
-		if pinned.Lease.Token != "" && result.Parent == nil {
+		if result.Parent != nil {
+			return
+		}
+		result.SessionID = pinned.SessionID
+		if pinned.Lease.Token != "" {
 			loadErr = errors.Join(loadErr, s.release(selection.Scope, pinned.Lease))
 		}
 	}()
@@ -161,47 +165,8 @@ func (s *Service) LoadWithAcceptance(ctx context.Context, selection Selection, a
 		if len(pinned.Nodes) == 0 {
 			return ErrCorrupt
 		}
-		seen := map[NodeRef]bool{}
-		var archiveSize int64
-		for i, n := range pinned.Nodes {
-			if err := readCtx.Err(); err != nil {
-				return err
-			}
-			if n.Scope != selection.Scope || n.Ref.DAGID != pinned.Lease.DAGID || seen[n.Ref] {
-				return ErrCorrupt
-			}
-			seen[n.Ref] = true
-			if n.Size <= 0 || n.Size > maxArchiveBytes-archiveSize {
-				return fmt.Errorf("%w: session chain too large", ErrCorrupt)
-			}
-			archiveSize += n.Size
-			if i == 0 && n.Parent != nil || i > 0 && (n.Parent == nil || *n.Parent != pinned.Nodes[i-1].Ref) {
-				return ErrCorrupt
-			}
-			c, err := files.Read(n)
-			if err != nil {
-				return fmt.Errorf("%w: %w", ErrCorrupt, err)
-			}
-			if i == 0 {
-				b, err := replayRecords(c.Bootstrap)
-				if err != nil {
-					return err
-				}
-				messages = append(messages, b...)
-			}
-			d, err := replayRecords(c.Delta)
-			if err != nil {
-				return err
-			}
-			messages = append(messages, d...)
-			if len(messages) > maxArchiveRecords {
-				return fmt.Errorf("%w: too many history messages", ErrCorrupt)
-			}
-			for _, id := range n.ReplyMessageIDs {
-				ancestorReplyIDs[id] = struct{}{}
-			}
-		}
-		return ValidateHistory(messages)
+		_, messages, ancestorReplyIDs, err = readChain(readCtx, files, selection.Scope, pinned.Lease.DAGID, pinned.Nodes)
+		return err
 	})
 	if err == nil {
 		err = readCtx.Err()
@@ -241,9 +206,7 @@ func (s *Service) LoadWithAcceptance(ctx context.Context, selection Selection, a
 	}
 	confirmCtx, cancelConfirm := context.WithTimeout(op, s.options.OperationTimeout)
 	defer cancelConfirm()
-	err = s.files.WithScopeLock(confirmCtx, selection.Scope, func(*ScopeFiles) error {
-		return s.repo.ConfirmLoaded(confirmCtx, selection.Scope, pinned.Lease, s.options.LeaseDuration)
-	})
+	sessionID, err := s.repo.ConfirmLoaded(confirmCtx, selection.Scope, pinned.Lease, s.options.LeaseDuration)
 	if err == nil {
 		err = confirmCtx.Err()
 	}
@@ -265,7 +228,7 @@ func (s *Service) LoadWithAcceptance(ctx context.Context, selection Selection, a
 	s.parents[parent] = struct{}{}
 	s.mu.Unlock()
 	go parent.heartbeat()
-	return LoadResult{Messages: messages, Parent: parent}, nil
+	return LoadResult{Messages: messages, Parent: parent, SessionID: sessionID}, nil
 }
 
 func loadBaseline(messages []*schema.Message, loadOnly bool) ([]Record, error) {
@@ -362,9 +325,7 @@ func (s *Service) renewLease(ctx context.Context, scope Scope, lease Lease) erro
 			return nil
 		case <-ticker.C:
 			op, cancel := context.WithTimeout(ctx, s.options.OperationTimeout)
-			err := s.files.WithScopeLock(op, scope, func(*ScopeFiles) error {
-				return s.repo.Renew(op, scope, lease, s.options.LeaseDuration)
-			})
+			err := s.repo.Renew(op, scope, lease, s.options.LeaseDuration)
 			if err == nil {
 				err = op.Err()
 			}
@@ -411,45 +372,8 @@ func (s *Service) Replay(ctx context.Context, scope Scope, ref NodeRef) ([]Repla
 		if len(nodes) == 0 || nodes[len(nodes)-1].Ref != ref {
 			return ErrCorrupt
 		}
-		var messages []*schema.Message
-		var archiveSize int64
-		seen := map[NodeRef]bool{}
-		for i, n := range nodes {
-			if err := op.Err(); err != nil {
-				return err
-			}
-			if n.Scope != scope || n.Ref.DAGID != ref.DAGID || seen[n.Ref] {
-				return ErrCorrupt
-			}
-			seen[n.Ref] = true
-			if n.Size <= 0 || n.Size > maxArchiveBytes-archiveSize {
-				return fmt.Errorf("%w: session chain too large", ErrCorrupt)
-			}
-			archiveSize += n.Size
-			if i == 0 && n.Parent != nil || i > 0 && (n.Parent == nil || *n.Parent != nodes[i-1].Ref) {
-				return ErrCorrupt
-			}
-			c, err := files.Read(n)
-			if err != nil {
-				return fmt.Errorf("%w: %w", ErrCorrupt, err)
-			}
-			turn := ReplayTurn{Node: n}
-			if i == 0 {
-				if turn.Bootstrap, err = replayRecords(c.Bootstrap); err != nil {
-					return err
-				}
-				messages = append(messages, turn.Bootstrap...)
-			}
-			if turn.Delta, err = replayRecords(c.Delta); err != nil {
-				return err
-			}
-			messages = append(messages, turn.Delta...)
-			if len(messages) > maxArchiveRecords {
-				return fmt.Errorf("%w: too many history messages", ErrCorrupt)
-			}
-			turns = append(turns, turn)
-		}
-		return ValidateHistory(messages)
+		turns, _, _, err = readChain(op, files, scope, ref.DAGID, nodes)
+		return err
 	})
 	if err == nil {
 		err = op.Err()
@@ -460,10 +384,65 @@ func (s *Service) Replay(ctx context.Context, scope Scope, ref NodeRef) ([]Repla
 	return turns, nil
 }
 
+func readChain(ctx context.Context, files *ScopeFiles, scope Scope, dagID string, nodes []Node) (turns []ReplayTurn, messages []*schema.Message, ancestorReplyIDs map[int]struct{}, err error) {
+	dag, err := files.openDAG(dagID)
+	if err != nil {
+		return nil, nil, nil, fmt.Errorf("%w: %w", ErrCorrupt, err)
+	}
+	defer func() { err = errors.Join(err, dag.close()) }()
+
+	seen := make(map[NodeRef]bool, len(nodes))
+	turns = make([]ReplayTurn, 0, len(nodes))
+	ancestorReplyIDs = make(map[int]struct{})
+	var archiveSize int64
+	for i, n := range nodes {
+		if err := ctx.Err(); err != nil {
+			return nil, nil, nil, err
+		}
+		if n.Scope != scope || n.Ref.DAGID != dagID || seen[n.Ref] {
+			return nil, nil, nil, ErrCorrupt
+		}
+		seen[n.Ref] = true
+		if n.Size <= 0 || n.Size > maxArchiveBytes-archiveSize {
+			return nil, nil, nil, fmt.Errorf("%w: session chain too large", ErrCorrupt)
+		}
+		archiveSize += n.Size
+		if i == 0 && n.Parent != nil || i > 0 && (n.Parent == nil || *n.Parent != nodes[i-1].Ref) {
+			return nil, nil, nil, ErrCorrupt
+		}
+		c, err := dag.read(n)
+		if err != nil {
+			return nil, nil, nil, fmt.Errorf("%w: %w", ErrCorrupt, err)
+		}
+		turn := ReplayTurn{Node: n}
+		if i == 0 {
+			if turn.Bootstrap, err = replayRecords(c.Bootstrap); err != nil {
+				return nil, nil, nil, err
+			}
+			messages = append(messages, turn.Bootstrap...)
+		}
+		if turn.Delta, err = replayRecords(c.Delta); err != nil {
+			return nil, nil, nil, err
+		}
+		messages = append(messages, turn.Delta...)
+		if len(messages) > maxArchiveRecords {
+			return nil, nil, nil, fmt.Errorf("%w: too many history messages", ErrCorrupt)
+		}
+		for _, id := range n.ReplyMessageIDs {
+			ancestorReplyIDs[id] = struct{}{}
+		}
+		turns = append(turns, turn)
+	}
+	if err := ValidateHistory(messages); err != nil {
+		return nil, nil, nil, err
+	}
+	return turns, messages, ancestorReplyIDs, nil
+}
+
 func (s *Service) release(scope Scope, lease Lease) error {
 	ctx, cancel := context.WithTimeout(context.Background(), s.options.OperationTimeout)
 	defer cancel()
-	return s.files.WithScopeLock(ctx, scope, func(*ScopeFiles) error { return s.repo.Release(ctx, scope, lease) })
+	return s.repo.Release(ctx, scope, lease)
 }
 
 // Commit publishes a complete delivered turn, using a new root if its loaded parent was fenced.
@@ -515,7 +494,7 @@ func (s *Service) Commit(ctx context.Context, req CommitRequest) (Node, error) {
 			node = *published
 			return nil
 		}
-		reservation := Reservation{Scope: req.Scope, Agent: req.Agent, RunID: req.RunID}
+		reservation := Reservation{Scope: req.Scope, Agent: req.Agent, RunID: req.RunID, SessionID: req.SessionID}
 		if req.Parent != nil {
 			if req.Parent.alive() {
 				err = s.repo.Renew(op, req.Scope, req.Parent.lease, s.options.LeaseDuration)

@@ -24,10 +24,8 @@ services:
         mode: 0440
 
   agent-fetch-broker:
-    build:
-      context: .
-      dockerfile: agent-runtime/Dockerfile
-      target: broker
+    # Must be the same version as the Runtime.
+    image: ghcr.io/csusters/agent-fetch-broker:v0.3.0
     container_name: agent-fetch-broker
     restart: always
     profiles:
@@ -57,7 +55,8 @@ services:
       - AGENT_FETCH_RESPONSE_HEADER_MAX_BYTES=32768
       - AGENT_FETCH_RESPONSE_NETWORK_MAX_BYTES=16777216
       - AGENT_FETCH_RESPONSE_DECODED_MAX_BYTES=33554432
-      - AGENT_FETCH_MAX_DECOMPRESSION_RATIO=20
+      # A request takes up to about 27 MiB and the Broker itself 20 MiB of mem_limit.
+      - AGENT_FETCH_MAX_SESSIONS=8
       - AGENT_FETCH_DNS_TIMEOUT_MS=2000
       - AGENT_FETCH_CONNECT_TIMEOUT_MS=3000
       - AGENT_FETCH_FIRST_BYTE_TIMEOUT_MS=5000
@@ -66,6 +65,7 @@ services:
       - AGENT_FETCH_MAX_REQUESTS=20
       - AGENT_FETCH_MAX_REDIRECTS=5
       - AGENT_FETCH_AUDIT_PATH=/var/log/agent-fetch/audit.jsonl
+      - AGENT_FETCH_AUDIT_MAX_BYTES=10485760
       - AGENT_FETCH_AUDIT_FS_MAX_BYTES=${AGENT_FETCH_AUDIT_FS_MAX_BYTES:?Broker audit filesystem byte ceiling is required}
       - AGENT_FETCH_POLICY_VERSION=${AGENT_FETCH_POLICY_VERSION:?Fetch policy version is required}
     volumes:

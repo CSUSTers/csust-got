@@ -6,8 +6,10 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math/rand/v2"
 	"strconv"
 	"strings"
+	"time"
 
 	"csust-got/agent/session"
 
@@ -27,6 +29,7 @@ type sessionMeta struct {
 	Layout     int           `json:"layout"`
 	Scope      session.Scope `json:"scope"`
 	ID         string        `json:"id"`
+	SessionID  string        `json:"session_id,omitempty"`
 	Generation string        `json:"generation"`
 	State      string        `json:"state"`
 	LastActive int64         `json:"last_active"`
@@ -72,16 +75,28 @@ func sessionParseLatest(member string) (session.NodeRef, int64, error) {
 }
 
 type sessionTxn struct {
-	tx     *redis.Tx
-	ctx    context.Context
-	types  map[string]string
-	writes [][]any
+	tx         *redis.Tx
+	ctx        context.Context
+	types      map[string]string
+	writes     [][]any
+	verifyRead bool
 }
 
 func (r *AgentV3SessionRepository) atomic(ctx context.Context, fn func(*sessionTxn) error) error {
-	for range 32 {
+	for attempt := range 32 {
 		if err := ctx.Err(); err != nil {
 			return err
+		}
+		if attempt > 0 {
+			base := time.Duration(1<<min(attempt-1, 4)) * time.Millisecond
+			jitter := time.Duration(rand.IntN(2000)) * time.Microsecond
+			timer := time.NewTimer(base + jitter)
+			select {
+			case <-ctx.Done():
+				timer.Stop()
+				return ctx.Err()
+			case <-timer.C:
+			}
 		}
 		err := r.client.Watch(ctx, func(tx *redis.Tx) error {
 			t := &sessionTxn{tx: tx, ctx: ctx, types: map[string]string{}}
@@ -90,6 +105,9 @@ func (r *AgentV3SessionRepository) atomic(ctx context.Context, fn func(*sessionT
 			}
 			if err := ctx.Err(); err != nil {
 				return err
+			}
+			if len(t.writes) == 0 && !t.verifyRead {
+				return nil
 			}
 			_, err := tx.TxPipelined(ctx, func(p redis.Pipeliner) error {
 				if len(t.writes) == 0 {
@@ -120,25 +138,6 @@ func sessionRedisError(err error) error {
 		return fmt.Errorf("%w: Redis key type", session.ErrCorrupt)
 	}
 	return err
-}
-
-func sessionPureCorruption(err error) bool {
-	if joined, ok := err.(interface{ Unwrap() []error }); ok {
-		causes := joined.Unwrap()
-		if len(causes) == 0 {
-			return false
-		}
-		for _, cause := range causes {
-			if !sessionPureCorruption(cause) {
-				return false
-			}
-		}
-		return true
-	}
-	if cause := errors.Unwrap(err); cause != nil {
-		return sessionPureCorruption(cause)
-	}
-	return errors.Is(err, session.ErrCorrupt)
 }
 
 func (t *sessionTxn) check(keys map[string]string) error {

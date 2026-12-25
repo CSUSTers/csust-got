@@ -247,10 +247,10 @@ func setupAgentV3SessionTurn(tc *TurnContext) {
 	state.service = s.service
 	if save {
 		state.runID, state.baselineErr = session.NewID()
-	}
-	if save || load {
-		// Load-only turns also capture so a context-limit error can be attributed to the first model call.
 		state.capture = NewSessionCapture()
+	} else if load {
+		// Load-only turns only need a response count so a context-limit error can be attributed to the first model call.
+		state.capture = newSessionResponseCounter()
 	}
 	state.save = save
 	if !load {
@@ -438,37 +438,18 @@ func buildAgentV3LoadedInput(cc *CompiledAgent, tc *TurnContext, frame, replay [
 	return agentV3PreparedSessionInput{messages: append(frame, current...), currentStart: len(frame), imageRefs: tc.V3.ImageRefs}, nil
 }
 
-func isPureAgentV3SessionError(err, sentinel error) bool {
-	if joined, ok := err.(interface{ Unwrap() []error }); ok {
-		children := joined.Unwrap()
-		if len(children) == 0 {
-			return false
-		}
-		for _, child := range children {
-			if !isPureAgentV3SessionError(child, sentinel) {
-				return false
-			}
-		}
-		return true
-	}
-	if wrapped, ok := err.(interface{ Unwrap() error }); ok {
-		return isPureAgentV3SessionError(wrapped.Unwrap(), sentinel)
-	}
-	return errors.Is(err, sentinel)
-}
-
 func logAgentV3SessionLoadError(tc *TurnContext, err error) {
 	fields := []zap.Field{zap.String("agent", tc.Config.Name), zap.Int64("chat_id", tc.ChatID), zap.Error(err)}
-	if isPureAgentV3SessionError(err, session.ErrMiss) {
+	if session.IsPureError(err, session.ErrMiss) {
 		zap.L().Debug("agentv3: session miss; using legacy context", fields...)
-	} else if !isPureAgentV3SessionError(err, errAgentV3SessionContextOverflow) {
+	} else if !session.IsPureError(err, errAgentV3SessionContextOverflow) {
 		zap.L().Warn("agentv3: session load rejected or failed; using legacy context", fields...)
 	}
 }
 
 func setAgentV3SessionBaseline(tc *TurnContext, messages []*schema.Message, frameLen, currentStart int) {
 	state := tc.Session
-	if state == nil || state.capture == nil || state.baselineErr != nil {
+	if state == nil || !state.save || state.capture == nil || state.baselineErr != nil {
 		return
 	}
 	state.input = messages
@@ -495,13 +476,15 @@ func agentV3SessionArchive(state *agentV3SessionTurn, snapshot SessionCaptureRes
 	if !snapshot.Complete || len(state.input) == 0 {
 		return session.TurnCapture{}, errAgentV3SessionBaseline
 	}
-	// Match capture's SDK-specific normalization without erasing other Go runtime values.
-	baseline, err := cloneSessionCaptureMessages(state.input)
-	if err != nil {
-		return session.TurnCapture{}, err
-	}
-	if !reflect.DeepEqual(baseline, snapshot.Input) {
-		return session.TurnCapture{}, errAgentV3SessionBaseline
+	if !reflect.DeepEqual(state.input, snapshot.Input) {
+		// Match capture's SDK-specific normalization without erasing other Go runtime values.
+		baseline, err := cloneSessionCaptureMessages(state.input)
+		if err != nil {
+			return session.TurnCapture{}, err
+		}
+		if !reflect.DeepEqual(baseline, snapshot.Input) {
+			return session.TurnCapture{}, errAgentV3SessionBaseline
+		}
 	}
 	capture := session.TurnCapture{Complete: true}
 	index := 0
@@ -513,7 +496,7 @@ func agentV3SessionArchive(state *agentV3SessionTurn, snapshot SessionCaptureRes
 		for index < len(snapshot.Input) && snapshot.Input[index].Role == schema.System {
 			index++
 		}
-		if index >= len(snapshot.Input) || !reflect.DeepEqual(snapshot.Input[index], message) {
+		if index >= len(snapshot.Input) || (snapshot.Input[index] != message && !reflect.DeepEqual(snapshot.Input[index], message)) {
 			return session.TurnCapture{}, errAgentV3SessionModelMessagesChanged
 		}
 		switch state.kinds[index] {
@@ -598,18 +581,18 @@ func commitAgentV3Session(tc *TurnContext, sent []*tb.Message) bool {
 		return false
 	}
 	state := tc.Session
-	snapshot := state.capture.Snapshot()
+	snapshot := state.capture.resultView()
 	snapshot.Messages = agentV3ReplayableMessages(snapshot.Messages)
 	capture, err := agentV3SessionArchive(state, snapshot)
 	if err == nil {
 		ctx, cancel := context.WithTimeout(context.Background(), agentV3SessionCommitTimeout)
 		defer cancel()
 		var node session.Node
-		node, err = state.service.Commit(ctx, session.CommitRequest{Scope: state.scope, Agent: tc.Config.Name, RunID: state.runID, Parent: state.parent, Capture: capture, Receipt: session.DeliveryReceipt{MessageIDs: ids}})
+		node, err = state.service.Commit(ctx, session.CommitRequest{Scope: state.scope, Agent: tc.Config.Name, RunID: state.runID, SessionID: tc.SessionID, Parent: state.parent, Capture: capture, Receipt: session.DeliveryReceipt{MessageIDs: ids}})
 		if err == nil {
 			state.committed = true
 			// The next replay of this node is its full model input plus this turn's new messages.
-			scheduleAgentV3SessionCompaction(tc, node, append(slices.Clone(state.input), snapshot.Messages...))
+			scheduleAgentV3SessionCompaction(tc, node, append(slices.Clone(snapshot.Input), snapshot.Messages...))
 			return true
 		}
 	}

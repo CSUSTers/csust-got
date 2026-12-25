@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"sort"
 	"strconv"
+	"strings"
 	"unicode/utf8"
 )
 
@@ -89,7 +90,8 @@ func validateAgentV3SkillSnapshot(snapshot agentV3SkillSnapshot, expectedSource 
 	if !isAgentV3SkillSource(expectedSource) {
 		return agentV3SkillSnapshot{}, fmt.Errorf("%w: %q", errAgentV3InvalidSkillSource, expectedSource)
 	}
-	if snapshot.SchemaVersion != agentV3SkillSchemaVersion {
+	runtimeV2 := expectedSource == agentV3SkillSourceRuntimeGlobal && snapshot.SchemaVersion == agentV3RuntimeSkillSchemaV2
+	if snapshot.SchemaVersion != agentV3SkillSchemaVersion && !runtimeV2 {
 		return agentV3SkillSnapshot{}, fmt.Errorf("%w: schema version %d", errAgentV3InvalidSkillSnapshot, snapshot.SchemaVersion)
 	}
 	if len(snapshot.Skills) > agentV3SkillsMaxCount {
@@ -119,7 +121,11 @@ func validateAgentV3SkillSnapshot(snapshot agentV3SkillSnapshot, expectedSource 
 		if descriptor.SHA256 != agentV3SkillContentSHA256(descriptor.Content) {
 			return agentV3SkillSnapshot{}, fmt.Errorf("%w: skill %q content hash", errAgentV3InvalidSkillSnapshot, descriptor.Name)
 		}
-		if err := validateAgentV3FilesystemSkillDescription(expectedSource, descriptor); err != nil {
+		if runtimeV2 {
+			if strings.TrimSpace(descriptor.Description) == "" {
+				return agentV3SkillSnapshot{}, fmt.Errorf("%w: skill %q description is empty", errAgentV3InvalidSkillSnapshot, descriptor.Name)
+			}
+		} else if err := validateAgentV3FilesystemSkillDescription(expectedSource, descriptor); err != nil {
 			return agentV3SkillSnapshot{}, err
 		}
 

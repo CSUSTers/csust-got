@@ -3,6 +3,7 @@ package session
 import (
 	"context"
 	"errors"
+	"io/fs"
 )
 
 // Recover retries durable intents and already-deleting DAGs without claiming idle
@@ -25,7 +26,7 @@ func (s *Service) maintain(ctx context.Context, collectExpired bool) error {
 	catalog, cancel := context.WithTimeout(op, s.options.OperationTimeout)
 	scopes, err := s.repo.Scopes(catalog)
 	cancel()
-	if err != nil && !maintenancePureCorruption(err) {
+	if err != nil && !IsPureError(err, ErrCorrupt) {
 		return err
 	}
 	var failures []error
@@ -50,42 +51,54 @@ func (s *Service) maintain(ctx context.Context, collectExpired bool) error {
 	return errors.Join(op.Err(), errors.Join(failures...))
 }
 
-// maintainScope takes the scope lock once for intent recovery, once to claim or read
-// deleting DAGs, and then separately for each DAG removal so loads and commits interleave.
+// maintainScope skips locking idle scopes during Recover, runs pure-Redis ClaimDeleting/Deleting
+// outside the scope lock, and locks per DAG removal so loads and commits interleave.
 func (s *Service) maintainScope(ctx context.Context, scope Scope, collectExpired bool) error {
-	var recoveryErrors []error
-	err := s.files.WithScopeLock(ctx, scope, func(files *ScopeFiles) error {
-		var err error
-		recoveryErrors, err = s.recoverIntents(ctx, files, scope)
-		return err
-	})
-	if err != nil {
-		return errors.Join(err, errors.Join(recoveryErrors...))
+	checkPending, checkDeleting := true, true
+	if inspector, ok := s.repo.(MaintenanceInspector); ok {
+		hasPending, hasDeleting, err := inspector.HasMaintenanceWork(ctx, scope)
+		if err == nil {
+			checkPending = hasPending
+			checkDeleting = hasDeleting
+		}
 	}
+
+	var recoveryErrors []error
+	if checkPending {
+		err := s.files.WithScopeLock(ctx, scope, func(files *ScopeFiles) error {
+			var err error
+			recoveryErrors, err = s.recoverIntents(ctx, files, scope)
+			return err
+		})
+		if err != nil {
+			return errors.Join(err, errors.Join(recoveryErrors...))
+		}
+	}
+
 	var deletions []Deletion
-	err = s.files.WithScopeLock(ctx, scope, func(*ScopeFiles) error {
+	if collectExpired || checkDeleting {
 		var err error
 		if collectExpired {
 			deletions, err = s.repo.ClaimDeleting(ctx, scope, s.options.TTL)
 		} else {
 			deletions, err = s.repo.Deleting(ctx, scope)
 		}
-		if err != nil && !maintenancePureCorruption(err) {
-			return err
+		if err != nil && !IsPureError(err, ErrCorrupt) {
+			return errors.Join(err, errors.Join(recoveryErrors...))
 		}
 		if err != nil {
 			recoveryErrors = append(recoveryErrors, err)
 		}
-		return ctx.Err()
-	})
-	if err != nil {
-		return errors.Join(err, errors.Join(recoveryErrors...))
-	}
-	for _, deletion := range deletions {
-		if err = ctx.Err(); err != nil {
+		if err := ctx.Err(); err != nil {
 			return errors.Join(err, errors.Join(recoveryErrors...))
 		}
-		err = s.files.WithScopeLock(ctx, scope, func(files *ScopeFiles) error {
+	}
+
+	for _, deletion := range deletions {
+		if err := ctx.Err(); err != nil {
+			return errors.Join(err, errors.Join(recoveryErrors...))
+		}
+		err := s.files.WithScopeLock(ctx, scope, func(files *ScopeFiles) error {
 			return s.removeDeletion(ctx, files, scope, deletion)
 		})
 		if err != nil {
@@ -97,7 +110,7 @@ func (s *Service) maintainScope(ctx context.Context, scope Scope, collectExpired
 
 func (s *Service) recoverIntents(ctx context.Context, files *ScopeFiles, scope Scope) ([]error, error) {
 	intents, err := s.repo.Pending(ctx, scope)
-	if err != nil && !maintenancePureCorruption(err) {
+	if err != nil && !IsPureError(err, ErrCorrupt) {
 		return nil, err
 	}
 	var recoveryErrors []error
@@ -118,25 +131,6 @@ func (s *Service) recoverIntents(ctx context.Context, files *ScopeFiles, scope S
 		}
 	}
 	return recoveryErrors, ctx.Err()
-}
-
-func maintenancePureCorruption(err error) bool {
-	if joined, ok := err.(interface{ Unwrap() []error }); ok {
-		causes := joined.Unwrap()
-		if len(causes) == 0 {
-			return false
-		}
-		for _, cause := range causes {
-			if !maintenancePureCorruption(cause) {
-				return false
-			}
-		}
-		return true
-	}
-	if cause := errors.Unwrap(err); cause != nil {
-		return maintenancePureCorruption(cause)
-	}
-	return errors.Is(err, ErrCorrupt)
 }
 
 func (s *Service) removeDeletion(ctx context.Context, files *ScopeFiles, scope Scope, deletion Deletion) error {
@@ -163,19 +157,43 @@ func (s *Service) removeDeletion(ctx context.Context, files *ScopeFiles, scope S
 	if len(removeErrors) > 0 {
 		return errors.Join(removeErrors...)
 	}
-	for _, n := range deletion.Nodes {
-		if err := ctx.Err(); err != nil {
-			return errors.Join(err, errors.Join(removeErrors...))
-		}
-		if err := files.Remove(n); err != nil {
-			removeErrors = append(removeErrors, err)
-		}
+
+	dag, openErr := files.openDAG(deletion.DAGID)
+	if openErr != nil && !errors.Is(openErr, fs.ErrNotExist) {
+		return openErr
 	}
-	for _, i := range deletion.Intents {
-		if err := ctx.Err(); err != nil {
-			return errors.Join(err, errors.Join(removeErrors...))
+	if dag != nil {
+		removedAny := false
+		for _, n := range deletion.Nodes {
+			if err := ctx.Err(); err != nil {
+				return errors.Join(err, errors.Join(removeErrors...), dag.close())
+			}
+			removed, err := dag.removeNoSync(n)
+			if removed {
+				removedAny = true
+			}
+			if err != nil {
+				removeErrors = append(removeErrors, err)
+			}
 		}
-		if err := files.Remove(i.Node); err != nil {
+		for _, i := range deletion.Intents {
+			if err := ctx.Err(); err != nil {
+				return errors.Join(err, errors.Join(removeErrors...), dag.close())
+			}
+			removed, err := dag.removeNoSync(i.Node)
+			if removed {
+				removedAny = true
+			}
+			if err != nil {
+				removeErrors = append(removeErrors, err)
+			}
+		}
+		var syncErr error
+		if removedAny {
+			syncErr = dag.sync()
+		}
+		closeErr := dag.close()
+		if err := errors.Join(syncErr, closeErr); err != nil {
 			removeErrors = append(removeErrors, err)
 		}
 	}

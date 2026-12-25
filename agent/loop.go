@@ -9,24 +9,27 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"sort"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	einoopenai "github.com/cloudwego/eino-ext/components/model/openai"
 	"github.com/cloudwego/eino/components/model"
 	"github.com/cloudwego/eino/components/tool"
 	"github.com/cloudwego/eino/schema"
+	"github.com/samber/lo"
 	"go.uber.org/zap"
 )
 
-// CustomAgent is a hand-rolled tool-calling loop replacing eino react.Agent:
-// it streams every turn (not only the final), refuses tool calls on the final
-// step, detects duplicate tool calls and sanitises history before each model call.
+// CustomAgent runs a model and its tools within a per-invocation step budget.
 type CustomAgent struct {
 	name                   string
 	model                  model.ToolCallingChatModel
 	boundModel             model.ToolCallingChatModel
+	finalModel             model.ToolCallingChatModel
+	submits                bool
 	invokables             map[string]tool.InvokableTool
 	toolNames              []string
 	maxSteps               int
@@ -47,11 +50,15 @@ type CustomAgentConfig struct {
 	FinalReserve time.Duration
 	// SkillAdmission must match the installed loader; nil disables automatic restoration.
 	SkillAdmission *agentV3SkillAdmission
+	// Submits tells that the agent hands in its answers with the command bot submit.
+	Submits bool
 }
 
 const emptyModelResponseNotice = "（模型没有返回任何内容，请稍后重试。）"
 
 const stepLimitNotice = "\n\n（已达到本轮工具调用上限，剩余请求未执行。可换种问法或拆分任务再试。）"
+
+var errEmptyFinalResponse = errors.New("empty final response")
 
 // NewCustomAgent builds a CustomAgent.
 func NewCustomAgent(ctx context.Context, cfg *CustomAgentConfig) (*CustomAgent, error) {
@@ -96,12 +103,19 @@ func NewCustomAgent(ctx context.Context, cfg *CustomAgentConfig) (*CustomAgent, 
 		}
 	}
 
-	bound := cfg.Model
+	bound, final := cfg.Model, cfg.Model
 	if len(infos) > 0 {
 		var err error
 		bound, err = cfg.Model.WithTools(infos)
 		if err != nil {
 			return nil, fmt.Errorf("custom agent %q: bind tools: %w", cfg.Name, err)
+		}
+	}
+	if cfg.Submits {
+		var err error
+		final, err = cfg.Model.WithTools(lo.Filter(infos, func(info *schema.ToolInfo, _ int) bool { return info.Name == agentV3ToolBash }))
+		if err != nil {
+			return nil, fmt.Errorf("custom agent %q: bind bash: %w", cfg.Name, err)
 		}
 	}
 
@@ -110,6 +124,8 @@ func NewCustomAgent(ctx context.Context, cfg *CustomAgentConfig) (*CustomAgent, 
 		name:                   cfg.Name,
 		model:                  cfg.Model,
 		boundModel:             bound,
+		finalModel:             final,
+		submits:                cfg.Submits,
 		invokables:             invokables,
 		toolNames:              names,
 		maxSteps:               cfg.MaxSteps,
@@ -187,7 +203,7 @@ func (a *CustomAgent) runLoop(ctx context.Context, input []*schema.Message, sw *
 		defer sw.Close()
 	}
 
-	ctx = beginAgentV3SkillScope(ctx, false)
+	ctx = beginAgentV3SkillScope(ctx, isSubAgent(ctx))
 	history := a.sessionModelBaseline(ctx, input)
 	ctx = withAgentV3VisibleSkills(ctx, history)
 	restoreAgentV3VisibleSkills(ctx, a.skillAdmission)
@@ -196,7 +212,15 @@ func (a *CustomAgent) runLoop(ctx context.Context, input []*schema.Message, sw *
 
 	dupCounts := map[string]int{}
 	dupWarnInjected := false
+	reminded := false
+	var unsubmitted *schema.Message
 	reserve := a.effectiveFinalReserve(ctx)
+	toolBudgetCtx := ctx
+	if deadline, ok := ctx.Deadline(); ok && reserve > 0 {
+		var cancel context.CancelFunc
+		toolBudgetCtx, cancel = context.WithDeadline(ctx, deadline.Add(-reserve))
+		defer cancel()
+	}
 
 	for round := range a.maxSteps {
 		if err := ctx.Err(); err != nil {
@@ -219,19 +243,37 @@ func (a *CustomAgent) runLoop(ctx context.Context, input []*schema.Message, sw *
 
 		mdl := a.boundModel
 		if final {
-			mdl = a.model
+			mdl = a.finalModel
 		}
-		toolCtx := withAgentV3VisibleSkills(ctx, history)
-		assistantMsg, reasoningChunks, sendErr := a.streamTurnWithEmptyRetry(ctx, mdl, history, sw, round)
+		modelCtx := ctx
+		if unsubmitted != nil && GetTurnContext(ctx).Background {
+			modelCtx = toolBudgetCtx // A scheduled task has to report that reply before its deadline.
+		}
+		assistantMsg, reasoningChunks, sendErr := a.streamTurnWithEmptyRetry(modelCtx, mdl, history, sw, round)
+		if tc := GetTurnContext(ctx); a.submits && tc.answer.begun() && (assistantMsg == nil || len(assistantMsg.ToolCalls) == 0 && strings.TrimSpace(assistantMsg.Content) == "") {
+			// A part of the answer is out and nothing follows, so that part is the answer.
+			tc.submitted = true
+			finishCapture(context.WithoutCancel(ctx), sw, capture, end)
+			return
+		}
+		if unsubmitted != nil && (assistantMsg == nil || !lo.ContainsBy(assistantMsg.ToolCalls, isSubmission) && (final || len(assistantMsg.ToolCalls) == 0)) {
+			// The model answers the reminder without submitting: its first reply is the answer.
+			if closed := sw.Send(newClearStreamOutputMessage(), nil); closed {
+				return
+			}
+			capture.record(unsubmitted, false)
+			a.finishTurn(context.WithoutCancel(ctx), sw, capture, end, unsubmitted, []*schema.Message{unsubmitted})
+			return
+		}
 		if sendErr != nil {
 			sw.Send(nil, sendErr)
 			return
 		}
 		if assistantMsg == nil {
-			sw.Send(schema.AssistantMessage(emptyModelResponseNotice, nil), nil)
+			sendLoopFailure(ctx, sw, emptyModelResponseNotice)
 			return
 		}
-		if len(assistantMsg.ToolCalls) == 0 {
+		if len(assistantMsg.ToolCalls) == 0 && (!a.submits || reminded || final || deadlineWithinReserve(ctx, reserve) || GetTurnContext(ctx).answer.begun()) {
 			capture.record(assistantMsg, false)
 			a.finishTurn(ctx, sw, capture, end, assistantMsg, reasoningChunks)
 			return
@@ -241,14 +283,33 @@ func (a *CustomAgent) runLoop(ctx context.Context, input []*schema.Message, sw *
 			return
 		}
 
+		if len(assistantMsg.ToolCalls) == 0 {
+			// The capture keeps neither the reminder nor the reply before it, so that no later turn learns from them.
+			reminded = true
+			if strings.TrimSpace(assistantMsg.Content) != "" {
+				unsubmitted = assistantMsg
+				history = append(history, assistantMsg)
+			}
+			history = appendLoopGuidance(history, submitReminder)
+			continue
+		}
+
 		// The forced summary never sends these tool calls to the model, so they stay out of the capture too.
-		if final {
+		if final && (!a.submits || lo.NoneBy(assistantMsg.ToolCalls, isSubmission)) {
 			a.forceSummary(ctx, history, sw, capture, end)
 			return
 		}
 
-		if marker := buildStageMarker(ctx, assistantMsg.ToolCalls); marker != "" && shouldEmitStageMarker(ctx) {
-			updateProgressMessage(ctx, updateProgressArgs{Content: marker, Mode: progressModeReplace}, marker, wholeTextTypeCollapse)
+		if !lo.EveryBy(assistantMsg.ToolCalls, readsSubmitUsage) {
+			unsubmitted = nil // It works on or submits, so that reply is not the answer any more.
+		}
+
+		submitCtx := context.WithValue(withAgentV3VisibleSkills(ctx, history), modelResponseKey{}, assistantMsg)
+		toolCtx := withAgentV3VisibleSkills(toolBudgetCtx, history)
+		if !isSubAgent(ctx) && toolCtx.Err() == nil && shouldEmitStageMarker(ctx) {
+			if marker := buildStageMarker(ctx, assistantMsg.ToolCalls); marker != "" {
+				updateProgressMessage(ctx, updateProgressArgs{Content: marker, Mode: progressModeReplace}, marker, wholeTextTypeCollapse)
+			}
 		}
 
 		capture.record(assistantMsg, false)
@@ -264,11 +325,47 @@ func (a *CustomAgent) runLoop(ctx context.Context, input []*schema.Message, sw *
 		}
 		dupWarnInjected = sawNewDup
 
+		submitted := false
 		for _, tc := range assistantMsg.ToolCalls {
-			toolMsg := a.executeToolCall(toolCtx, tc)
+			// Every tool call must have a matching result before the next model request.
+			var toolMsg *schema.Message
+			switch {
+			case submitted:
+				toolMsg = schema.ToolMessage("[Tool Error] Not run: the answer is already submitted.", tc.ID, schema.WithToolName(tc.Function.Name))
+			case a.submits && isSubmission(tc):
+				toolMsg = a.executeToolCall(submitCtx, tc)
+				if !GetTurnContext(ctx).submitted && strings.HasPrefix(toolMsg.Content, "[Tool Error]") {
+					// Without a working shell the next text is the answer.
+					toolMsg.Content += submitFailedNotice
+					reminded = true
+				}
+			case final || toolCtx.Err() != nil || deadlineWithinReserve(ctx, reserve):
+				toolMsg = schema.ToolMessage("[Tool Error] Skipped to reserve time for the final answer.", tc.ID, schema.WithToolName(tc.Function.Name))
+			default:
+				toolMsg = a.executeToolCall(toolCtx, tc)
+			}
+			submitted = a.submits && GetTurnContext(ctx).submitted
 			history = append(history, toolMsg)
 			capture.record(toolMsg, false)
 		}
+		if submitted {
+			// The answer is in the chat, even if the time has run out meanwhile.
+			finishCapture(context.WithoutCancel(ctx), sw, capture, end)
+			return
+		}
+		if final {
+			a.forceSummary(ctx, history, sw, capture, end)
+			return
+		}
+	}
+}
+
+func finishCapture(ctx context.Context, sw *schema.StreamWriter[*schema.Message], capture *SessionCapture, end *schema.Message) {
+	if capture == nil {
+		return
+	}
+	if closed := sw.Send(end, nil); !closed {
+		capture.complete(ctx)
 	}
 }
 
@@ -316,18 +413,28 @@ func (a *CustomAgent) finishTurn(
 	capture *SessionCapture,
 	end *schema.Message,
 	assistantMsg *schema.Message,
-	reasoningChunks []*schema.Message,
+	chunks []*schema.Message,
 ) {
-	for _, rc := range reasoningChunks {
-		if closed := sw.Send(rc, nil); closed {
+	for _, chunk := range chunks {
+		if closed := sw.Send(chunk, nil); closed {
 			return
 		}
 	}
-	if capture != nil && completeSessionAssistant(assistantMsg) && ctx.Err() == nil {
-		if closed := sw.Send(end, nil); !closed {
-			capture.complete(ctx)
-		}
+	if completeSessionAssistant(assistantMsg) && ctx.Err() == nil {
+		finishCapture(ctx, sw, capture, end)
 	}
+}
+
+func sendLoopFailure(ctx context.Context, sw *schema.StreamWriter[*schema.Message], notice string) {
+	if tc := GetTurnContext(ctx); isSubAgent(ctx) || (tc != nil && tc.Background) {
+		if err := ctx.Err(); err != nil {
+			sw.Send(nil, err)
+			return
+		}
+		sw.Send(nil, errEmptyFinalResponse)
+		return
+	}
+	sw.Send(schema.AssistantMessage(notice, nil), nil)
 }
 
 // forceSummary runs one extra tool-free model call after a final round still produced tool calls.
@@ -339,7 +446,7 @@ func (a *CustomAgent) forceSummary(
 	end *schema.Message,
 ) {
 	if ctx.Err() != nil {
-		sw.Send(schema.AssistantMessage(stepLimitNotice, nil), nil)
+		sendLoopFailure(ctx, sw, stepLimitNotice)
 		return
 	}
 	history = appendLoopGuidance(history, forcedSummaryGuidance)
@@ -357,7 +464,7 @@ func (a *CustomAgent) forceSummary(
 				return
 			}
 		}
-		sw.Send(schema.AssistantMessage(stepLimitNotice, nil), nil)
+		sendLoopFailure(ctx, sw, stepLimitNotice)
 		return
 	}
 	capture.record(summary, false)
@@ -409,7 +516,7 @@ func (a *CustomAgent) streamOneTurn(
 	sw *schema.StreamWriter[*schema.Message],
 ) (*schema.Message, []*schema.Message, error) {
 	var opts []model.Option
-	if tc := GetTurnContext(ctx); tc != nil && tc.V3 != nil && tc.V3.PromptCacheKey != "" {
+	if tc := GetTurnContext(ctx); !isSubAgent(ctx) && tc != nil && tc.V3 != nil && tc.V3.PromptCacheKey != "" {
 		opts = append(opts, einoopenai.WithExtraFields(map[string]any{
 			"prompt_cache_key": tc.V3.PromptCacheKey,
 		}))
@@ -417,7 +524,8 @@ func (a *CustomAgent) streamOneTurn(
 	var finishSpan func(error, map[string]any)
 	if tc := GetTurnContext(ctx); tc != nil && tc.V3 != nil && tc.V3.Trace != nil {
 		runs, modelCalls := AgentConcurrencySnapshot()
-		finishSpan = tc.V3.Trace.StartSpan("model_stream", map[string]any{
+		finishSpan = tc.V3.Trace.StartSpan(ctx, "model_stream", map[string]any{
+			agentV3FieldAgent: a.name,
 			"message_count":   len(input),
 			"runs_in_flight":  runs,
 			"model_in_flight": modelCalls,
@@ -489,29 +597,24 @@ func (a *CustomAgent) streamOneTurn(
 		}
 		return nil, nil, fmt.Errorf("concat turn chunks: %w", err)
 	}
-	if tc := GetTurnContext(ctx); tc != nil && tc.V3 != nil && tc.V3.Trace != nil {
-		tc.V3.Trace.RecordUsage(merged)
-		if finishSpan != nil {
-			attrs := map[string]any{}
-			if merged.ResponseMeta != nil && merged.ResponseMeta.Usage != nil {
-				attrs["prompt_tokens"] = merged.ResponseMeta.Usage.PromptTokens
-				attrs["cached_tokens"] = merged.ResponseMeta.Usage.PromptTokenDetails.CachedTokens
-			}
-			if !tc.Background {
-				if preview, ok := agentV3TracePreview(merged.Content); ok {
-					attrs["output_preview"] = preview
-				}
-			}
-			finishSpan(nil, attrs)
+	if tc := GetTurnContext(ctx); finishSpan != nil {
+		attrs := map[string]any{}
+		if merged.ResponseMeta != nil && merged.ResponseMeta.Usage != nil {
+			attrs["prompt_tokens"] = merged.ResponseMeta.Usage.PromptTokens
+			attrs["cached_tokens"] = merged.ResponseMeta.Usage.PromptTokenDetails.CachedTokens
 		}
-	} else if finishSpan != nil {
-		finishSpan(nil, nil)
+		if !tc.Background && !isSubAgent(ctx) {
+			if preview, ok := agentV3TracePreview(merged.Content); ok {
+				attrs["output_preview"] = preview
+			}
+		}
+		finishSpan(nil, attrs)
 	}
 	return merged, reasoningChunks, nil
 }
 
 func buildStageMarker(ctx context.Context, calls []schema.ToolCall) string {
-	if len(calls) == 0 {
+	if len(calls) == 0 || hasUpdateProgressToolCall(calls) {
 		return ""
 	}
 	if tc := GetTurnContext(ctx); tc != nil && tc.V3 != nil {
@@ -564,20 +667,36 @@ func agentV3ToolStageLabel(call schema.ToolCall) string {
 	case agentV3ToolEdit:
 		return "正在编辑 runtime 文件"
 	case agentV3ToolBash:
+		if isSubmission(call) {
+			return ""
+		}
 		return toolCallStageLabel(call)
 	case agentV3ToolLoadSkill:
 		if name := extractToolCallStringArg(call.Function.Arguments, agentV3ToolSkillNameField); name != "" {
 			return "正在加载 skill: " + truncateStageText(maskDisplayURLs(name), 80)
 		}
 		return "正在加载 skill"
+	case agentV3ToolStageTelegramMedia:
+		return "正在暂存 Telegram 媒体文件"
+	case agentV3ToolUpdateProgress:
+		return ""
 	default:
 		return toolCallStageLabel(call)
 	}
 }
 
+func hasUpdateProgressToolCall(calls []schema.ToolCall) bool {
+	for _, call := range calls {
+		if strings.TrimSpace(call.Function.Name) == agentV3ToolUpdateProgress {
+			return true
+		}
+	}
+	return false
+}
+
 func toolCallStageLabel(call schema.ToolCall) string {
 	name := strings.TrimSpace(call.Function.Name)
-	if name == "" {
+	if name == "" || name == agentV3ToolUpdateProgress {
 		return ""
 	}
 	if name == agentV3ToolBash || strings.EqualFold(name, "bash") {
@@ -638,21 +757,26 @@ func shouldEmitStageMarker(ctx context.Context) bool {
 func (a *CustomAgent) executeToolCall(ctx context.Context, tc schema.ToolCall) *schema.Message {
 	name := tc.Function.Name
 	args := tc.Function.Arguments
+	t, ok := a.invokables[name]
+	sub, delegated := t.(*subAgentTool)
+	turn := GetTurnContext(ctx)
 	var finishSpan func(error, map[string]any)
-	if turn := GetTurnContext(ctx); turn != nil && turn.V3 != nil && turn.V3.Trace != nil {
+	var allowPreview bool
+	if turn != nil && turn.V3 != nil && turn.V3.Trace != nil {
 		turn.V3.Trace.RecordToolCall()
 		attrs := map[string]any{
-			"tool":      name,
-			"args_hash": hashString(args),
+			agentV3FieldAgent: a.name,
+			"tool":            name,
+			"args_hash":       hashString(args),
 		}
-		if !turn.Background && agentV3TraceToolPreviewAllowed(name) {
+		allowPreview = !turn.Background && !isSubAgent(ctx) && !delegated && agentV3TraceToolPreviewAllowed(name)
+		if allowPreview {
 			if preview, ok := agentV3TracePreview(args); ok {
 				attrs["args_preview"] = preview
 			}
 		}
-		finishSpan = turn.V3.Trace.StartSpan("tool_call", attrs)
+		finishSpan = turn.V3.Trace.StartSpan(ctx, "tool_call", attrs)
 	}
-	t, ok := a.invokables[name]
 	if !ok {
 		zap.L().Warn("agentv3/loop: model called unknown tool",
 			zap.String("agent", a.name),
@@ -675,26 +799,24 @@ func (a *CustomAgent) executeToolCall(ctx context.Context, tc schema.ToolCall) *
 
 	result, err := t.InvokableRun(WithSessionCapture(ctx, nil), args)
 	if err != nil {
-		toolErr := err
-		errText := err.Error()
-		if turn := GetTurnContext(ctx); turn != nil && turn.Background {
-			toolErr = errBackgroundTool
-			errText = toolErr.Error()
-		}
+		message := safeAgentError(err)
 		zap.L().Warn("agentv3/loop: tool invocation failed",
 			zap.String("agent", a.name),
 			zap.String("tool", name),
-			zap.Error(toolErr),
+			zap.String("error", message),
+			zap.String("error_type", fmt.Sprintf("%T", err)),
 		)
-		result = fmt.Sprintf(
-			"[Tool Error] %s\nPlease try a different approach or adjust parameters.",
-			errText,
-		)
+		if turn != nil && turn.Background {
+			message = "background tool invocation failed"
+		}
+		result = "[Tool Error] " + message
+		if delegated && sub.maxChars > 0 && utf8.RuneCountInString(result) > sub.maxChars {
+			result = string([]rune(result)[:sub.maxChars])
+		}
 	}
 	if finishSpan != nil {
 		attrs := map[string]any{"result_chars": len(result)}
-		turn := GetTurnContext(ctx)
-		if (turn == nil || !turn.Background) && agentV3TraceToolPreviewAllowed(name) {
+		if allowPreview {
 			if preview, ok := agentV3TracePreview(result); ok {
 				attrs["result_preview"] = preview
 			}
@@ -703,6 +825,66 @@ func (a *CustomAgent) executeToolCall(ctx context.Context, tc schema.ToolCall) *
 	}
 
 	return schema.ToolMessage(result, tc.ID, schema.WithToolName(name))
+}
+
+type safeToolError interface {
+	error
+	safeToolMessage() string
+}
+
+type safeDomainError string
+
+func (e safeDomainError) Error() string           { return string(e) }
+func (e safeDomainError) safeToolMessage() string { return string(e) }
+
+type safeDetailError struct {
+	cause error
+	msg   string
+}
+
+func (e safeDetailError) Error() string           { return e.msg }
+func (e safeDetailError) Unwrap() error           { return e.cause }
+func (e safeDetailError) safeToolMessage() string { return e.msg }
+
+// Upstream errors can contain request URLs, credentials and response bodies.
+func safeAgentError(err error) string {
+	if detail, ok := errors.AsType[safeDetailError](err); ok {
+		return detail.safeToolMessage()
+	}
+	for _, known := range []error{
+		context.Canceled, context.DeadlineExceeded, errModelStreamIdle, errEmptyFinalResponse, errSubAgentRequest,
+		errInvalidMsgID, errNegativeRecentSeconds, errNegativeAfterMessageID, errNegativeBeforeMessageID, errInvalidLimitFrom,
+		errRuntimeEnvCapability, errRuntimeEnvResponse, errRuntimeClientUnspecified, errUnknownTool, errTelegramRichMissingResult,
+	} {
+		if errors.Is(err, known) {
+			return known.Error()
+		}
+	}
+	if status, ok := modelErrorHTTPStatus(err); ok && status >= 100 && status <= 599 {
+		return fmt.Sprintf("HTTP %d", status)
+	}
+	if denial, ok := errors.AsType[groupMemoryDenialError](err); ok {
+		return denial.Error()
+	}
+	if searchErr, ok := errors.AsType[searXNGError](err); ok {
+		return searchErr.Error()
+	}
+	if message, ok := recoverableImageToolMessage(err); ok {
+		return message
+	}
+	if toolErr, ok := errors.AsType[safeToolError](err); ok {
+		return toolErr.safeToolMessage()
+	}
+	if _, ok := errors.AsType[net.Error](err); ok {
+		return "network request failed"
+	}
+	if _, ok := errors.AsType[*json.SyntaxError](err); ok {
+		return "invalid JSON"
+	}
+	if _, ok := errors.AsType[*json.UnmarshalTypeError](err); ok {
+		return "invalid argument type"
+	}
+	return agentV3OperationFailed
 }
 
 func agentV3TraceToolPreviewAllowed(name string) bool {
@@ -742,6 +924,9 @@ func (a *CustomAgent) computeGuidanceText(history []*schema.Message, isFinal, de
 		case guidanceHard:
 			parts = append(parts, finalTurnGuidance)
 		}
+	}
+	if a.submits && len(parts) > 0 {
+		parts = append(parts, submitGuidance)
 	}
 
 	return strings.Join(parts, "\n\n")

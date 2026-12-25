@@ -38,6 +38,8 @@ agents:
 
 默认设置适合“每次命令独立提问，回复回答时续聊”。若希望普通命令或 regex 也自动接着该 agent 的上一轮对话，设置 `load_context: true`。per-agent 的这两个开关不能禁止实际 reply 或回复 bot 消息的续聊；全局 `session.enable: false` 可以关闭完整会话，但也不是停止所有聊天数据保存的隐私总开关。
 
+模型请求通过 `User-Agent: csust-got-agent/v3` 标明协议版本，通过 `X-Session-Id` 传递以 `ses_` 开头的会话 ID。续聊、同一会话的分支、工具调用、子 agent、重试和后台压缩沿用同一个 ID，上下文超限后重建的会话也是。没有可续接的会话时，每次独立提问或定时任务执行都会生成新 ID。
+
 全局 `agent_v3.session.directory` 缺省为 `data/agent-sessions`，相对路径以进程启动工作目录为基准；`agent_v3.session.ttl` 缺省为 `24h`。目录和 TTL 的空字符串按缺省处理。非空 TTL 必须是严格为正的 Go duration 字符串，例如 `"24h"`、`"1h30m"`；不支持 `"1d"`，非法、溢出、零和负值都拒绝，不静默替换成默认值。部署前确认目录可写，并具备下文所述的锁和原子文件操作能力。
 
 未启用 Agent v3、没有实际启用的 v3 agent，或显式关闭 session 时，不创建 session store 或启动它的维护任务。有效配置下，目录、锁探测等 session 存储初始化失败只记录 Warn 并局部降级到原 `context_mode`，不因这一可选能力阻断其他 bot 功能；不保证 Redis 整体故障时原路径仍可用。非法配置仍拒绝，不属于这一降级。
@@ -61,11 +63,11 @@ reply 查不到目标节点时**不改查最近节点**。无节点、祖先链�
 
 [群记忆](agent_memory.md)每轮加载当前目录指引，只含分类、目录标题和用途说明。正文由模型按需召回。历史目录不回放；群记忆管理和召回的工具参数及结果不进入新归档，也不进入压缩摘要或保留轮次。同一轮的普通对话和其他工具调用仍可回放，模型已写进回答的记忆内容也可能作为对话保留。删除记忆不会重建会话链。
 
-历史工具调用不重新执行，也不消耗本轮工具预算。普通技能可按下述规则恢复本轮激活状态；`rich-message` 不自动恢复。每次发送 rich message 前，当前顶层调用必须显式成功调用 `load_skill("rich-message")`；历史加载记录或子 agent 的加载不构成授权。无论是否激活，`<telegram_rich_message>` 标签都不会原样发到 Telegram：未授权或未启用 rich 时发送 envelope 的纯文本回退，解析失败时剥去标签后发送内部文本。
+历史工具调用不重新执行，也不消耗本轮工具预算。普通技能可按下述规则恢复本轮激活状态；[`token-usage`](agent_token_usage.md#直接问-agent) 恢复的只是说明，用量要重新运行命令取得。
 
 在首个实际模型请求前，框架检查本次调用的真实输入。若其中存在配对的成功 `load_skill` 调用与相同来源、相同完整正文的工具结果，且技能仍在当前目录和当前 agent 的允许范围内，则自动恢复普通技能，无需模型再次调用 `load_skill`。恢复使用当前配置中的技能环境与权限，并按历史首次有效加载的顺序叠加环境层；不从历史正文提取环境配置。目录使用当前编译配置，不增加技能文件热加载。
 
-显式 `load_skill` 同样检查当前目录和权限；完整正文已可见时，只返回本轮激活确认并复用正文，否则返回全文。`rich-message` 始终要求本轮显式加载，但也可复用可见正文。用户引用、摘要、截断、短确认或过期正文均不构成完整正文依据。父子 agent 的激活状态和正文可见性相互隔离；子调用不继承父调用的技能环境，加载结果也不回写父级。压缩或 rebuild 丢失完整正文后，须重新显式加载。上述规则不改写已有归档，也不扩展工具 schema 或用户操作授权。
+显式 `load_skill` 同样检查当前目录和权限；完整正文已可见时，只返回本轮激活确认并复用正文，否则返回全文。`load_skill` 只有 `name` 一个参数；旧对话里带 `args` 的调用不执行任何操作，只返回全文。用 `bot submit --rich` 提交富文本要求 `submit` 的完整正文已可见，否则不发送并返回全文（见 [agent_delivery.md](agent_delivery.md#12-富文本--rich)），这样返回的全文同样算已可见。用户引用、摘要、截断、短确认或过期正文均不构成完整正文依据。父子 agent 的激活状态和正文可见性相互隔离；子调用不继承父调用的技能环境，加载结果也不回写父级。压缩或 rebuild 丢失完整正文后，须重新显式加载。上述规则不改写已有归档，也不扩展工具 schema 或用户操作授权。
 
 这项行为无需新增配置或迁移会话文件。技能正文或加载响应格式更新后，旧结果不再与当前版本完整匹配，需要重新显式加载一次；回滚也不改写归档，技能按回滚版本的激活规则运行。
 
@@ -130,7 +132,7 @@ context-length 错误的识别规则：OpenAI 风格 API 错误（eino-ext 或 g
 | `agent_v3.session.compact.model` | 配置项（`Model` 对象） | 无 | 回退该 agent 的 `format.progress_summary.model`；都没有则跳过压缩 | 无；模型 API key 与现有 model 配置相同方式提供 |
 | `agent_v3.session.context_overflow.patterns` | 配置项（正则列表） | 内置列表（覆盖 vLLM `maximum context length`、DeepSeek、Qwen 等） | 使用内置列表；空列表同样沿用内置值，非法正则启动时拒绝 | 无；迁移无需操作，回滚删除该键即可 |
 
-Redis key：复用 session 的分区布局（新 DAG 的 meta/nodes/intents/leases，scope 的 `messages`/`latest`/`runs`/`sequence`），节点 JSON 使用可选字段 `redirected_from`；`compact` 不另设 key 前缀或 TTL。文件：新 root 的 JSONL 写入同一 `session.directory`，受同样的锁与原子发布要求。
+压缩复用 session 的 Redis 分区和 TTL。新 DAG 的 `meta.session_id` 沿用原会话 ID，节点的 `redirected_from` 指向压缩来源。新 root 的 JSONL 写入同一 `session.directory`，受同样的锁与原子发布要求。
 
 每日 GC 新增 Redis key `<prefix>:agentv3:session:{<namespace>}:last_collection`（session 布局的全局区，无 TTL），保存最近一次成功每日回收的当地日期。升级后该 key 不存在，所以升级后**第一次在当地 02:00 之后启动**时会补跑一次完整 session GC：扫描所有 scope 的全部 DAG，每个 scope 受 `CollectTimeout`（默认 2m）限制；失败不写标记，每小时重试一次。此后恢复每日 02:00 节奏。回滚：旧版本忽略该 key，删除它也无副作用（下次新版本启动只会再补跑一次回收）。
 
@@ -138,18 +140,18 @@ Redis key：复用 session 的分区布局（新 DAG 的 meta/nodes/intents/leas
 
 ### 对已有部署的迁移步骤
 
-1. 升级前：无需迁移。旧版本写入的 DAG/JSONL 不变，未配置 `compact` 时代码路径与升级前一致。
+1. 无需手动迁移。已有会话在首次成功加载时自动补全 Redis 元数据中的 `session_id`，归档文件保持原样。旧版本会忽略该字段。
 2. 升级后：如要启用，先配置便宜模型（`compact.model` 或 agent 的 `progress_summary.model`），再把 `enable` 设为 `true`；观察 Info/Warn 日志确认摘要模型可用。阈值应低于 `context_overflow.max_tokens` 并为后续工具增长留余量。
 
 ### 回滚方式
 
-- 回滚到不含本功能的版本后，`compact` 键会作为未知配置键在启动时记 warning，可删除。已生成的压缩 root 是普通 root 节点，旧版本可以正常加载、续接；旧版本忽略 `redirected_from` 字段。被重定向的消息 ID 继续指向压缩 root（旧版本无法再从这些 ID 回到被压缩的旧节点，但旧 DAG 本身仍在，直到 TTL 回收）。不需要清理 Redis 或文件。
+- 回滚到不含本功能的版本后，`compact` 键会作为未知配置键在启动时记 warning，可删除。已生成的压缩 root 是普通 root 节点，旧版本可以正常加载、续接（答案用 `submit` 提交的除外，见 [agent_delivery.md](agent_delivery.md#回滚方式)）；旧版本忽略 `redirected_from` 字段。被重定向的消息 ID 继续指向压缩 root（旧版本无法再从这些 ID 回到被压缩的旧节点，但旧 DAG 本身仍在，直到 TTL 回收）。不需要清理 Redis 或文件。
 
 ## 保存内容与调用边界
 
-归档保存完整成功的**顶层模型轮次**，包括 user、普通工具调用及匹配结果、最终 assistant、推理和多模态字段。群记忆工具调用及结果单独排除。每个成功轮次写入独立的**增量 JSONL** 文件，后续节点不重复保存整条祖先链；根节点保留实际起始上下文。恢复时沿父链重建历史，单个增量文件不等于完整可恢复会话。Redis 分区不改变 JSONL 的统一读写路径；`schema.ParamsOneOf`、`schema.ToolInfo` 及 `schema.Message.MultiContent` 等正式 SDK 类型和字段，不是过时的 feature 数据。
+归档保存完整成功的**顶层模型轮次**，包括 user、普通工具调用及匹配结果、最终 assistant、推理和多模态字段。答案用 `bot submit` 提交时，它在 `bash` 调用的参数里，轮次以该调用的结果结尾。群记忆工具调用及结果单独排除。每个成功轮次写入独立的**增量 JSONL** 文件，后续节点不重复保存整条祖先链；根节点保留实际起始上下文。恢复时沿父链重建历史，单个增量文件不等于完整可恢复会话。Redis 分区不改变 JSONL 的统一读写路径；`schema.ParamsOneOf`、`schema.ToolInfo` 及 `schema.Message.MultiContent` 等正式 SDK 类型和字段，不是过时的 feature 数据。
 
-只有完整模型轮次且最终回答实际发送到 Telegram 成功、具有有效消息 ID 时才保存并发布节点。流式占位消息或中途更新成功不代表最终交付成功。半截流、错误提示、未完成工具链、取消或最终发送失败不得成为可回复节点。归档失败不重新运行模型、不重复发送回答，也不阻止仍独立运行的 `SaveResponse`、raw-turn 和 summary 保存机制。交付之后的提交、`SaveResponse` 与 raw-turn / summary 保存都使用独立的 10 秒期限（`context.WithoutCancel` 派生），不受此时可能已过期的本轮 context 影响。最终回答只部分交付（见 `docs/agent_delivery.md` §1.3）时，归档在最终回答之后**追加**一条框架写入的 assistant 消息 `<delivery_note>回答共 N 段，仅前 K 段成功发送；用户只看到了前 K 段。</delivery_note>`，不改写已发送的回答；用 assistant 角色是因为归档要求 Delta 以无工具调用的 assistant 消息结尾。raw-turn 回退保存只写入已交付段的原文拼接。`commitAgentV3Session` 返回节点是否发布成功并记录在本轮状态上：只有**加载了父节点且发布成功**的轮次才跳过 raw-turn / summary 的回退保存；父节点已加载但发布失败（Redis、文件或 10 秒超时）的轮次仍写入回退上下文。若该父节点是按 `load_context: true` 的最近节点选中的，发布失败后还会把它、同 agent 更早的节点，以及后台压缩期间从它发布、`redirected_from` 指向它的压缩 root 移出最近节点索引（节点和消息映射不变，回复这些回答仍能续聊；真正更新的其他提交保留），使下一次非 reply 调用未命中、走包含这一轮 raw turn 的回退上下文并保存新 root；否则下一次又会加载同一父节点、跳过 raw turns，这一轮就永远到不了模型。
+只有完整模型轮次且最终回答实际发送到 Telegram 成功、具有有效消息 ID 时才保存并发布节点。流式占位消息或中途更新成功不代表最终交付成功。半截流、错误提示、未完成工具链、取消或最终发送失败不得成为可回复节点。归档失败不重新运行模型、不重复发送回答，也不阻止仍独立运行的 `SaveResponse`、raw-turn 和 summary 保存机制。交付之后的提交、`SaveResponse` 与 raw-turn / summary 保存都使用独立的 10 秒期限（`context.WithoutCancel` 派生），不受此时可能已过期的本轮 context 影响。最终回答只部分交付（见 `docs/agent_delivery.md` §2.3）时，归档在最终回答之后**追加**一条框架写入的 assistant 消息 `<delivery_note>回答共 N 段，仅前 K 段成功发送；用户只看到了前 K 段。</delivery_note>`，不改写已发送的回答；用 assistant 角色是因为归档要求 Delta 以无工具调用的 assistant 消息或工具结果结尾。raw-turn 回退保存只写入已交付段的原文拼接。`commitAgentV3Session` 返回节点是否发布成功并记录在本轮状态上：只有**加载了父节点且发布成功**的轮次才跳过 raw-turn / summary 的回退保存；父节点已加载但发布失败（Redis、文件或 10 秒超时）的轮次仍写入回退上下文。若该父节点是按 `load_context: true` 的最近节点选中的，发布失败后还会把它、同 agent 更早的节点，以及后台压缩期间从它发布、`redirected_from` 指向它的压缩 root 移出最近节点索引（节点和消息映射不变，回复这些回答仍能续聊；真正更新的其他提交保留），使下一次非 reply 调用未命中、走包含这一轮 raw turn 的回退上下文并保存新 root；否则下一次又会加载同一父节点、跳过 raw turns，这一轮就永远到不了模型。
 
 delegate/subagent **不接入交互 session**。任何工具启动的嵌套 agent 调用都不继承顶层捕获器，不以工具名称判断；子调用内部不加载或保存 DAG、不建立 session 租约，其私有内层 history 不进入顶层归档。顶层模型发出的工具请求及其返回结果，仍作为**普通顶层工具消息**随完整成功的顶层轮次保存，不展开子调用内部 history。后台 cron 同样不加载或保存交互 session。
 

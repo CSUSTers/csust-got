@@ -122,6 +122,9 @@ func DeleteMessage(m *tb.Message) {
 
 // GetName can get user's name.
 func GetName(user *tb.User) string {
+	if user == nil {
+		return ""
+	}
 	name := user.FirstName
 	if user.LastName != "" {
 		name += " " + user.LastName
@@ -137,7 +140,8 @@ func CanRestrictMembers(chat *tb.Chat, user *tb.User) bool {
 			zap.Int64("userID", user.ID), zap.Error(err))
 		return false
 	}
-	return member.CanRestrictMembers
+	// Telegram does not list the rights of the owner, who has all of them.
+	return member.Role == tb.Creator || member.CanRestrictMembers
 }
 
 // RandomChoice - rand one from slice.

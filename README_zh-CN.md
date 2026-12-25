@@ -3,8 +3,8 @@
 [![Go Report](https://goreportcard.com/badge/github.com/csusters/csust-got)](https://goreportcard.com/report/github.com/csusters/csust-got)
 [![codebeat badge](https://codebeat.co/badges/4d134b7f-e345-4378-b00d-7ab2177b94bc)](https://codebeat.co/projects/github-com-csusters-csust-got-master)
 
-![GitHub Workflow Status](https://img.shields.io/github/actions/workflow/status/CSUSTers/csust-got/test.yml?branch=master&label=Test%20%7C%20master)
-![GitHub Workflow Status](https://img.shields.io/github/actions/workflow/status/CSUSTers/csust-got/test.yml?branch=dev&label=Test%20%7C%20dev)
+[![Build and Deploy (master)](https://img.shields.io/github/actions/workflow/status/CSUSTers/csust-got/push.yml?branch=master&label=CI%20%7C%20master)](https://github.com/CSUSTers/csust-got/actions/workflows/push.yml)
+[![Build and Deploy (dev)](https://img.shields.io/github/actions/workflow/status/CSUSTers/csust-got/push.yml?branch=dev&label=CI%20%7C%20dev)](https://github.com/CSUSTers/csust-got/actions/workflows/push.yml)
 
 ![GitHub language count](https://img.shields.io/github/languages/count/csusters/csust-got)
 ![GitHub](https://img.shields.io/github/license/csusters/csust-got)
@@ -24,12 +24,10 @@
 - 🔧 灵活的配置系统
 - 🎯 正则表达式触发器
 - 🛡️ 完善的权限管理
-- 🔗 MCP (Model Context Protocol) 支持
 
 ## 系统要求
 
 - Go 1.27+
-- Rust 1.95+（仅在从源码构建或验证 Agent Runtime 时需要）
 - Redis
 - Docker Engine 与 Docker Compose v2（推荐）
 
@@ -51,6 +49,8 @@ cd csust-got
 `AGENT_RUNTIME_TOKEN`、`AGENT_RUNTIME_CGROUP_PARENT`、`AGENT_RUNTIME_WORKSPACE_MAX_BYTES`、`AGENT_RUNTIME_WORKSPACE_FS_MAX_BYTES`、`AGENT_RUNTIME_LOG_FS_MAX_BYTES`、`AGENT_RUNTIME_WORKSPACE_HOST_ROOT`、`AGENT_RUNTIME_LOG_HOST_ROOT` 和 `AGENT_RUNTIME_CGROUP_HOST_ROOT`。
 
 主机上的聚合/委派 cgroup，以及受限的工作区和 Runtime 日志挂载根目录必须预先存在。Compose 不会创建它们。完整主机验证属于下文受控 Fetch 的预检；只有这些基础输入时，不要声称主机已通过验证。
+
+想单独部署 Runtime，或者让几个 Bot 各用一套，见[单独部署 Runtime](docs/agent_runtime_deployment.md)。
 
 然后启动基础部署。Fetch 保持禁用：
 
@@ -75,37 +75,25 @@ make build
 ./got
 ```
 
-如需直接验证源码，请使用受支持的 Linux 构建环境。生产用 Agent Runtime 构建仅支持 Linux：
-
-```bash
-go build ./...
-cargo build --manifest-path agent-runtime/Cargo.toml --locked --release --bins
-```
-
 ## 升级
 
-已提交的 Compose 文件会从源码构建 Runtime；启用 Fetch 覆盖文件时也会从源码构建 Broker。请先更新源码检出，再重新构建并启动基础部署：
+Compose 文件使用发布的镜像。Runtime 和 Broker 固定在 [`CSUSTers/agent-runtime`](https://github.com/CSUSTers/agent-runtime) 的一个版本，两者必须相同。修改标签之前，先读它的[变更记录](https://github.com/CSUSTers/agent-runtime/blob/master/CHANGELOG.md)。
 
 ```bash
 git pull --ff-only
-docker compose build --pull agent-runtime
+docker compose pull
 docker compose up -d
 ```
 
-对于受控 Fetch 部署，请使用覆盖文件重建两个从源码构建的服务：
+受控 Fetch 部署要带上覆盖文件：
 
 ```bash
 git pull --ff-only
-docker compose --profile agent-fetch -f docker-compose.yml -f docker-compose.fetch.yml build --pull agent-runtime agent-fetch-broker
-docker compose --profile agent-fetch -f docker-compose.yml -f docker-compose.fetch.yml up -d
-```
-
-`docker compose pull` 不会更新从源码构建的 Runtime 或 Broker。对于由运维人员维护镜像的部署，请将仅限该部署的 `build:` 条目替换为匹配的 Bot、Runtime，以及启用 Fetch 时的 Broker 镜像标签。拉取这些匹配的镜像标签后，再启动同一部署：
-
-```bash
 docker compose --profile agent-fetch -f docker-compose.yml -f docker-compose.fetch.yml pull
 docker compose --profile agent-fetch -f docker-compose.yml -f docker-compose.fetch.yml up -d
 ```
+
+Runtime 移到独立仓库之前的检出会留下不再使用的 `agent-runtime/` 目录，见[迁移步骤](docs/deployment_checklist.md#runtime-改用发布的镜像)。
 
 ## 配置
 
@@ -131,7 +119,7 @@ agent_v3:
 
 首次运行 validator 前，必须提供完整的 Runtime 与受控 Fetch 主机约定。即使基础 Fetch 默认关闭，validator 仍会无条件要求 `AGENT_FETCH_AUDIT_HOST_ROOT`、`AGENT_FETCH_HMAC_SECRET_FILE`、`AGENT_FETCH_AUDIT_FS_MAX_BYTES`、`AGENT_FETCH_DNS_SERVERS` 和 `AGENT_FETCH_EXTRA_DENY_CIDRS`，以及上文列出的 Runtime 输入。`AGENT_FETCH_ENABLE` 和 `AGENT_FETCH_POLICY_VERSION` 不是 validator 输入。主机上的聚合/委派 cgroup 和全部受限挂载根目录（包括 Fetch 审计根目录）必须预先存在。Compose 和 validator 都不会创建主机路径或迁移数据。
 
-请以 root 身份在目标原生 Linux 主机上运行只读 validator，然后仅使用覆盖文件和 profile 启动受控 Fetch：
+先加载 Runtime 仓库里的[防火墙规则](https://github.com/CSUSTers/agent-runtime/blob/v0.3.0/deploy/agent-fetch-egress.nft)，并把 `AGENT_FETCH_EXTRA_DENY_CIDRS` 里的地址加进规则的集合，见 [Fetch 的说明](https://github.com/CSUSTers/agent-runtime/blob/v0.3.0/docs/fetch.md#防火墙)。请以 root 身份在目标原生 Linux 主机上运行只读 validator，然后仅使用覆盖文件和 profile 启动受控 Fetch：
 
 ```bash
 bash scripts/validate-agent-runtime-host.sh
@@ -141,23 +129,22 @@ bash scripts/validate-agent-runtime-host.sh
 docker compose --profile agent-fetch -f docker-compose.yml -f docker-compose.fetch.yml up -d
 ```
 
-模型和 MCP 工具是通过已注册 schema 直接发起的模型工具调用。Runtime Fetch 则在 Bash 环境中运行 `/usr/local/bin/fetch`，并通过 `bash` 工具调用，概念上为 `bash(command="fetch GET ...")`。名为 `fetch` 的 MCP/MCPO 工具是独立能力，不经过 Runtime Egress Broker。若要求 Runtime Broker 成为唯一的 Web 出站策略边界，请为该 Agent 移除或禁用 fetch 类 MCP 工具。
+模型工具是通过已注册 schema 直接发起的模型工具调用。Runtime Fetch 则在 Bash 环境中运行 `/usr/local/bin/fetch`，并通过 `bash` 工具调用，概念上为 `bash(command="fetch GET ...")`。
 
-Shell 的直接 IPv4 和 IPv6 访问会被拒绝，Bash CLI 通过继承的 Unix FD 访问 Runtime 代理；只有 Broker 可以公共出站，并执行 SSRF、DNS、重定向、预算和审计控制。MCP fetch 不走这一路径。
+Shell 的直接 IPv4 和 IPv6 访问会被拒绝，Bash CLI 通过继承的 Unix FD 访问 Runtime 代理；只有 Broker 可以公共出站，并执行 SSRF、DNS、重定向、预算和审计控制。
 
-PRoot 会创建并执行临时 loader，因此 Runtime 的 `/tmp` 必须可执行。基础 Compose 部署通过 `/tmp:rw,exec,nosuid,nodev,size=64m,mode=1777` 满足这一仅限部署的兼容性要求；它不会新增 Runtime readiness gate。
+Runtime 从 0.3.0 起默认使用 `namespace`，命名空间不可用时不提供 Bash。设置 `AGENT_RUNTIME_BASH_SANDBOX=auto` 或 `proot` 才会使用隔离较弱的 PRoot，Compose 保留了它需要的可执行 `/tmp`。Seccomp、Ubuntu AppArmor、配置优先级、状态检查和回滚见 [Bash 沙箱：部署与配置](docs/deployment_checklist.md#bash-沙箱部署与配置)。
 
 在生产环境启用 Fetch 前，请在目标原生 Linux 主机上运行以下推荐的部署检查：
 
 ```bash
 bash scripts/validate-agent-runtime-host.sh
 bash scripts/test-agent-runtime-compose.sh
-bash scripts/agent-runtime-attack-matrix.sh
 ```
 
-validator、Compose/static 测试和攻击矩阵都是部署检查，而不是 Runtime gate：Runtime 不会动态读取或根据其回执进行 gate。每个命令应以 0 退出，攻击矩阵应报告 `fail=0 skipped=0`，且清理后不应留下任何残留物。主机 validator 接受等价的 nftables reject 渲染，例如 `iifname "br-agent-fetch" reject with icmp port-unreachable`；但它仍要求精确的 bridge 匹配、所需 deny set、hook/priority/policy，以及紧跟预期匹配后的 reject verdict。不要为规避 PRoot 问题而使用 `privileged`、Docker `seccomp=unconfined`、AppArmor unconfined 或 `SYS_PTRACE`，除非已单独接受其风险。生产 Fetch 启用前，必须对待部署版本在目标原生 Linux 主机取得并保存完整验证回执，再经运维批准；文档或本地 fixture 不能证明生产验收通过。完整威胁模型和部署约定见 [Agent Runtime Fetch Egress 设计](docs/superpowers/specs/2026-08-25-agent-runtime-fetch-egress-design.md)。
+validator 和 Compose 静态测试都是部署检查，而不是 Runtime gate。每个命令应以 0 退出。沙箱和 Fetch 本身的测试在 Runtime 仓库里。主机 validator 接受等价的 nftables reject 渲染，例如 `iifname "br-agent-fetch" reject with icmp port-unreachable`；但它仍要求精确的 bridge 匹配、所需 deny set、hook/priority/policy，以及紧跟预期匹配后的 reject verdict。不要为规避 PRoot 问题而使用 `privileged`、Docker `seccomp=unconfined`、AppArmor unconfined 或 `SYS_PTRACE`，除非已单独接受其风险。威胁模型和接受的风险见 Runtime 仓库的[安全](https://github.com/CSUSTers/agent-runtime/blob/v0.3.0/docs/security.md)和 [Fetch](https://github.com/CSUSTers/agent-runtime/blob/v0.3.0/docs/fetch.md)。
 
-Agent Runtime 工作流会发布 `ghcr.io/csusters/agent-runtime:<tag>` 和 `ghcr.io/csusters/agent-fetch-broker:<tag>`。`dev` 分支发布 `dev` 和 `latest-dev`，已发布的 release 发布其 release tag 和 `latest`。
+独立的 [`CSUSTers/agent-runtime`](https://github.com/CSUSTers/agent-runtime) 仓库的工作流会发布 `ghcr.io/csusters/agent-runtime:<tag>` 和 `ghcr.io/csusters/agent-fetch-broker:<tag>`。分支推送发布 `<branch>` 和 `latest-<branch>`（例如 `master` 和 `latest-master`），已发布的 release 发布其 release tag 和 `latest`。
 
 ### Skills、原生 SearXNG 与 Fetch User-Agent
 
@@ -174,13 +161,13 @@ agent_v3:
 
 `agent_v3.skills.root` 是 Bot-local root，`runtime_global` 控制可选的
 Runtime-global snapshot。三个来源按固定优先级
-`builtin > bot-local > runtime-global` 合并。同一来源中 malformed 或重复的
-skill 会令拥有该来源的进程启动失败。跨来源重名不会失败，优先级较高的 skill
+`builtin > bot-local > runtime-global` 合并。格式错误或重复的
+Bot-local skill 会令 Bot 启动失败，Runtime 则跳过格式错误的 skill。跨来源重名不会失败，优先级较高的 skill
 获胜，并记录不含 skill 正文的 shadow warning。
 
 每个 filesystem skill 必须恰好位于 `<root>/<canonical-name>/SKILL.md`，名称
 匹配 `^[a-z0-9][a-z0-9-]{0,63}$`。loader 会忽略 root 中的普通文件，例如
-`README.md`，但 malformed 的直接子目录会使该来源失败。它不递归、不跟随
+`README.md`，但不会忽略格式错误的直接子目录。它不递归、不跟随
 symlink，也不要求 YAML/frontmatter。`SKILL.md` 必须是非空 UTF-8，单个上限
 64 KiB；每个来源最多 128 个 skill、最多 1 MiB 正文。description 取第一条
 非空、非 ATX heading 的 prose line，去除首尾空白并限制为 200 个 Unicode rune。
@@ -208,8 +195,9 @@ snapshot 或 prompt；格式错误使所属服务启动失败，更新后须重�
 Bot-local skill 不会使 Bash 带 env；Runtime-global skill 的 `.env` 只有 Runtime
 可见，加载后总是需要版本 1。不要将一个 endpoint
 混合路由到新旧版本；保护 Bot 到 Runtime 的 HTTP 链路并禁止记录含密钥的请求体。
-当前 `/skills` 挂载允许 Bash 在激活前读取 skill 文件：`load_skill` 不是密钥
-访问授权边界，Bash 输出及获许可的 Fetch 请求也能外发值。不要在共享 Runtime
+尽管 Runtime 已在 `/v1/read` 与 `/v1/grep` 中禁止访问 `/skills/**/.env` 并在
+两个 Bash 后端中遮蔽已发现的 `.env`，`/skills` 下其余文件仍可读，且激
+活后 Bash 输出及获许可的 Fetch 请求仍可能外发环境变量值。不要在共享 Runtime
 的目录放置需要对其他命令保密的凭据。仓库 Compose 不挂载 Bot-local root。
 
 #### Runtime-global 上线与挂载
@@ -238,8 +226,7 @@ builtin skill，并为一个固定配置实例注册以下且仅以下原生 too
 - `searxng_instance_info`
 
 模型每一轮都必须先成功调用 `load_skill("searxng")`，才可使用其中任何 tool。
-激活前不会进行任何 HTTP I/O，包括 DNS、连接和读取凭据。若 MCPO tool 同名，
-原生 tool 获胜并记录 warning。MCPO 保留，其他 tools 仍可用。
+激活前不会进行任何 HTTP I/O，包括 DNS、连接和读取凭据。
 
 配置位于 `agent_v3.skills.searxng`：`enable`、`base_url`、`username_env`、
 `password_env`、`timeout`、`max_response_bytes`、`max_results`、
@@ -256,7 +243,7 @@ safesearch 0、1 或 2，以及非空、无控制字符且最多 512 bytes 的 u
 response format 只能是 `text` 或 `json`。
 
 SearXNG 不支持多实例、failover、fanout、cache、HTML fallback、proxy 或 browser
-solver。它不会新增 generic URL reader。本工作不会移除 MCPO。
+solver。它不会新增 generic URL reader。
 
 #### Fetch Broker User-Agent
 
@@ -272,7 +259,7 @@ caller 值获胜，且不会加入默认值。这不会加入更广泛的 browse
 emulation：不会注入 `Accept`、`Accept-Language`、Client Hints、cookies 或其他
 browser 行为。
 
-host validator、Compose/static checks 和 attack matrix 只是推荐的部署证据，绝不
+host validator 和 Compose 静态检查只是推荐的部署证据，绝不
 成为 Bot 或 Runtime 的基础启动、readiness 或 activation gate。主机条件不满足时，
 运维人员仍可运行基础部署，但不得声称这些部署检查已通过。
 
@@ -308,8 +295,15 @@ github - <Key Words> 在github搜索...
 
 ``` text
 chat - <text> 聊会天呗
+sear - <text> 先用搜索工具查证再回答
+whatis - <text> 简明解释一个概念（也支持正则触发）
 think - <text> 深度思考模式
 summary - 总结回复的内容（需要回复消息使用）
+trace_last - 查看最近一次 Agent v3 trace 摘要【Admin】
+token_usage - 查看本聊天各模型的 token 用量；回复 agent 的回答时查看该对话串的用量
+context_cache - 查看最近一次 Agent v3 上下文缓存摘要【Admin】
+runtime_status - 查看远程 Agent Runtime 状态【Admin】
+runtime_reset - confirm 重置本聊天的 Agent Runtime 工作区【Admin】
 ```
 
 ### 管理功能
@@ -339,7 +333,7 @@ reburn - 重生（MC小游戏）
 ### 语音相关
 
 ``` text
-getvoice - 角色=<character> 性别=<sex> 主题=<topic> 类型=<type> <text> 
+getvoice - [索引别名] [i|index|p|索引|游戏=<index>] [ch|角色=<character>] [text] 搜索或随机获取游戏语音
 ```
 
 ### 工具功能

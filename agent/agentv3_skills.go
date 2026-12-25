@@ -1,6 +1,7 @@
 package agentv3
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"maps"
@@ -9,6 +10,7 @@ import (
 
 const (
 	agentV3SkillSchemaVersion    = 1
+	agentV3RuntimeSkillSchemaV2  = 2 // The Runtime takes descriptions from the frontmatter since this version.
 	agentV3SkillFileMaxBytes     = 64 * 1024
 	agentV3SkillsMaxCount        = 128
 	agentV3SkillsMaxContentBytes = 1024 * 1024
@@ -30,6 +32,8 @@ type agentV3SkillDescriptor struct {
 	Source      agentV3SkillSource `json:"source"`
 	VirtualPath string             `json:"virtual_path"`
 	environment map[string]string
+	// run makes the skill a command of bot in the shell. It gets the usage of the skill and returns the result.
+	run func(ctx context.Context, usage string, command botCommand) string
 }
 
 type agentV3SkillSnapshot struct {

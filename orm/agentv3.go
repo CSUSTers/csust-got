@@ -85,6 +85,8 @@ type AgentV3TraceSummary struct {
 	PromptCacheKeyHash      string                    `json:"prompt_cache_key_hash"`
 	PromptTokens            int                       `json:"prompt_tokens"`
 	CachedTokens            int                       `json:"cached_tokens"`
+	CompletionTokens        int                       `json:"completion_tokens"`
+	ReasoningTokens         int                       `json:"reasoning_tokens"`
 	SummaryVersion          int64                     `json:"summary_version"`
 	RawTurnCount            int                       `json:"raw_turn_count"`
 	ToolCallCount           int                       `json:"tool_call_count"`
@@ -132,32 +134,32 @@ func AgentV3SetPrefix(ctx context.Context, scope AgentV3Scope, rec AgentV3Prefix
 	return rc.Set(ctx, agentV3PrefixCurrentKey(scope, rec.Agent, rec.Model), data, ttl).Err()
 }
 
-// AgentV3AppendTurn appends a raw turn to agent-v3 history.
-func AgentV3AppendTurn(ctx context.Context, scope AgentV3Scope, turn AgentV3Turn, maxTurns int, ttl time.Duration) error {
-	if maxTurns <= 0 {
-		maxTurns = 12
+// AgentV3TouchPrefixCache refreshes the TTL of the current stable-prefix record without rewriting JSON.
+// Returns true if the key existed and was refreshed (or ttl <= 0), false if missing or expired.
+func AgentV3TouchPrefixCache(ctx context.Context, scope AgentV3Scope, agent, model string, ttl time.Duration) (bool, error) {
+	if ttl <= 0 {
+		return true, nil
 	}
+	return rc.Expire(ctx, agentV3PrefixCurrentKey(scope, agent, model), ttl).Result()
+}
+
+// AgentV3AppendTurn atomically appends a raw turn to agent-v3 history.
+func AgentV3AppendTurn(ctx context.Context, scope AgentV3Scope, turn AgentV3Turn, ttl time.Duration) error {
 	data, err := marshalAgentV3Turn(turn)
 	if err != nil {
 		return err
 	}
-	key := agentV3HotRawTurnsKey(scope)
-	pipe := rc.Pipeline()
-	pipe.RPush(ctx, agentV3TurnsKey(scope), data)
-	pipe.LTrim(ctx, agentV3TurnsKey(scope), -agentV3MaxStoredTurns, -1)
-	pipe.Expire(ctx, agentV3TurnsKey(scope), ttl)
-	pipe.RPush(ctx, key, data)
-	pipe.LTrim(ctx, key, int64(-maxTurns), -1)
-	pipe.Expire(ctx, key, ttl)
+	turnsKey := agentV3TurnsKey(scope)
+	pipe := rc.TxPipeline()
+	pipe.RPush(ctx, turnsKey, data)
+	pipe.LTrim(ctx, turnsKey, -agentV3MaxStoredTurns, -1)
+	pipe.Expire(ctx, turnsKey, ttl)
 	_, err = pipe.Exec(ctx)
 	return err
 }
 
 // AgentV3AppendTurnPair atomically appends a user and assistant turn to agent-v3 history.
-func AgentV3AppendTurnPair(ctx context.Context, scope AgentV3Scope, userTurn, assistantTurn AgentV3Turn, maxTurns int, ttl time.Duration) error {
-	if maxTurns <= 0 {
-		maxTurns = 12
-	}
+func AgentV3AppendTurnPair(ctx context.Context, scope AgentV3Scope, userTurn, assistantTurn AgentV3Turn, ttl time.Duration) error {
 	userData, err := marshalAgentV3Turn(userTurn)
 	if err != nil {
 		return err
@@ -168,45 +170,18 @@ func AgentV3AppendTurnPair(ctx context.Context, scope AgentV3Scope, userTurn, as
 	}
 
 	turnsKey := agentV3TurnsKey(scope)
-	hotKey := agentV3HotRawTurnsKey(scope)
 	pipe := rc.TxPipeline()
 	pipe.RPush(ctx, turnsKey, userData, assistantData)
 	pipe.LTrim(ctx, turnsKey, -agentV3MaxStoredTurns, -1)
 	pipe.Expire(ctx, turnsKey, ttl)
-	pipe.RPush(ctx, hotKey, userData, assistantData)
-	pipe.LTrim(ctx, hotKey, int64(-maxTurns), -1)
-	pipe.Expire(ctx, hotKey, ttl)
 	_, err = pipe.Exec(ctx)
 	return err
 }
 
-// AgentV3LoadTurns loads recent raw turns for hot append.
+// AgentV3LoadTurns loads the tail of agent-v3 raw turns for hot append.
 func AgentV3LoadTurns(ctx context.Context, scope AgentV3Scope, maxTurns int) ([]AgentV3Turn, error) {
 	if maxTurns <= 0 {
 		maxTurns = 12
-	}
-	items, err := rc.LRange(ctx, agentV3HotRawTurnsKey(scope), int64(-maxTurns), -1).Result()
-	if errors.Is(err, redis.Nil) {
-		return nil, nil
-	}
-	if err != nil {
-		return nil, err
-	}
-	turns := make([]AgentV3Turn, 0, len(items))
-	for _, item := range items {
-		var turn AgentV3Turn
-		if err := json.Unmarshal([]byte(item), &turn); err != nil {
-			continue
-		}
-		turns = append(turns, turn)
-	}
-	return turns, nil
-}
-
-// AgentV3LoadRecentTurns loads recent turns from the longer history list.
-func AgentV3LoadRecentTurns(ctx context.Context, scope AgentV3Scope, maxTurns int) ([]AgentV3Turn, error) {
-	if maxTurns <= 0 {
-		maxTurns = 80
 	}
 	items, err := rc.LRange(ctx, agentV3TurnsKey(scope), int64(-maxTurns), -1).Result()
 	if errors.Is(err, redis.Nil) {
@@ -232,18 +207,6 @@ func AgentV3GetSummary(ctx context.Context, scope AgentV3Scope) (string, int64, 
 		return "", 0, err
 	}
 	return payload.Content, payload.Version, nil
-}
-
-// AgentV3SetSummary stores the current conversation summary.
-func AgentV3SetSummary(ctx context.Context, scope AgentV3Scope, summary AgentV3Summary, ttl time.Duration) error {
-	if summary.UpdatedAt.IsZero() {
-		summary.UpdatedAt = time.Now()
-	}
-	data, err := json.Marshal(summary)
-	if err != nil {
-		return err
-	}
-	return rc.Set(ctx, agentV3SummaryCurrentKey(scope), data, ttl).Err()
 }
 
 // AgentV3UpdateSummary atomically rebuilds the current conversation summary from recent turns.
@@ -407,10 +370,6 @@ func agentV3PrefixCurrentKey(scope AgentV3Scope, agent, model string) string {
 
 func agentV3TurnsKey(scope AgentV3Scope) string {
 	return agentV3BaseKey(scope) + ":turns"
-}
-
-func agentV3HotRawTurnsKey(scope AgentV3Scope) string {
-	return agentV3BaseKey(scope) + ":hot:raw_turns"
 }
 
 func agentV3SummaryCurrentKey(scope AgentV3Scope) string {

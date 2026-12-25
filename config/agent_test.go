@@ -173,7 +173,7 @@ func TestAgentV3CheckConfigNormalizesFixedRuntimeSurface(t *testing.T) {
 			NamespaceScope: "global",
 		},
 		Tools: AgentV3ToolsConfig{
-			ExposeOnly: []string{"read", "bash", "mcp_search"},
+			ExposeOnly: []string{"read", "bash", "custom_search"},
 		},
 		Skills: AgentV3SkillsConfig{
 			Mode: "runtime_filesystem",
@@ -376,12 +376,25 @@ func TestAgentV3RuntimeFetchEnabled(t *testing.T) {
 	assert.True(t, cfg.RuntimeFetchEnabled())
 }
 
+func TestAgentV3RuntimeRequiredBashSandbox(t *testing.T) {
+	for _, mode := range []string{"", "namespace", "proot"} {
+		cfg := &AgentV3Config{Runtime: AgentV3RuntimeConfig{RequiredBashSandbox: mode}}
+		cfg.checkConfig()
+		require.Equal(t, mode, cfg.Runtime.RequiredBashSandbox)
+	}
+	for _, mode := range []string{"auto", "none", "unavailable", " "} {
+		cfg := &AgentV3Config{Runtime: AgentV3RuntimeConfig{RequiredBashSandbox: mode}}
+		require.Panics(t, cfg.checkConfig, mode)
+	}
+}
+
 func TestAgentV3RuntimeEnvYAMLIsLiteral(t *testing.T) {
 	v := viper.New()
 	v.SetConfigType("yaml")
 	require.NoError(t, v.ReadConfig(strings.NewReader(`
 agent_v3:
   runtime:
+    required_bash_sandbox: namespace
     env:
       ApiToken: "${SECRET_TOKEN}"
       EMPTY: ""
@@ -390,6 +403,7 @@ agent_v3:
 
 	var cfg AgentV3Config
 	require.NoError(t, v.UnmarshalKey("agent_v3", &cfg, viper.DecodeHook(DispatchFor())))
+	require.Equal(t, "namespace", cfg.Runtime.RequiredBashSandbox)
 	require.Equal(t, map[string]string{
 		"apitoken":    "${SECRET_TOKEN}",
 		"empty":       "",
@@ -522,5 +536,86 @@ agents:
 		require.Len(t, agents, 1)
 		assert.True(t, agents[0].UsesReplyChain())
 		assert.Equal(t, 7, agents[0].MessageContext)
+	})
+}
+
+func TestAgentV3RuntimeMaxMediaBytes(t *testing.T) {
+	t.Run("defaults to 64MiB when unset or nil", func(t *testing.T) {
+		var nilCfg *AgentV3Config
+		assert.Equal(t, agentV3DefaultRuntimeMaxMediaBytes, nilCfg.RuntimeMaxMediaBytes())
+
+		cfg := &AgentV3Config{}
+		cfg.checkConfig()
+		assert.Equal(t, agentV3DefaultRuntimeMaxMediaBytes, cfg.Runtime.MaxMediaBytes)
+		assert.Equal(t, agentV3DefaultRuntimeMaxMediaBytes, cfg.RuntimeMaxMediaBytes())
+	})
+
+	t.Run("preserves explicit positive value and resets negative value", func(t *testing.T) {
+		cfg := &AgentV3Config{Runtime: AgentV3RuntimeConfig{MaxMediaBytes: 100 * 1024 * 1024}}
+		cfg.checkConfig()
+		assert.Equal(t, int64(100*1024*1024), cfg.RuntimeMaxMediaBytes())
+
+		bad := &AgentV3Config{Runtime: AgentV3RuntimeConfig{MaxMediaBytes: -1}}
+		bad.checkConfig()
+		assert.Equal(t, agentV3DefaultRuntimeMaxMediaBytes, bad.RuntimeMaxMediaBytes())
+	})
+
+	t.Run("yaml key is recognized without unknown key diagnostic", func(t *testing.T) {
+		t.Cleanup(viper.Reset)
+		viper.Reset()
+		viper.SetConfigType("yaml")
+		require.NoError(t, viper.ReadConfig(strings.NewReader("agent_v3:\n  runtime:\n    max_media_bytes: 52428800\n")))
+		assert.NotContains(t, UnknownConfigKeys(), "agent_v3.runtime.max_media_bytes")
+
+		var cfg AgentV3Config
+		cfg.readConfig()
+		cfg.checkConfig()
+		assert.Equal(t, int64(52428800), cfg.RuntimeMaxMediaBytes())
+	})
+}
+
+func TestAgentV3RuntimeSendFileLimits(t *testing.T) {
+	t.Run("defaults when unset or nil", func(t *testing.T) {
+		var nilCfg *AgentV3Config
+		assert.Equal(t, agentV3DefaultRuntimeMaxSendFileBytes, nilCfg.RuntimeMaxSendFileBytes())
+		assert.Equal(t, agentV3DefaultRuntimeMaxSendFilesPerTurn, nilCfg.RuntimeMaxSendFilesPerTurn())
+
+		cfg := &AgentV3Config{}
+		cfg.checkConfig()
+		assert.Equal(t, agentV3DefaultRuntimeMaxSendFileBytes, cfg.Runtime.MaxSendFileBytes)
+		assert.Equal(t, agentV3DefaultRuntimeMaxSendFilesPerTurn, cfg.Runtime.MaxSendFilesPerTurn)
+	})
+
+	t.Run("clamps hard limits and resets negative values", func(t *testing.T) {
+		over := &AgentV3Config{Runtime: AgentV3RuntimeConfig{
+			MaxSendFileBytes:    100 * 1024 * 1024,
+			MaxSendFilesPerTurn: 99,
+		}}
+		over.checkConfig()
+		assert.Equal(t, agentV3HardMaxRuntimeSendFileBytes, over.RuntimeMaxSendFileBytes())
+		assert.Equal(t, agentV3HardMaxRuntimeSendFilesPerTurn, over.RuntimeMaxSendFilesPerTurn())
+
+		bad := &AgentV3Config{Runtime: AgentV3RuntimeConfig{
+			MaxSendFileBytes:    -5,
+			MaxSendFilesPerTurn: -2,
+		}}
+		bad.checkConfig()
+		assert.Equal(t, agentV3DefaultRuntimeMaxSendFileBytes, bad.RuntimeMaxSendFileBytes())
+		assert.Equal(t, agentV3DefaultRuntimeMaxSendFilesPerTurn, bad.RuntimeMaxSendFilesPerTurn())
+	})
+
+	t.Run("yaml keys are recognized without unknown key diagnostic", func(t *testing.T) {
+		t.Cleanup(viper.Reset)
+		viper.Reset()
+		viper.SetConfigType("yaml")
+		require.NoError(t, viper.ReadConfig(strings.NewReader("agent_v3:\n  runtime:\n    max_send_file_bytes: 31457280\n    max_send_files_per_turn: 5\n")))
+		assert.NotContains(t, UnknownConfigKeys(), "agent_v3.runtime.max_send_file_bytes")
+		assert.NotContains(t, UnknownConfigKeys(), "agent_v3.runtime.max_send_files_per_turn")
+
+		var cfg AgentV3Config
+		cfg.readConfig()
+		cfg.checkConfig()
+		assert.Equal(t, int64(31457280), cfg.RuntimeMaxSendFileBytes())
+		assert.Equal(t, 5, cfg.RuntimeMaxSendFilesPerTurn())
 	})
 }

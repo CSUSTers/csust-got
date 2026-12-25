@@ -6,8 +6,6 @@ import (
 	"text/template"
 	"time"
 
-	"csust-got/config"
-
 	"github.com/cloudwego/eino/schema"
 	"github.com/stretchr/testify/assert"
 	tb "gopkg.in/telebot.v3"
@@ -15,10 +13,9 @@ import (
 
 func TestExtractInput(t *testing.T) {
 	tests := []struct {
-		name    string
-		msg     *tb.Message
-		trigger []*config.AgentTrigger
-		want    string
+		name string
+		msg  *tb.Message
+		want string
 	}{
 		{
 			name: "plain text message",
@@ -31,38 +28,29 @@ func TestExtractInput(t *testing.T) {
 			want: "image caption",
 		},
 		{
-			name:    "command trigger uses payload",
-			msg:     &tb.Message{Text: "/ask how are you", Payload: "how are you"},
-			trigger: []*config.AgentTrigger{{Command: "ask"}},
-			want:    "how are you",
+			name: "command",
+			msg:  &tb.Message{Text: "/ask how are you"},
+			want: "how are you",
 		},
 		{
-			name:    "command trigger with empty payload",
-			msg:     &tb.Message{Text: "/ask", Payload: ""},
-			trigger: []*config.AgentTrigger{{Command: "ask"}},
-			want:    "",
-		},
-		{
-			name: "slash prefix stripped for non-command trigger",
-			msg:  &tb.Message{Text: "/unknown hello world"},
-			want: "hello world",
-		},
-		{
-			name: "slash only returns empty",
-			msg:  &tb.Message{Text: "/justcommand"},
+			name: "command without text",
+			msg:  &tb.Message{Text: "/ask"},
 			want: "",
 		},
 		{
-			name:    "nil trigger falls through",
-			msg:     &tb.Message{Text: "hello world"},
-			trigger: []*config.AgentTrigger{nil},
-			want:    "hello world",
+			name: "command with several lines",
+			msg:  &tb.Message{Text: "/ask@bot what is this?\n\npanic: runtime error\n\tmain.go:7", Payload: "what is this?"},
+			want: "what is this?\n\npanic: runtime error\n\tmain.go:7",
 		},
 		{
-			name:    "regex trigger no command",
-			msg:     &tb.Message{Text: "hello world"},
-			trigger: []*config.AgentTrigger{{Regex: "hello"}},
-			want:    "hello world",
+			name: "text below the command",
+			msg:  &tb.Message{Caption: "/ask\n\nfirst line\nsecond line"},
+			want: "first line\nsecond line",
+		},
+		{
+			name: "path is no command",
+			msg:  &tb.Message{Text: "/etc/hosts is empty"},
+			want: "/etc/hosts is empty",
 		},
 		{
 			name: "whitespace trimmed",
@@ -73,7 +61,7 @@ func TestExtractInput(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			got := extractInput(tt.msg, tt.trigger...)
+			got := extractInput(tt.msg)
 			assert.Equal(t, tt.want, got)
 		})
 	}

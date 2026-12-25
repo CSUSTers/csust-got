@@ -42,13 +42,13 @@ func (r *agentSessionGateRepository) ResolveAndPin(ctx context.Context, selectio
 	return r.Repository.ResolveAndPin(ctx, selection, token, duration)
 }
 
-func (r *agentSessionGateRepository) ConfirmLoaded(ctx context.Context, scope session.Scope, lease session.Lease, duration time.Duration) error {
+func (r *agentSessionGateRepository) ConfirmLoaded(ctx context.Context, scope session.Scope, lease session.Lease, duration time.Duration) (string, error) {
 	r.confirms.Add(1)
 	if r.onConfirm != nil {
 		r.onConfirm()
 	}
 	if r.confirmError != nil {
-		return r.confirmError
+		return "", r.confirmError
 	}
 	return r.Repository.ConfirmLoaded(ctx, scope, lease, duration)
 }
@@ -162,8 +162,10 @@ func TestAgentV3SessionOverflowOriginalModeAndSaveSwitch(t *testing.T) {
 				root := seedAgentSession(t, f, cfg, 50, []*schema.Message{schema.UserMessage(strings.Repeat("OLD_SESSION", 1000)), schema.AssistantMessage("OLD_FINAL", nil)}, nil)
 				config.BotConfig.AgentV3.Session.ContextOverflow.MaxTokens = 1
 				scope := orm.AgentV3Scope{Bot: f.scope().Bot, Platform: agentV3Platform, ChatID: -100}
-				require.NoError(t, orm.AgentV3SetSummary(t.Context(), scope, orm.AgentV3Summary{Content: "ORIGINAL_SUMMARY"}, time.Hour))
-				require.NoError(t, orm.AgentV3AppendTurnPair(t.Context(), scope, orm.AgentV3Turn{Role: "user", Content: "ORIGINAL_RAW"}, orm.AgentV3Turn{Role: "assistant", Content: "ORIGINAL_ASSISTANT"}, 12, time.Hour))
+				require.NoError(t, orm.AgentV3UpdateSummary(t.Context(), scope, 80, time.Hour, func([]orm.AgentV3Turn, *orm.AgentV3Summary) (*orm.AgentV3Summary, error) {
+					return &orm.AgentV3Summary{Content: "ORIGINAL_SUMMARY"}, nil
+				}))
+				require.NoError(t, orm.AgentV3AppendTurnPair(t.Context(), scope, orm.AgentV3Turn{Role: "user", Content: "ORIGINAL_RAW"}, orm.AgentV3Turn{Role: "assistant", Content: "ORIGINAL_ASSISTANT"}, time.Hour))
 				repo := installAgentSessionGate(t, f, session.Options{})
 				current := sessionMessage(1100, 8, 60, "CURRENT")
 				current.ReplyTo = sessionMessage(50, 7, 0, "DIRECT_TARGET")

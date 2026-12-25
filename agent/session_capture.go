@@ -7,9 +7,10 @@ import (
 	"errors"
 	"fmt"
 	"reflect"
+	"slices"
 	"sync"
+	"sync/atomic"
 
-	"github.com/cloudwego/eino/components/tool"
 	"github.com/cloudwego/eino/schema"
 )
 
@@ -24,10 +25,13 @@ type sessionCaptureContextKey struct{}
 
 // SessionCapture records one invocation, independently of a shared agent.
 type SessionCapture struct {
-	mu      sync.Mutex
-	result  SessionCaptureResult
-	started bool
-	done    chan struct{}
+	mu          sync.Mutex
+	result      SessionCaptureResult
+	loopToInput map[*schema.Message]*schema.Message
+	started     bool
+	countOnly   bool
+	responses   atomic.Int64
+	done        chan struct{}
 }
 
 // SessionCaptureResult holds invocation snapshots and newly generated messages.
@@ -52,6 +56,11 @@ type SessionCaptureGuidance struct {
 // NewSessionCapture creates a recorder for one invocation.
 func NewSessionCapture() *SessionCapture {
 	return &SessionCapture{done: make(chan struct{})}
+}
+
+// newSessionResponseCounter creates a lightweight count-only recorder for LoadOnly turns.
+func newSessionResponseCounter() *SessionCapture {
+	return &SessionCapture{countOnly: true, done: make(chan struct{})}
 }
 
 // WithSessionCapture sets the recorder; nil disables inherited capture, including in subagents.
@@ -107,6 +116,21 @@ func (c *SessionCapture) Snapshot() SessionCaptureResult {
 	}
 }
 
+// resultView returns a read-only shallow view of the recorded slices after capture completes.
+// Callers must not mutate the referenced messages.
+func (c *SessionCapture) resultView() SessionCaptureResult {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return SessionCaptureResult{
+		Input:      slices.Clone(c.result.Input),
+		ModelInput: slices.Clone(c.result.ModelInput),
+		Messages:   slices.Clone(c.result.Messages),
+		Guidance:   slices.Clone(c.result.Guidance),
+		Complete:   c.result.Complete,
+		Err:        c.result.Err,
+	}
+}
+
 func (c *SessionCapture) begin(input []*schema.Message) ([]*schema.Message, bool) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -116,6 +140,9 @@ func (c *SessionCapture) begin(input []*schema.Message) ([]*schema.Message, bool
 		return input, false
 	}
 	c.started = true
+	if c.countOnly {
+		return input, true
+	}
 	c.result.Input, c.result.Err = cloneSessionCaptureMessages(input)
 	if c.result.Err != nil {
 		return input, true
@@ -125,22 +152,56 @@ func (c *SessionCapture) begin(input []*schema.Message) ([]*schema.Message, bool
 	if err != nil {
 		return input, true
 	}
+	loopToInput := make(map[*schema.Message]*schema.Message, len(loopInput))
+	for i, msg := range loopInput {
+		if msg != nil {
+			loopToInput[msg] = c.result.Input[i]
+		}
+	}
+	c.loopToInput = loopToInput
 	return loopInput, true
 }
 
 func (c *SessionCapture) recordModelInput(input []*schema.Message) {
-	if c == nil {
+	if c == nil || c.countOnly {
 		return
 	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if c.result.Err == nil {
-		c.result.ModelInput, c.result.Err = cloneSessionCaptureMessages(input)
+	if c.result.Err != nil {
+		return
 	}
+	if input == nil {
+		c.result.ModelInput = nil
+		c.loopToInput = nil
+		return
+	}
+	out := make([]*schema.Message, len(input))
+	for i, msg := range input {
+		if orig, ok := c.loopToInput[msg]; ok {
+			out[i] = orig
+			continue
+		}
+		cloned, err := cloneSessionCaptureMessage(msg)
+		if err != nil {
+			c.result.Err = err
+			c.loopToInput = nil
+			return
+		}
+		out[i] = cloned
+	}
+	c.result.ModelInput = out
+	c.loopToInput = nil
 }
 
 func (c *SessionCapture) record(message *schema.Message, guidance bool) {
 	if c == nil {
+		return
+	}
+	if c.countOnly {
+		if message != nil && message.Role == schema.Assistant {
+			c.responses.Add(1)
+		}
 		return
 	}
 	c.mu.Lock()
@@ -154,6 +215,9 @@ func (c *SessionCapture) record(message *schema.Message, guidance bool) {
 		return
 	}
 	c.result.Messages = append(c.result.Messages, cloned)
+	if cloned != nil && cloned.Role == schema.Assistant {
+		c.responses.Add(1)
+	}
 	if guidance {
 		c.result.Guidance = append(c.result.Guidance, SessionCaptureGuidance{Index: len(c.result.Messages) - 1, Message: cloned})
 	}
@@ -169,30 +233,16 @@ func (c *SessionCapture) ModelResponses() int {
 	if c == nil {
 		return 0
 	}
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	count := 0
-	for _, message := range c.result.Messages {
-		if message != nil && message.Role == schema.Assistant {
-			count++
-		}
-	}
-	return count
+	return int(c.responses.Load())
 }
 
 func (c *SessionCapture) complete(ctx context.Context) {
+	if c.countOnly {
+		return
+	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	c.result.Complete = c.result.Err == nil && ctx.Err() == nil
-}
-
-type sessionCaptureSubAgentTool struct {
-	tool.InvokableTool
-}
-
-func (t *sessionCaptureSubAgentTool) InvokableRun(ctx context.Context, args string, opts ...tool.Option) (string, error) {
-	ctx = beginAgentV3SkillScope(WithSessionCapture(ctx, nil), true)
-	return t.InvokableTool.InvokableRun(ctx, args, opts...)
 }
 
 func cloneSessionCaptureMessages(messages []*schema.Message) ([]*schema.Message, error) {

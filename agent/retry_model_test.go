@@ -11,33 +11,53 @@ import (
 	"testing"
 	"time"
 
+	"csust-got/config"
+
 	einoopenai "github.com/cloudwego/eino-ext/components/model/openai"
 	"github.com/cloudwego/eino/components/model"
 	"github.com/cloudwego/eino/schema"
+	goopenai "github.com/meguminnnnnnnnn/go-openai"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	tb "gopkg.in/telebot.v3"
 )
 
-var errRetryStubUpstream500 = errors.New("upstream returned 500")
-var errRetryStubConnectionReset = errors.New("connection reset by peer")
-var errRetryStubHTTP408 = errors.New("HTTP status 408: timeout")
+var (
+	errRetryStubUpstream500        = errors.New("upstream returned 500")
+	errRetryStubConnectionReset    = errors.New("connection reset by peer")
+	errRetryStubHTTP408            = errors.New("HTTP status 408: timeout")
+	errRetryStubExpected200        = errors.New("expected status 200")
+	errRetryStubUnrelatedStatusNum = errors.New("status check failed after 1234ms")
+)
+
+func assertJitteredSleeps(t *testing.T, initial time.Duration, sleeps []time.Duration, wantCount int) {
+	t.Helper()
+	require.Len(t, sleeps, wantCount)
+	for i, got := range sleeps {
+		base := min(initial<<min(i, 30), maxRetryBackoffDelay)
+		lo := base - base/4
+		hi := min(base+base/4, maxRetryBackoffDelay)
+		assert.GreaterOrEqual(t, got, lo, "retry %d sleep below jitter lower bound", i)
+		assert.LessOrEqual(t, got, hi, "retry %d sleep above jitter upper bound", i)
+	}
+}
 
 func TestRetryingChatModelGenerateBackoffAndNonRetryable(t *testing.T) {
 	errBadRequest := &einoopenai.APIError{HTTPStatusCode: http.StatusBadRequest}
 	tests := []struct {
-		name       string
-		steps      []retryGenerateStep
-		want       string
-		wantErr    error
-		wantCalls  int
-		wantSleeps []time.Duration
+		name           string
+		steps          []retryGenerateStep
+		want           string
+		wantErr        error
+		wantCalls      int
+		wantSleepCount int
 	}{
 		{
-			name:       "429 retries once",
-			steps:      []retryGenerateStep{{err: &einoopenai.APIError{HTTPStatusCode: http.StatusTooManyRequests}}, {msg: schema.AssistantMessage("ok", nil)}},
-			want:       "ok",
-			wantCalls:  2,
-			wantSleeps: []time.Duration{500 * time.Millisecond},
+			name:           "429 retries once",
+			steps:          []retryGenerateStep{{err: &einoopenai.APIError{HTTPStatusCode: http.StatusTooManyRequests}}, {msg: schema.AssistantMessage("ok", nil)}},
+			want:           "ok",
+			wantCalls:      2,
+			wantSleepCount: 1,
 		},
 		{
 			name: "5xx exponential backoff",
@@ -47,9 +67,9 @@ func TestRetryingChatModelGenerateBackoffAndNonRetryable(t *testing.T) {
 				{err: &einoopenai.APIError{HTTPStatusCode: http.StatusServiceUnavailable}},
 				{msg: schema.AssistantMessage("recovered", nil)},
 			},
-			want:       "recovered",
-			wantCalls:  4,
-			wantSleeps: []time.Duration{500 * time.Millisecond, time.Second, 2 * time.Second},
+			want:           "recovered",
+			wantCalls:      4,
+			wantSleepCount: 3,
 		},
 		{
 			name:      "400 does not retry",
@@ -80,7 +100,7 @@ func TestRetryingChatModelGenerateBackoffAndNonRetryable(t *testing.T) {
 				assert.Equal(t, tt.want, msg.Content)
 			}
 			assert.Equal(t, tt.wantCalls, stub.generateCalls)
-			assert.Equal(t, tt.wantSleeps, sleeps)
+			assertJitteredSleeps(t, 500*time.Millisecond, sleeps, tt.wantSleepCount)
 		})
 	}
 }
@@ -111,7 +131,7 @@ func TestRetryingChatModelRetriesInitialStreamError(t *testing.T) {
 	require.NoError(t, recvErr)
 	assert.Equal(t, "stream ok", msg.Content)
 	assert.Equal(t, 2, stub.streamCalls)
-	assert.Equal(t, []time.Duration{500 * time.Millisecond}, sleeps)
+	assertJitteredSleeps(t, 500*time.Millisecond, sleeps, 1)
 }
 
 func TestRetryingChatModelRetriesStreamRecvErrorAndClearsPartial(t *testing.T) {
@@ -154,7 +174,7 @@ func TestRetryingChatModelRetriesStreamRecvErrorAndClearsPartial(t *testing.T) {
 	_, recvErr = stream.Recv()
 	assert.ErrorIs(t, recvErr, io.EOF)
 	assert.Equal(t, 2, stub.streamCalls)
-	assert.Equal(t, []time.Duration{500 * time.Millisecond}, sleeps)
+	assertJitteredSleeps(t, 500*time.Millisecond, sleeps, 1)
 }
 
 func TestRetryingChatModelClearsPartialBeforeTerminalStreamError(t *testing.T) {
@@ -193,7 +213,7 @@ func TestRetryingChatModelClearsPartialBeforeTerminalStreamError(t *testing.T) {
 	_, recvErr = stream.Recv()
 	assert.ErrorIs(t, recvErr, errRetryStubUpstream500)
 	assert.Equal(t, 2, stub.streamCalls)
-	assert.Equal(t, []time.Duration{500 * time.Millisecond}, sleeps)
+	assertJitteredSleeps(t, 500*time.Millisecond, sleeps, 1)
 }
 
 func TestRetryableModelErrorsIncludeTransientTransportErrors(t *testing.T) {
@@ -412,4 +432,84 @@ func TestIdleWatchdogDecisionIsAtomicWithTouch(t *testing.T) {
 		}
 		attempt.close()
 	}
+}
+
+func TestStreamAttemptClosePreventsIdleTimerRace(t *testing.T) {
+	for range 200 {
+		_, cancel := context.WithCancel(t.Context())
+		attempt := &streamAttempt{cancel: cancel}
+		attempt.armWatchdog(time.Hour)
+		attempt.mu.Lock()
+		attempt.deadline = time.Now().Add(-time.Millisecond)
+		attempt.mu.Unlock()
+
+		var wg sync.WaitGroup
+		wg.Add(3)
+		go func() { defer wg.Done(); attempt.close() }()
+		go func() { defer wg.Done(); attempt.onIdleTimer() }()
+		go func() { defer wg.Done(); attempt.touch() }()
+		wg.Wait()
+		attempt.close()
+	}
+}
+
+func TestRetryBackoffDelayCapsAt30sWithJitter(t *testing.T) {
+	for _, retryIdx := range []int{0, 1, 6, 20, 40} {
+		for range 32 {
+			d := retryBackoffDelay(500*time.Millisecond, retryIdx)
+			assert.LessOrEqual(t, d, maxRetryBackoffDelay)
+			assert.Positive(t, d)
+		}
+	}
+	assert.LessOrEqual(t, retryBackoffDelay(60*time.Second, 0), maxRetryBackoffDelay)
+}
+
+func TestRetryingChatModelReleasesSlotDuringRetrySleep(t *testing.T) {
+	withConcurrencyConfig(t, config.AgentV3ConcurrencyConfig{MaxModelCalls: 1})
+	stub := &retryStubModel{
+		generateSteps: []retryGenerateStep{
+			{err: &goopenai.APIError{HTTPStatusCode: http.StatusTooManyRequests}},
+			{msg: schema.AssistantMessage("ok", nil)},
+		},
+	}
+	var inFlightDuringSleep int64 = -1
+	wrapped := &retryingChatModel{
+		inner:        stub,
+		retries:      2,
+		initialDelay: time.Millisecond,
+		sleep: func(_ context.Context, _ time.Duration) error {
+			_, inFlightDuringSleep = AgentConcurrencySnapshot()
+			return nil
+		},
+	}
+	msg, err := wrapped.Generate(t.Context(), []*schema.Message{schema.UserMessage("hi")})
+	require.NoError(t, err)
+	assert.Equal(t, "ok", msg.Content)
+	assert.Zero(t, inFlightDuringSleep, "model call slot must not be held during retry backoff sleep")
+}
+
+func TestSafeAgentErrorAndHTTPStatusClassification(t *testing.T) {
+	statusErr := telegramPhotoStatusError{code: http.StatusServiceUnavailable}
+	code, ok := modelErrorHTTPStatus(statusErr)
+	assert.True(t, ok)
+	assert.Equal(t, http.StatusServiceUnavailable, code)
+	assert.Equal(t, "HTTP 503", safeAgentError(statusErr))
+
+	wrappedPhotoErr := safeTelegramPhotoError(statusErr, &tb.Bot{Token: "secret-tok", URL: "https://api.example"})
+	code, ok = modelErrorHTTPStatus(wrappedPhotoErr)
+	assert.True(t, ok)
+	assert.Equal(t, http.StatusServiceUnavailable, code)
+	assert.Equal(t, "HTTP 503", safeAgentError(wrappedPhotoErr))
+
+	_, ok = modelErrorHTTPStatus(errRetryStubExpected200)
+	assert.False(t, ok)
+	_, ok = modelErrorHTTPStatus(errRetryStubUnrelatedStatusNum)
+	assert.False(t, ok)
+
+	assert.Equal(t, errStageMediaNotInChat.Error(), safeAgentError(fmt.Errorf("stage_telegram_media: %w", errStageMediaNotInChat)))
+	assert.Equal(t, errSendFileExtNotAllowed.Error(), safeAgentError(fmt.Errorf("load_skill: %w", errSendFileExtNotAllowed)))
+	assert.Equal(t, errRuntimeReadBytesUpgradeRequired.Error(), safeAgentError(fmt.Errorf("load_skill: %w (file_size=3000000)", errRuntimeReadBytesUpgradeRequired)))
+	rtErr := safeRuntimeMessage("disk full for token-xyz", errStageMediaRuntimeFailed, &RemoteRuntimeClient{AuthToken: "token-xyz"})
+	assert.Contains(t, safeAgentError(rtErr), "disk full")
+	assert.NotContains(t, safeAgentError(rtErr), "token-xyz")
 }

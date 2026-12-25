@@ -5,6 +5,7 @@ import (
 	"csust-got/log"
 	"os"
 	"path/filepath"
+	"regexp"
 	"testing"
 
 	"github.com/samber/lo"
@@ -193,6 +194,10 @@ func TestShouldStoreMessageIncludesMediaWithoutText(t *testing.T) {
 		{name: "photo", msg: &Message{Photo: &Photo{}}, want: true},
 		{name: "sticker", msg: &Message{Sticker: &Sticker{}}, want: true},
 		{name: "document", msg: &Message{Document: &Document{}}, want: true},
+		{name: "voice", msg: &Message{Voice: &Voice{}}, want: true},
+		{name: "audio", msg: &Message{Audio: &Audio{}}, want: true},
+		{name: "video", msg: &Message{Video: &Video{}}, want: true},
+		{name: "video_note", msg: &Message{VideoNote: &VideoNote{}}, want: true},
 	}
 
 	for _, tt := range tests {
@@ -289,4 +294,107 @@ func TestStartupLogsConfigDiagnosticsAfterInitLogger(t *testing.T) {
 	}
 	require.Equal(t, []string{"log.max_size_mbb"}, paths("unknown config key"))
 	require.Equal(t, []string{"agent_v3.model.prompt_limit"}, paths("config key is read but not implemented"))
+}
+
+func TestMediaEventHandlersAndTriggerFiltering(t *testing.T) {
+	originalConfig := config.BotConfig
+	originalRegexHandlers := regexHandlers
+	restoreLogger := zap.ReplaceGlobals(zap.NewNop())
+	t.Cleanup(func() {
+		config.BotConfig = originalConfig
+		regexHandlers = originalRegexHandlers
+		restoreLogger()
+	})
+
+	config.BotConfig = config.NewBotConfig()
+	config.BotConfig.AgentV3.Enable = true
+	*config.BotConfig.Agents = config.AgentV3Configs{{
+		Name:    "media-agent",
+		Agent:   &config.AgentOptions{Enable: true},
+		Trigger: []*config.AgentTrigger{{Command: "chat"}, {Reply: true}},
+	}}
+
+	regexCalls := 0
+	regexHandlers = []struct {
+		Regex *regexp.Regexp
+		Func  func(Context) error
+	}{
+		{Regex: regexp.MustCompile(".*"), Func: func(Context) error {
+			regexCalls++
+			return nil
+		}},
+	}
+
+	bot, err := NewBot(Settings{Token: "test-token", Offline: true, Synchronous: true})
+	require.NoError(t, err)
+	bot.Me = &User{ID: 1, Username: "test_bot", IsBot: true}
+	registerEventHandler(bot)
+
+	t.Run("pure media without caption never triggers regex or reply", func(t *testing.T) {
+		mediaUpdates := []Update{
+			{ID: 1, Message: &Message{ID: 1, Chat: &Chat{ID: -1}, Sender: &User{ID: 2}, Voice: &Voice{File: File{FileID: "v1"}}}},
+			{ID: 2, Message: &Message{ID: 2, Chat: &Chat{ID: -1}, Sender: &User{ID: 2}, Audio: &Audio{File: File{FileID: "a1"}}}},
+			{ID: 3, Message: &Message{ID: 3, Chat: &Chat{ID: -1}, Sender: &User{ID: 2}, Video: &Video{File: File{FileID: "vid1"}}}},
+			{ID: 4, Message: &Message{ID: 4, Chat: &Chat{ID: -1}, Sender: &User{ID: 2}, VideoNote: &VideoNote{File: File{FileID: "vn1"}}}},
+			{ID: 5, Message: &Message{ID: 5, Chat: &Chat{ID: -1}, Sender: &User{ID: 2}, Document: &Document{File: File{FileID: "d1"}}}},
+			{ID: 6, Message: &Message{
+				ID: 6, Chat: &Chat{ID: -1}, Sender: &User{ID: 2},
+				Voice:   &Voice{File: File{FileID: "v2"}},
+				ReplyTo: &Message{ID: 1, Sender: &User{ID: 1, Username: "test_bot"}},
+			}},
+		}
+		for _, upd := range mediaUpdates {
+			bot.ProcessUpdate(upd)
+		}
+		require.Equal(t, 0, regexCalls)
+	})
+
+	t.Run("media with regex caption routes through customHandler", func(t *testing.T) {
+		for _, upd := range []Update{
+			{ID: 11, Message: &Message{ID: 11, Chat: &Chat{ID: -1}, Sender: &User{ID: 2}, Caption: "转写", Voice: &Voice{File: File{FileID: "v1"}}}},
+			{ID: 12, Message: &Message{ID: 12, Chat: &Chat{ID: -1}, Sender: &User{ID: 2}, Caption: "转写", Audio: &Audio{File: File{FileID: "a1"}}}},
+			{ID: 13, Message: &Message{ID: 13, Chat: &Chat{ID: -1}, Sender: &User{ID: 2}, Caption: "转写", Video: &Video{File: File{FileID: "vid1"}}}},
+			{ID: 14, Message: &Message{ID: 14, Chat: &Chat{ID: -1}, Sender: &User{ID: 2}, Caption: "转写", Document: &Document{File: File{FileID: "d1"}}}},
+		} {
+			bot.ProcessUpdate(upd)
+		}
+		require.Equal(t, 4, regexCalls)
+	})
+
+	t.Run("caption command is dispatched or ignored without falling through to regex", func(t *testing.T) {
+		before := regexCalls
+		core, logs := observer.New(zap.InfoLevel)
+		t.Cleanup(zap.ReplaceGlobals(zap.New(core)))
+		config.BotConfig.WhiteListConfig.Enabled = true // The agent that gets the command reports that this chat is not on the list.
+		dispatched := func(caption string) int {
+			msg := &Message{ID: 20, Chat: &Chat{ID: -1}, Sender: &User{ID: 2}, Caption: caption, Video: &Video{File: File{FileID: "vid2"}}}
+			require.NoError(t, customHandler(&mainTestContext{msg: msg, bot: bot}))
+			return len(logs.TakeAll())
+		}
+		require.Equal(t, 1, dispatched("/chat@test_bot\n帮我转写这段视频"))
+		require.Zero(t, dispatched("/chat@other_bot 忽略我"))
+		require.Equal(t, before, regexCalls)
+	})
+}
+
+func TestBlockMiddlewareHonorsEnabledFlag(t *testing.T) {
+	originalConfig := config.BotConfig
+	t.Cleanup(func() { config.BotConfig = originalConfig })
+
+	config.BotConfig = config.NewBotConfig()
+	config.BotConfig.BlockListConfig.Chats = []int64{-100}
+	config.BotConfig.BlockListConfig.Enabled = false
+
+	called := false
+	mw := blockMiddleware(func(Context) error {
+		called = true
+		return nil
+	})
+	require.NoError(t, mw(&mainTestContext{chat: &Chat{ID: -100, Title: "grp"}}))
+	require.True(t, called)
+
+	config.BotConfig.BlockListConfig.Enabled = true
+	called = false
+	require.NoError(t, mw(&mainTestContext{chat: &Chat{ID: -100, Title: "grp"}}))
+	require.False(t, called)
 }

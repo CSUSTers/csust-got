@@ -73,19 +73,15 @@ func richAgentV3ChatConfig() *config.AgentConfig {
 }
 
 func TestBuildAgentV3ToolsAddsLoadSkillForNonEmptyCatalog(t *testing.T) {
-	catalog := mustAgentV3SkillCatalog(t, agentV3SkillSourceBuiltin, agentV3SkillDescriptor{
-		Name:        "rich-message",
-		Description: "Render rich output.",
-		Content:     agentV3RichMessageSkillContract(true),
-	})
-	richTools := buildAgentV3Tools(richAgentV3ChatConfig(), &config.AgentV3Config{}, catalog, nil)
-	richNames := make([]string, 0, len(richTools))
-	for _, item := range richTools {
+	catalog := mustAgentV3SkillCatalog(t, agentV3SkillSourceBuiltin, agentV3SubmitSkill(richAgentV3ChatConfig(), &config.AgentV3Config{}))
+	tools := buildAgentV3Tools(richAgentV3ChatConfig(), &config.AgentV3Config{}, catalog, nil)
+	names := make([]string, 0, len(tools))
+	for _, item := range tools {
 		info, err := item.Info(t.Context())
 		require.NoError(t, err)
-		richNames = append(richNames, info.Name)
+		names = append(names, info.Name)
 	}
-	assert.ElementsMatch(t, []string{"read", "grep", "write", "edit", "bash", "load_skill"}, richNames)
+	assert.ElementsMatch(t, []string{"read", "grep", "write", "edit", "bash", "load_skill"}, names)
 	assert.Contains(t, agentV3ToolDefinitionsText(true, true, false, false, false), "load_skill")
 
 	disabled := false
@@ -125,23 +121,6 @@ func TestAgentV3FetchGuidanceRespectsEnabledGate(t *testing.T) {
 	assert.NotEqual(t, hashString(agentV3ToolDefinitionsText(false, true, false, false, false)), hashString(agentV3ToolDefinitionsText(false, false, false, false, false)))
 }
 
-func TestLoadSkillToolLoadsOnlyAvailableRichSkill(t *testing.T) {
-	old := config.BotConfig
-	defer func() { config.BotConfig = old }()
-	config.BotConfig = &config.Config{AgentV3: &config.AgentV3Config{Enable: true}}
-
-	tc := &TurnContext{Config: richAgentV3ChatConfig(), V3: &AgentV3TurnState{}}
-	skill := buildAgentV3BuiltinSkillSnapshot(tc.Config, config.BotConfig.AgentV3).Skills[0]
-	tc.V3.SkillCatalog = mustAgentV3SkillCatalog(t, agentV3SkillSourceBuiltin, skill)
-	ctx := WithTurnContext(t.Context(), tc)
-
-	out, err := (&loadSkillTool{}).InvokableRun(ctx, `{"name":"rich-message"}`)
-	require.NoError(t, err)
-	assert.Contains(t, out, "<loaded_skill name=\"rich-message\" source=\"builtin\"")
-	assert.Contains(t, out, "telegram_rich_message")
-	assert.Contains(t, out, skill.Content)
-}
-
 func TestLoadSkillNormalizesAndReadsOnlyTurnCatalog(t *testing.T) {
 	catalog := mustAgentV3SkillCatalog(t, agentV3SkillSourceBotLocal, agentV3SkillDescriptor{
 		Name:        "repo-inspect",
@@ -155,43 +134,7 @@ func TestLoadSkillNormalizesAndReadsOnlyTurnCatalog(t *testing.T) {
 	require.NoError(t, err)
 	assert.Contains(t, out, `<loaded_skill name="repo-inspect" source="bot-local" sha256="`+catalog.ByName["repo-inspect"].SHA256+`" virtual_path="/skills/repo-inspect/SKILL.md">`)
 	assert.Contains(t, out, "immutable instructions")
-	assert.True(t, tc.hasLoadedSkill("repo-inspect"))
-}
-
-func TestLoadSkillActivationOnlyEnablesRichForRichMessage(t *testing.T) {
-	oldConfig := config.BotConfig
-	config.BotConfig = &config.Config{AgentV3: &config.AgentV3Config{Enable: true}}
-	t.Cleanup(func() { config.BotConfig = oldConfig })
-	rich := testSkillSnapshot(agentV3SkillSourceBuiltin, []agentV3SkillDescriptor{{
-		Name:        "rich-message",
-		Description: "Render rich output.",
-		Content:     agentV3RichMessageSkillContract(true),
-	}})
-	repository := testSkillSnapshot(agentV3SkillSourceBotLocal, []agentV3SkillDescriptor{{
-		Name:        "repo-inspect",
-		Description: "Inspect repository files.",
-		Content:     "# Repo inspect\nInspect repository files.\n\nImmutable instructions.\n",
-		VirtualPath: "/skills/repo-inspect/SKILL.md",
-	}})
-	catalog, _, err := mergeAgentV3SkillSnapshots(rich, repository)
-	require.NoError(t, err)
-	tc := &TurnContext{Config: richAgentV3ChatConfig(), V3: &AgentV3TurnState{SkillCatalog: catalog}}
-	ctx := WithTurnContext(t.Context(), tc)
-
-	ordinary, err := (&loadSkillTool{}).InvokableRun(ctx, `{"name":"repo-inspect"}`)
-	require.NoError(t, err)
-	assert.NotContains(t, ordinary, "telegram_rich_message")
-	assert.False(t, tc.richMessageSkillLoadedForFinal())
-
-	richOutput, err := (&loadSkillTool{}).InvokableRun(ctx, `{"name":"rich-message"}`)
-	require.NoError(t, err)
-	assert.Contains(t, richOutput, "telegram_rich_message")
-	assert.True(t, tc.richMessageSkillLoadedForFinal())
-
-	laterOrdinary, err := (&loadSkillTool{}).InvokableRun(ctx, `{"name":"repo-inspect"}`)
-	require.NoError(t, err)
-	assert.NotContains(t, laterOrdinary, "telegram_rich_message")
-	assert.True(t, tc.richMessageSkillLoadedForFinal())
+	assert.True(t, tc.skills.loaded("repo-inspect"))
 }
 
 func TestLoadSkillUnavailableNeverFallsBackToDiskOrRuntime(t *testing.T) {
@@ -205,12 +148,12 @@ func TestLoadSkillUnavailableNeverFallsBackToDiskOrRuntime(t *testing.T) {
 	}
 	ctx := WithTurnContext(t.Context(), tc)
 
-	for _, args := range []string{`{"name":"rich-message"}`, `{"name":"../../disk"}`} {
+	for _, args := range []string{`{"name":"submit"}`, `{"name":"submit","args":"answer"}`, `{"name":"../../disk"}`} {
 		out, err := (&loadSkillTool{}).InvokableRun(ctx, args)
 		require.NoError(t, err)
 		assert.Equal(t, "[Skill Error] requested skill is not available.", out)
 	}
-	assert.False(t, tc.hasLoadedSkill("rich-message"))
+	assert.False(t, tc.skills.loaded("submit"))
 }
 
 type testRoundTripper func(*http.Request) (*http.Response, error)
@@ -266,6 +209,20 @@ func TestRemoteRuntimeClientAndBashTool(t *testing.T) {
 	assert.Equal(t, "run_test", gotReq.RunID)
 	assert.NotNil(t, trace.LastBashExitCode)
 	assert.Equal(t, 7, int(trace.LastBashDurationMS))
+}
+
+func TestRemoteBashToolShowsHowTheCommandEnded(t *testing.T) {
+	for termination, shown := range map[string]bool{"": false, "exited": false, "timeout": true, "oom": true} {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			_ = json.NewEncoder(w).Encode(runtimeBashResponse{Termination: termination, ExitCode: -1, Stdout: "partial"})
+		}))
+		ctx := WithTurnContext(t.Context(), &TurnContext{RuntimeClient: &RemoteRuntimeClient{Endpoint: srv.URL, HTTPClient: srv.Client()}})
+		out, err := (&remoteBashTool{}).InvokableRun(ctx, `{"command":"sleep 200"}`)
+		srv.Close()
+		require.NoError(t, err)
+		assert.Contains(t, out, "stdout:\npartial")
+		assert.Equal(t, shown, strings.Contains(out, "termination: "+termination+" ("), termination)
+	}
 }
 
 func TestRemoteRuntimeClientReset(t *testing.T) {
@@ -389,7 +346,7 @@ func TestAgentV3ToolSurfacePreservesConfiguredTools(t *testing.T) {
 				Tools: []string{"get_context"},
 			},
 		},
-	}, nil)
+	})
 	require.NoError(t, err)
 
 	agent, err := NewCustomAgent(t.Context(), &CustomAgentConfig{
@@ -440,20 +397,54 @@ func TestRenderAgentV3SoulIncludesSkillPromptAddons(t *testing.T) {
 	assert.Equal(t, "static soul for bot\n\nskill addon", got)
 }
 
-func TestRenderAgentV3SoulPathOverridesDynamicSystemPrompt(t *testing.T) {
+func TestRenderAgentV3SoulCombinesSoulPathAndSystemPrompt(t *testing.T) {
 	old := config.BotConfig
 	defer func() { config.BotConfig = old }()
 	soulPath := filepath.Join(t.TempDir(), "soul.md")
-	require.NoError(t, os.WriteFile(soulPath, []byte("static soul"), 0o644))
+	require.NoError(t, os.WriteFile(soulPath, []byte("global persona"), 0o644))
 	config.BotConfig = &config.Config{AgentV3: &config.AgentV3Config{SoulPath: soulPath}}
 
 	cc := &CompiledAgent{
-		SystemTemplate:    template.Must(template.New("system").Parse("now {{ .CurrentDateCN }} {{ .Input }}")),
+		Config:            &config.AgentConfig{Name: "chat"},
+		SystemTemplate:    template.Must(template.New("system").Parse("agent rules for {{ .BotUsername }}")),
 		SkillPromptAddons: "skill addon",
 	}
-	got, err := renderAgentV3Soul(cc, &TurnContext{})
+	got, err := renderAgentV3Soul(cc, &TurnContext{Config: cc.Config, BotUser: &tb.User{Username: "bot"}})
 	require.NoError(t, err)
-	assert.Equal(t, "static soul\n\nskill addon", got)
+	assert.Equal(t, "global persona\n\nagent rules for bot\n\nskill addon", got)
+
+	// Updated soul file reloads automatically via mtime/size check.
+	require.NoError(t, os.WriteFile(soulPath, []byte("updated global persona"), 0o644))
+	got, err = renderAgentV3Soul(cc, &TurnContext{Config: cc.Config, BotUser: &tb.User{Username: "bot"}})
+	require.NoError(t, err)
+	assert.Equal(t, "updated global persona\n\nagent rules for bot\n\nskill addon", got)
+
+	// Explicit use_soul: false omits global soul while keeping system_prompt.
+	useFalse := false
+	cc.Config.UseSoul = &useFalse
+	got, err = renderAgentV3Soul(cc, &TurnContext{Config: cc.Config, BotUser: &tb.User{Username: "bot"}})
+	require.NoError(t, err)
+	assert.Equal(t, "agent rules for bot\n\nskill addon", got)
+
+	// Omitted use_soul skips global soul on background runs (e.g., cron) unless explicitly opted in.
+	cc.Config.UseSoul = nil
+	got, err = renderAgentV3Soul(cc, &TurnContext{Config: cc.Config, Background: true, BotUser: &tb.User{Username: "bot"}})
+	require.NoError(t, err)
+	assert.Equal(t, "agent rules for bot\n\nskill addon", got)
+
+	useTrue := true
+	cc.Config.UseSoul = &useTrue
+	got, err = renderAgentV3Soul(cc, &TurnContext{Config: cc.Config, Background: true, BotUser: &tb.User{Username: "bot"}})
+	require.NoError(t, err)
+	assert.Equal(t, "updated global persona\n\nagent rules for bot\n\nskill addon", got)
+
+	// Dynamic fields in system_prompt are still rejected even when soul_path is set.
+	badCC := &CompiledAgent{
+		SystemTemplate: template.Must(template.New("system").Parse("now {{ .CurrentDateCN }} {{ .Input }}")),
+	}
+	_, err = renderAgentV3Soul(badCC, &TurnContext{})
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "dynamic field")
 }
 
 func TestAgentV3UserMessageRendersPromptWithHistoryContext(t *testing.T) {
@@ -546,7 +537,7 @@ func TestPrepareAgentV3TurnUsesFrozenBotLocalSnapshotWithoutRootReread(t *testin
 		Model: &config.Model{BaseUrl: "http://model.invalid/v1", ApiKey: "test", Model: "test-model"},
 		Agent: &config.AgentOptions{Enable: true},
 	}
-	cc, err := CompileAgent(t.Context(), chatCfg, nil, startup)
+	cc, err := CompileAgent(t.Context(), chatCfg, startup)
 	require.NoError(t, err)
 
 	tc := &TurnContext{Message: &tb.Message{ID: 42, Text: "current input"}, ChatID: -100, Config: chatCfg, BotUser: &tb.User{Username: "bot"}}
@@ -579,32 +570,33 @@ func TestValidateAgentV3RuntimeConfig(t *testing.T) {
 }
 
 func TestBuildAgentV3StablePrefixIncludesSkillPromptBlockOnlyWhenProvided(t *testing.T) {
-	withoutRich := buildAgentV3StablePrefix("soul", "", true)
-	assert.Contains(t, withoutRich, "<agent_v3_execution_protocol>")
-	assert.NotContains(t, withoutRich, "<group_memory_directory>")
-	assert.NotContains(t, withoutRich, "\n<agent_v3_skills>\n")
-	assert.NotContains(t, withoutRich, "<tool_definitions>")
+	withoutSkills := buildAgentV3StablePrefix("soul", "", true)
+	assert.Contains(t, withoutSkills, "<agent_v3_execution_protocol>")
+	assert.NotContains(t, withoutSkills, "<group_memory_directory>")
+	assert.NotContains(t, withoutSkills, "\n<agent_v3_skills>\n")
+	assert.NotContains(t, withoutSkills, "<skill name=")
+	assert.NotContains(t, withoutSkills, "<tool_definitions>")
 
 	skillBlock := buildAgentV3SkillPromptBlock([]agentV3SkillDescriptor{{
-		Name:        "rich-message",
-		Description: "Rich output",
-		Content:     "rich rules",
-		SHA256:      agentV3SkillContentSHA256("rich rules"),
+		Name:        "submit",
+		Description: "Hand in",
+		Content:     "usage rules",
+		SHA256:      agentV3SkillContentSHA256("usage rules"),
 		Source:      agentV3SkillSourceBuiltin,
 	}})
-	withRich := buildAgentV3StablePrefix("soul", skillBlock, true)
-	assert.NotContains(t, withRich, "<group_memory_directory>")
-	assert.Contains(t, withRich, "<agent_v3_skills>")
-	assert.Contains(t, withRich, "<skill name=\"rich-message\" description=\"Rich output\" source=\"builtin\" sha256=\"")
-	assert.Contains(t, withRich, "status=\"available\" activation=\"load_skill\"")
-	assert.NotContains(t, withRich, "rich rules")
-	assert.NotContains(t, withRich, "<tool_definitions>")
+	withSkills := buildAgentV3StablePrefix("soul", skillBlock, true)
+	assert.NotContains(t, withSkills, "<group_memory_directory>")
+	assert.Contains(t, withSkills, "<agent_v3_skills>")
+	assert.Contains(t, withSkills, "<skill name=\"submit\" description=\"Hand in\" source=\"builtin\" sha256=\"")
+	assert.Contains(t, withSkills, "status=\"available\" activation=\"load_skill\"")
+	assert.NotContains(t, withSkills, "usage rules")
+	assert.NotContains(t, withSkills, "<tool_definitions>")
 
-	idxProtocol := strings.Index(withRich, "<agent_v3_execution_protocol>")
-	idxSoul := strings.Index(withRich, "<soul>")
-	idxRuntimeRules := strings.Index(withRich, "<runtime_and_skill_rules>")
-	idxDirective := strings.Index(withRich, "<agent_v3_loop_directives>")
-	idxSkills := strings.LastIndex(withRich, "<agent_v3_skills>")
+	idxProtocol := strings.Index(withSkills, "<agent_v3_execution_protocol>")
+	idxSoul := strings.Index(withSkills, "<soul>")
+	idxRuntimeRules := strings.Index(withSkills, "<runtime_and_skill_rules>")
+	idxDirective := strings.Index(withSkills, "<agent_v3_loop_directives>")
+	idxSkills := strings.LastIndex(withSkills, "<agent_v3_skills>")
 	assert.Greater(t, idxProtocol, -1, "<agent_v3_execution_protocol> must be present")
 	assert.Less(t, idxProtocol, idxSoul, "protocol must appear before <soul>")
 	assert.Less(t, idxSoul, idxRuntimeRules, "<soul> must appear before <runtime_and_skill_rules>")
@@ -614,15 +606,15 @@ func TestBuildAgentV3StablePrefixIncludesSkillPromptBlockOnlyWhenProvided(t *tes
 }
 
 func TestBuildAgentV3StablePrefixHashIncludesRuntimeRules(t *testing.T) {
-	withoutRichPrefix := buildAgentV3StablePrefix("soul", "", true)
-	withRichPrefix := buildAgentV3StablePrefix("soul", buildAgentV3SkillPromptBlock([]agentV3SkillDescriptor{{Name: "rich-message", Content: agentV3RichMessageSkillContract(true)}}), true)
+	withoutSkillsPrefix := buildAgentV3StablePrefix("soul", "", true)
+	withSkillsPrefix := buildAgentV3StablePrefix("soul", buildAgentV3SkillPromptBlock([]agentV3SkillDescriptor{{Name: "submit", Content: "usage rules"}}), true)
 	withoutFetchPrefix := buildAgentV3StablePrefix("soul", "", false)
 
-	withoutRich := hashString(withoutRichPrefix)
-	withRich := hashString(withRichPrefix)
+	withoutSkills := hashString(withoutSkillsPrefix)
+	withSkills := hashString(withSkillsPrefix)
 	withoutFetch := hashString(withoutFetchPrefix)
 
-	assert.NotEqual(t, withoutRich, withRich)
-	assert.NotEqual(t, withoutRich, withoutFetch)
-	assert.Equal(t, withoutRich, hashString(buildAgentV3StablePrefix("soul", "", true)))
+	assert.NotEqual(t, withoutSkills, withSkills)
+	assert.NotEqual(t, withoutSkills, withoutFetch)
+	assert.Equal(t, withoutSkills, hashString(buildAgentV3StablePrefix("soul", "", true)))
 }

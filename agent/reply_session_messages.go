@@ -84,7 +84,7 @@ func replySessionRenderedMessageText(message *tb.Message) string {
 	sections := []string{
 		getMessageTextWithEntities(message, false),
 		strings.Join(collectImageToolHints(replySessionMessageContext(message)), "\n"),
-		strings.Join(collectDocumentHints(replySessionMessageContext(message)), "\n"),
+		strings.Join(collectMediaHints(replySessionMessageContext(message)), "\n"),
 		replySessionStickerHint(message),
 		agentV3ImageRefsContext(replySessionMessageImageRefs(message)),
 	}

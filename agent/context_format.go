@@ -42,6 +42,12 @@ func FormatContextMessages(messages []*ContextMessage) string {
 		}
 		result.WriteString("]: ")
 		result.WriteString(msg.Text)
+		if msg.Media != nil {
+			if msg.Text != "" {
+				result.WriteByte(' ')
+			}
+			result.WriteString(formatContextMediaSummary(msg.Media))
+		}
 
 		if i < len(messages)-1 {
 			result.WriteString("\n\n")
@@ -144,6 +150,12 @@ func renderNestedMessage(buf *strings.Builder, msg *ContextMessage, replies map[
 		fmt.Fprintf(buf, `<image file_id="%s" />`, escapeContextXML(msg.PhotoFileID))
 		buf.WriteString("\n")
 	}
+	if msg.Media != nil {
+		buf.WriteString(indent)
+		buf.WriteString("  ")
+		writeContextMediaXML(buf, msg.Media)
+		buf.WriteString("\n")
+	}
 	if msg.Text != "" {
 		buf.WriteString(indent)
 		buf.WriteString("  ")
@@ -195,11 +207,22 @@ func FormatSingleTbMessage(msg *tb.Message, tag string) string {
 			text = msg.Caption
 		}
 	}
+	medias := extractMessageMedias(msg)
+	for i := range medias {
+		writeContextMediaXML(&buf, &medias[i])
+		buf.WriteByte('\n')
+	}
 	if text == "" {
 		switch {
 		case msg.Photo != nil:
 			buf.WriteString("<image_placeholder />\n")
 			text = msg.Photo.Caption
+		case msg.Voice != nil:
+			text = msg.Voice.Caption
+		case msg.Audio != nil:
+			text = msg.Audio.Caption
+		case msg.Video != nil:
+			text = msg.Video.Caption
 		case msg.Document != nil:
 			buf.WriteString("<file_placeholder filename=\"")
 			buf.WriteString(html.EscapeString(msg.Document.FileName))

@@ -6,6 +6,9 @@ on:
     paths:
       - .github/workflows/go-build.yml
 
+permissions:
+  contents: read
+
 jobs:
 
   go-build:

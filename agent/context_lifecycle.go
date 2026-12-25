@@ -125,6 +125,45 @@ func (r *contextMessageResolver) prime(chatID int64, messages ...*tb.Message) er
 	return nil
 }
 
+func (r *contextMessageResolver) primeStored(chatID int64, ids []int) error {
+	if err := r.ctx.Err(); err != nil {
+		return err
+	}
+	if len(ids) == 0 {
+		return nil
+	}
+	seen := make(map[int]struct{}, len(ids))
+	missing := make([]int, 0, len(ids))
+	for _, id := range ids {
+		if id <= 0 {
+			continue
+		}
+		if _, dup := seen[id]; dup {
+			continue
+		}
+		seen[id] = struct{}{}
+		key := contextMessageIdentity{chatID, id}
+		if state := r.states[key]; state != nil && state.Final {
+			continue
+		}
+		if _, known := r.stored[key]; known {
+			continue
+		}
+		missing = append(missing, id)
+	}
+	if len(missing) == 0 {
+		return nil
+	}
+	messages, err := r.messageReader().GetMessages(chatID, missing)
+	if err != nil {
+		return err
+	}
+	for _, id := range missing {
+		r.stored[contextMessageIdentity{chatID, id}] = messages[id]
+	}
+	return nil
+}
+
 func (r *contextMessageResolver) loadStored(chatID int64, id int) (*tb.Message, error) {
 	if err := r.ctx.Err(); err != nil {
 		return nil, err

@@ -356,13 +356,13 @@ func TestServiceCollectBudgetValidationAndCollectionMarker(t *testing.T) {
 	}
 	files, err := NewFileStore(t.TempDir())
 	require.NoError(t, err)
-	svc, err := NewService(repo, files, Options{OperationTimeout: 50 * time.Millisecond, CollectTimeout: 30 * time.Second})
+	svc, err := NewService(repo, files, Options{OperationTimeout: 250 * time.Millisecond, CollectTimeout: 30 * time.Second})
 	require.NoError(t, err)
 	t.Cleanup(func() { require.NoError(t, svc.Close()) })
 	require.NoError(t, svc.Recover(t.Context()))
 	require.NoError(t, svc.Collect(t.Context()))
 	require.Len(t, budgets, 2)
-	require.LessOrEqual(t, budgets[0], 50*time.Millisecond)
+	require.LessOrEqual(t, budgets[0], 250*time.Millisecond)
 	require.Greater(t, budgets[1], 10*time.Second)
 
 	_, err = svc.LastCollection(t.Context())

@@ -10,18 +10,23 @@ import (
 
 // AgentCronPolicyState contains the permission state relevant to a cron run.
 type AgentCronPolicyState struct {
-	WhiteList []string
-	BlockList []string
-	Shutdown  bool
-	Banned    bool
+	WhiteListed bool
+	Blocked     bool
+	Shutdown    bool
+	Banned      bool
 }
 
-// AgentCronPolicy loads the current permission state for a chat member.
+// AgentCronPolicy checks the current permission state for a chat member via O(1) lookups.
 func AgentCronPolicy(ctx context.Context, chatID, userID int64) (AgentCronPolicyState, error) {
 	var state AgentCronPolicyState
+	chatMember := strconv.FormatInt(chatID, 10)
+	userMember := strconv.FormatInt(userID, 10)
+	blockKey := wrapKey("black_list")
+
 	pipe := rc.Pipeline()
-	whiteCmd := pipe.SMembers(ctx, wrapKey("white_list"))
-	blockCmd := pipe.SMembers(ctx, wrapKey("black_list"))
+	whiteCmd := pipe.SIsMember(ctx, wrapKey("white_list"), chatMember)
+	chatBlockCmd := pipe.SIsMember(ctx, blockKey, chatMember)
+	userBlockCmd := pipe.SIsMember(ctx, blockKey, userMember)
 	shutdownCmd := pipe.Get(ctx, wrapKeyWithChat("shutdown", chatID))
 	bannedCmd := pipe.Get(ctx, wrapKeyWithChatMember("banned", chatID, userID))
 	_, err := pipe.Exec(ctx)
@@ -31,7 +36,10 @@ func AgentCronPolicy(ctx context.Context, chatID, userID int64) (AgentCronPolicy
 	if err := whiteCmd.Err(); err != nil {
 		return state, err
 	}
-	if err := blockCmd.Err(); err != nil {
+	if err := chatBlockCmd.Err(); err != nil {
+		return state, err
+	}
+	if err := userBlockCmd.Err(); err != nil {
 		return state, err
 	}
 	shutdown, err := agentCronPolicyBool(shutdownCmd)
@@ -42,8 +50,8 @@ func AgentCronPolicy(ctx context.Context, chatID, userID int64) (AgentCronPolicy
 	if err != nil {
 		return state, err
 	}
-	state.WhiteList = whiteCmd.Val()
-	state.BlockList = blockCmd.Val()
+	state.WhiteListed = whiteCmd.Val()
+	state.Blocked = chatBlockCmd.Val() || userBlockCmd.Val()
 	state.Shutdown = shutdown
 	state.Banned = banned
 	return state, nil

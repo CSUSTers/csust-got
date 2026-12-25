@@ -62,10 +62,10 @@ func TestReplySessionPrepareExcludesChatSources(t *testing.T) {
 	scope := orm.AgentV3Scope{Bot: "bot", Platform: agentV3Platform, ChatID: -100}
 	require.NoError(t, orm.AgentV3AppendTurn(t.Context(), scope, orm.AgentV3Turn{
 		Role: string(schema.User), Content: "RAW_SENTINEL", CreatedAt: time.Now(),
-	}, 12, time.Hour))
-	require.NoError(t, orm.AgentV3SetSummary(t.Context(), scope, orm.AgentV3Summary{
-		Version: 1, Content: "SUMMARY_SENTINEL",
 	}, time.Hour))
+	require.NoError(t, orm.AgentV3UpdateSummary(t.Context(), scope, 80, time.Hour, func([]orm.AgentV3Turn, *orm.AgentV3Summary) (*orm.AgentV3Summary, error) {
+		return &orm.AgentV3Summary{Version: 1, Content: "SUMMARY_SENTINEL"}, nil
+	}))
 	history := &RichHistory{ContextMessages: []*ContextMessage{{ID: 1, Text: "FALLBACK_SENTINEL"}}}
 
 	got, err := prepareAgentV3Turn(t.Context(), &CompiledAgent{Name: "session", Config: cfg}, tc, history)
@@ -89,7 +89,7 @@ func TestReplySessionPrepareSkipsInvalidChatHistoryKeys(t *testing.T) {
 		{
 			name: "raw turns",
 			corrupt: func(client *redis.Client, scope orm.AgentV3Scope) error {
-				keys, err := client.Keys(t.Context(), "*:hot:raw_turns").Result()
+				keys, err := client.Keys(t.Context(), "*:turns").Result()
 				if err != nil || len(keys) != 1 {
 					return err
 				}
@@ -121,8 +121,10 @@ func TestReplySessionPrepareSkipsInvalidChatHistoryKeys(t *testing.T) {
 			miniRedis := setupReplySessionRedis(t)
 			config.BotConfig.AgentV3 = setupReplySessionTurnConfig()
 			scope := orm.AgentV3Scope{Bot: "bot", Platform: agentV3Platform, ChatID: -100}
-			require.NoError(t, orm.AgentV3AppendTurn(t.Context(), scope, orm.AgentV3Turn{Role: string(schema.User), Content: "old"}, 12, time.Hour))
-			require.NoError(t, orm.AgentV3SetSummary(t.Context(), scope, orm.AgentV3Summary{Content: "old"}, time.Hour))
+			require.NoError(t, orm.AgentV3AppendTurn(t.Context(), scope, orm.AgentV3Turn{Role: string(schema.User), Content: "old"}, time.Hour))
+			require.NoError(t, orm.AgentV3UpdateSummary(t.Context(), scope, 80, time.Hour, func([]orm.AgentV3Turn, *orm.AgentV3Summary) (*orm.AgentV3Summary, error) {
+				return &orm.AgentV3Summary{Content: "old"}, nil
+			}))
 			client := redis.NewClient(&redis.Options{Addr: miniRedis.Addr()})
 			t.Cleanup(func() { _ = client.Close() })
 			require.NoError(t, tt.corrupt(client, scope))

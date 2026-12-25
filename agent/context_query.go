@@ -77,7 +77,7 @@ func getFilteredMessageContext(ctx context.Context, bot *tb.Bot, currentMessage 
 
 	if currentMessage.ReplyTo != nil {
 		parent, _ := replySessionEmbeddedParent(currentMessage.ReplyTo, currentMessage.Chat)
-		liveReplyChain, err := getReplyChainContext(ctx, bot, parent, int(contextStreamMaxLength)+1)
+		liveReplyChain, _, err := loadReplyChain(ctx, bot, parent, int(contextStreamMaxLength)+1)
 		if err == nil {
 			for _, msg := range liveReplyChain {
 				messagesByID[msg.ID] = msg

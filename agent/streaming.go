@@ -4,8 +4,8 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"fmt"
 	"io"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -19,30 +19,46 @@ import (
 	tb "gopkg.in/telebot.v3"
 )
 
-// StreamToTelegram reads from an eino StreamReader and streams the output to a Telegram message.
-// If existingMsg is provided (e.g. from progress placeholder), it reuses that message instead
-// of creating a new one. Returns the final visible response text, reasoning content, and any error.
-func StreamToTelegram(
-	ctx context.Context,
-	tbCtx tb.Context,
-	reader *schema.StreamReader[*schema.Message],
-	format *config.AgentOutputConfig,
-	existingMsg *tb.Message,
-	richEnabled bool,
-) (response string, reasoning string, sentMsg *tb.Message, err error) {
-	result, err := streamToTelegramWithDelivery(ctx, tbCtx, reader, format, existingMsg, richEnabled)
-	return result.response, result.reasoning, result.sent, err
-}
-
 type telegramResponseResult struct {
-	response  string
-	reasoning string
-	sent      *tb.Message
+	response string
+	rich     bool
+	sent     *tb.Message
 	// delivered is the last message proven to carry final content; deliveredAll lists every final message in order.
 	delivered    *tb.Message
 	deliveredAll []*tb.Message
 	partial      *telegramPartialDelivery
 }
+
+// add appends a further text to an answer.
+func (r *telegramResponseResult) add(text telegramResponseResult) {
+	newVisible := text.response
+	if text.partial != nil {
+		newVisible = text.partial.visible
+	}
+	oldVisible := r.response
+	if r.partial != nil {
+		oldVisible = r.partial.visible
+	}
+	text.response = strings.TrimSpace(r.response + "\n\n" + text.response)
+	text.deliveredAll = slices.Concat(r.deliveredAll, text.deliveredAll)
+	text.rich = text.rich || r.rich
+	if r.partial != nil || text.partial != nil {
+		merged := telegramPartialDelivery{}
+		if r.partial != nil {
+			merged = *r.partial
+		}
+		if text.partial != nil {
+			merged.sent += text.partial.sent
+			merged.total += text.partial.total
+		}
+		merged.visible = strings.TrimSpace(oldVisible + "\n\n" + newVisible)
+		text.partial = &merged
+	}
+	*r = text
+}
+
+// begun reports whether a part of the answer is out.
+func (r *telegramResponseResult) begun() bool { return r.response != "" || r.sent != nil }
 
 // telegramPartialDelivery records a final reply cut short after its first sent chunks;
 // visible joins the raw text of those chunks.
@@ -66,7 +82,6 @@ func streamToTelegramWithDelivery(
 	reader *schema.StreamReader[*schema.Message],
 	format *config.AgentOutputConfig,
 	existingMsg *tb.Message,
-	richEnabled bool,
 ) (telegramResponseResult, error) {
 	tc := GetTurnContext(ctx) // may be nil outside agent handling
 	sp := &streamProcessor{
@@ -74,16 +89,14 @@ func streamToTelegramWithDelivery(
 		tbCtx:          tbCtx,
 		reader:         reader,
 		format:         format,
-		richEnabled:    richEnabled,
-		rawCaller:      tbCtx.Bot(),
 		sentenceDelims: config.BotConfig.SentenceDelimiters,
 		editInterval:   getEditInterval(format),
 		done:           make(chan struct{}),
 		tc:             tc,
 	}
 
-	response, reasoning, sent, err := sp.process(existingMsg)
-	return telegramResponseResult{response: response, reasoning: reasoning, sent: sent, delivered: sp.deliveredMsg, deliveredAll: sp.deliveredMsgs, partial: sp.partial}, err
+	response, _, sent, err := sp.process(existingMsg)
+	return telegramResponseResult{response: response, sent: sent, delivered: sp.deliveredMsg, deliveredAll: sp.deliveredMsgs, partial: sp.partial}, err
 }
 
 // telegramTextSender is the subset of *tb.Bot used to deliver text; tests substitute fakes.
@@ -98,8 +111,6 @@ type streamProcessor struct {
 	tbCtx          tb.Context
 	reader         *schema.StreamReader[*schema.Message]
 	format         *config.AgentOutputConfig
-	richEnabled    bool
-	rawCaller      telegramRawCaller
 	sender         telegramTextSender
 	now            func() time.Time
 	sentenceDelims []string
@@ -186,6 +197,9 @@ func (sp *streamProcessor) process(existingMsg *tb.Message) (string, string, *tb
 			return "", "", nil, err
 		}
 		sp.placeholderMsg = sent
+		if sp.tc != nil {
+			sp.tc.SetProgressMsg(sent)
+		}
 		RecordProcessMessage(sp.tbCtx.Bot(), sent, sp.tbCtx.Message())
 	}
 	// Start periodic update ticker
@@ -268,6 +282,9 @@ func (sp *streamProcessor) deletePlaceholderAfterClearedStreamError() {
 	sp.mu.Unlock()
 	if sp.placeholderMsg == nil || sp.placeholderMsg.Chat == nil {
 		sp.placeholderMsg = nil
+		if sp.tc != nil {
+			sp.tc.SetProgressMsg(nil)
+		}
 		return
 	}
 	if bot := sp.tbCtx.Bot(); bot != nil {
@@ -276,6 +293,9 @@ func (sp *streamProcessor) deletePlaceholderAfterClearedStreamError() {
 		}
 	}
 	sp.placeholderMsg = nil
+	if sp.tc != nil {
+		sp.tc.SetProgressMsg(nil)
+	}
 }
 
 // unquoteJSONString attempts to decode a JSON-encoded string value.
@@ -302,16 +322,6 @@ func (sp *streamProcessor) updateMessage() {
 
 	if len(text) == 0 && len(reason) == 0 {
 		return
-	}
-	parts := splitOutputWithReason(text, reason, sp.format)
-	if shouldSuppressPartialRichEnvelope(parts.payload, sp.richEnabled) {
-		return
-	}
-	if sp.richEnabled {
-		delivery := resolveTelegramRichDelivery(text, reason, sp.format, true, sp.richAuthorized())
-		if delivery.ShouldSendRich {
-			return
-		}
 	}
 
 	// Find a sentence boundary for clean display
@@ -343,39 +353,7 @@ func (sp *streamProcessor) finalize() (string, string, *tb.Message, error) {
 		}
 		return "", "", sp.placeholderMsg, nil
 	}
-	var richErr error
-	delivery := resolveTelegramRichDelivery(text, reason, sp.format, sp.richEnabled, sp.richAuthorized())
-	if delivery.ShouldSendRich {
-		replyToID := 0
-		if msg := sp.tbCtx.Message(); msg != nil {
-			replyToID = msg.ID
-		}
-		sent, err := sendTelegramRichMessage(sp.telegramRaw(), sp.targetChatID(), replyToID, delivery.RichMessage)
-		if err == nil {
-			sp.deliveredMsg, _ = telegramDeliveryProof(sent, nil, err)
-			if sp.deliveredMsg != nil {
-				sp.deliveredMsgs = []*tb.Message{sp.deliveredMsg}
-			}
-			if sp.tc != nil {
-				sp.tc.finalized.Store(true)
-			}
-			sp.deletePlaceholderAfterRichSend(sent)
-			if sent != nil {
-				sp.placeholderMsg = sent
-			}
-			return delivery.VisibleText, reason, sp.placeholderMsg, nil
-		}
-		zap.L().Warn("agentv3: failed to send rich streaming message, falling back to plain text", zap.Error(err))
-		richErr = err
-		text, reason = delivery.VisibleText, ""
-	} else if delivery.VisibleText != "" && delivery.VisibleText != text {
-		text = delivery.VisibleText
-		reason = ""
-	}
 	if err := sp.deliverPlainFinal(text, reason); err != nil {
-		if richErr != nil {
-			err = fmt.Errorf("%w; plain fallback: %w", richErr, err)
-		}
 		if sp.shouldDeletePlaceholderOnStreamError() {
 			sp.deletePlaceholderAfterClearedStreamError()
 			return "", "", nil, err
@@ -390,7 +368,7 @@ func (sp *streamProcessor) finalize() (string, string, *tb.Message, error) {
 
 // deliverPlainFinal edits the placeholder with the first chunk of the final text and sends any further chunks as replies.
 func (sp *streamProcessor) deliverPlainFinal(text, reason string) error {
-	chunks := formatTelegramChunks(text, reason, sp.format, telegramMessageLimit)
+	chunks := formatTelegramChunks(splitOutputWithReason(text, reason, sp.format), sp.format, telegramMessageLimit)
 	if len(chunks) == 0 || sp.placeholderMsg == nil {
 		return nil
 	}
@@ -415,13 +393,6 @@ func (sp *streamProcessor) finalSent() *tb.Message {
 	return sp.placeholderMsg
 }
 
-func (sp *streamProcessor) telegramRaw() telegramRawCaller {
-	if sp.rawCaller != nil {
-		return sp.rawCaller
-	}
-	return sp.tbCtx.Bot()
-}
-
 func (sp *streamProcessor) textSender() telegramTextSender {
 	if sp.sender != nil {
 		return sp.sender
@@ -437,11 +408,7 @@ func (sp *streamProcessor) clock() time.Time {
 }
 
 func (sp *streamProcessor) deliverer() telegramDeliverer {
-	return telegramDeliverer{ctx: sp.ctx, sender: sp.textSender(), format: sp.format, chat: sp.targetChat()}
-}
-
-func (sp *streamProcessor) richAuthorized() bool {
-	return sp.richEnabled && sp.tc != nil && sp.tc.richMessageSkillLoadedForFinal()
+	return telegramDeliverer{ctx: sp.ctx, sender: sp.textSender(), format: sp.format, chat: sp.targetChat(), topic: telegramTopicID(sp.tbCtx.Message())}
 }
 
 func (sp *streamProcessor) targetChat() *tb.Chat {
@@ -449,27 +416,6 @@ func (sp *streamProcessor) targetChat() *tb.Chat {
 		return sp.placeholderMsg.Chat
 	}
 	return sp.tbCtx.Chat()
-}
-
-func (sp *streamProcessor) targetChatID() int64 {
-	if chat := sp.targetChat(); chat != nil {
-		return chat.ID
-	}
-	return 0
-}
-
-func (sp *streamProcessor) deletePlaceholderAfterRichSend(sent *tb.Message) {
-	if sp.placeholderMsg == nil || sp.placeholderMsg.Chat == nil {
-		return
-	}
-	if sent != nil && sent.Chat != nil && sent.Chat.ID == sp.placeholderMsg.Chat.ID && sent.ID == sp.placeholderMsg.ID {
-		return
-	}
-	if bot := sp.tbCtx.Bot(); bot != nil {
-		if err := bot.Delete(sp.placeholderMsg); err != nil {
-			zap.L().Debug("agentv3: failed to delete rich placeholder", zap.Error(err))
-		}
-	}
 }
 
 // editPlaceholder edits the placeholder message with new content and returns the delivery proof.
@@ -569,6 +515,7 @@ type telegramDeliverer struct {
 	sender telegramTextSender
 	format *config.AgentOutputConfig
 	chat   *tb.Chat
+	topic  int
 }
 
 func (d telegramDeliverer) context() context.Context {
@@ -618,7 +565,7 @@ func (d telegramDeliverer) sendChunk(replyTo *tb.Message, chunk telegramChunk, w
 		return nil, errTelegramDeliveryNoChat
 	}
 	opts := func(mode tb.ParseMode) *tb.SendOptions {
-		return &tb.SendOptions{ParseMode: mode, ReplyTo: replyTo, AllowWithoutReply: replyTo != nil}
+		return &tb.SendOptions{ParseMode: mode, ReplyTo: replyTo, AllowWithoutReply: replyTo != nil, ThreadID: d.topic}
 	}
 	sent, err := d.withFloodRetry(waitOnFlood, func() (*tb.Message, error) {
 		return d.sender.Send(d.chat, chunk.formatted, opts(GetParseMode(d.format)))
@@ -682,120 +629,25 @@ func (d telegramDeliverer) notifyPartialDelivery(last *tb.Message, failed, total
 	}
 }
 
-// NonStreamResponse sends a complete response without streaming.
-// If existingMsg is provided, plain responses edit it while rich responses are sent as new messages.
-// Returns the sent message, the visible text used for persistence, and any error.
-func NonStreamResponse(
-	tbCtx tb.Context,
-	text string,
-	reasoning string,
-	format *config.AgentOutputConfig,
-	existingMsg *tb.Message,
-	richEnabled bool,
-	richAuthorized bool,
-) (*tb.Message, string, error) {
-	return nonStreamResponseWithCaller(tbCtx.Bot(), tbCtx, text, reasoning, format, existingMsg, richEnabled, richAuthorized)
-}
-
-func nonStreamResponseWithCaller(
-	raw telegramRawCaller,
-	tbCtx tb.Context,
-	text string,
-	reasoning string,
-	format *config.AgentOutputConfig,
-	existingMsg *tb.Message,
-	richEnabled bool,
-	richAuthorized bool,
-) (*tb.Message, string, error) {
-	result, err := nonStreamResponseWithDelivery(context.Background(), raw, tbCtx, text, reasoning, format, existingMsg, richEnabled, richAuthorized)
-	return result.sent, result.response, err
-}
-
-func nonStreamResponseWithDelivery(
-	ctx context.Context,
-	raw telegramRawCaller,
-	tbCtx tb.Context,
-	text string,
-	reasoning string,
-	format *config.AgentOutputConfig,
-	existingMsg *tb.Message,
-	richEnabled bool,
-	richAuthorized bool,
-) (telegramResponseResult, error) {
-	result := telegramResponseResult{sent: existingMsg, response: text}
-	var richErr error
-	delivery := resolveTelegramRichDelivery(text, reasoning, format, richEnabled, richAuthorized)
-	if delivery.ShouldSendRich {
-		replyToID := 0
-		if msg := tbCtx.Message(); msg != nil {
-			replyToID = msg.ID
-		}
-		chatID := int64(0)
-		if existingMsg != nil && existingMsg.Chat != nil {
-			chatID = existingMsg.Chat.ID
-		} else if chat := tbCtx.Chat(); chat != nil {
-			chatID = chat.ID
-		}
-		msg, err := sendTelegramRichMessage(raw, chatID, replyToID, delivery.RichMessage)
-		result.response = delivery.VisibleText
-		if err == nil {
-			deleteExistingPlaceholderAfterRichSend(tbCtx, existingMsg, msg)
-			result.sent = msg
-			result.delivered, _ = telegramDeliveryProof(msg, nil, err)
-			if result.delivered != nil {
-				result.deliveredAll = []*tb.Message{result.delivered}
-			}
-			return result, nil
-		}
-		zap.L().Warn("agentv3: failed to send rich non-stream message, falling back to plain text", zap.Error(err))
-		richErr = err
-		text, reasoning = delivery.VisibleText, ""
-	} else if delivery.VisibleText != "" && delivery.VisibleText != text {
-		text = delivery.VisibleText
-		reasoning = ""
-	}
-	result.response = text
-	chunks := formatTelegramChunks(text, reasoning, format, telegramMessageLimit)
+// sendTelegramAnswer sends an answer in reply to the question, in several messages if it is too long for one.
+func sendTelegramAnswer(ctx context.Context, sender telegramTextSender, question *tb.Message, parts outputParts, format *config.AgentOutputConfig) (telegramResponseResult, error) {
+	chunks := formatTelegramChunks(parts, format, telegramMessageLimit)
 	if len(chunks) == 0 {
-		return result, richErr
+		return telegramResponseResult{}, errEmptyFinalResponse
 	}
-
-	sender := telegramTextSender(tbCtx.Bot())
-	if s, ok := raw.(telegramTextSender); ok {
-		sender = s
-	}
-	var chat *tb.Chat
-	if existingMsg != nil && existingMsg.Chat != nil {
-		chat = existingMsg.Chat
-	} else {
-		chat = tbCtx.Chat()
-	}
-	d := telegramDeliverer{ctx: ctx, sender: sender, format: format, chat: chat}
-	replyTo := existingMsg
-	if replyTo == nil {
-		replyTo = tbCtx.Message()
-	}
-	delivered, sent, err := d.deliverChunks(chunks, replyTo, func(chunk telegramChunk) (*tb.Message, error) {
-		if existingMsg != nil {
-			return d.editChunk(existingMsg, chunk, true)
-		}
-		return d.sendChunk(tbCtx.Message(), chunk, true)
+	d := telegramDeliverer{ctx: ctx, sender: sender, format: format, chat: question.Chat, topic: telegramTopicID(question)}
+	delivered, sent, err := d.deliverChunks(chunks, question, func(chunk telegramChunk) (*tb.Message, error) {
+		return d.sendChunk(question, chunk, true)
 	})
 	if err != nil {
-		if richErr != nil {
-			err = fmt.Errorf("%w; plain fallback: %w", richErr, err)
-		}
-		zap.L().Debug("agentv3: failed to deliver non-stream message", zap.Error(err))
-		return result, err
+		return telegramResponseResult{}, err
 	}
-	if len(delivered) == 0 {
-		return result, nil
+	result := telegramResponseResult{response: parts.payload, deliveredAll: delivered, partial: newTelegramPartialDelivery(chunks, sent)}
+	if len(delivered) > 0 {
+		result.sent = delivered[len(delivered)-1]
 	}
-	result.deliveredAll = delivered
-	result.delivered = delivered[len(delivered)-1]
-	result.partial = newTelegramPartialDelivery(chunks, sent)
-	if existingMsg == nil || len(delivered) > 1 {
-		result.sent = result.delivered
+	if len(delivered) == 1 {
+		result.sent.Text = parts.payload
 	}
 	return result, nil
 }
@@ -809,18 +661,4 @@ func telegramDeliveryProof(sent, editTarget *tb.Message, err error) (*tb.Message
 		return nil, err
 	}
 	return sent, nil
-}
-
-func deleteExistingPlaceholderAfterRichSend(tbCtx tb.Context, existingMsg, sent *tb.Message) {
-	if existingMsg == nil || existingMsg.Chat == nil {
-		return
-	}
-	if sent != nil && sent.Chat != nil && sent.Chat.ID == existingMsg.Chat.ID && sent.ID == existingMsg.ID {
-		return
-	}
-	if bot := tbCtx.Bot(); bot != nil {
-		if err := bot.Delete(existingMsg); err != nil {
-			zap.L().Debug("agentv3: failed to delete rich placeholder", zap.Error(err))
-		}
-	}
 }

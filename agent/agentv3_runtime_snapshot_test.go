@@ -151,7 +151,7 @@ func TestRemoteRuntimeSkillsSnapshotRejectsInvalidResponses(t *testing.T) {
 		{name: "truncated json", statusCode: http.StatusOK, body: validBody[:len(validBody)-1]},
 		{name: "trailing json", statusCode: http.StatusOK, body: append(append([]byte(nil), validBody...), validBody...)},
 		{name: "unknown field", statusCode: http.StatusOK, body: []byte(`{"schema_version":1,"snapshot_sha256":"x","skills":[],"unexpected":true}`)},
-		{name: "wrong schema", statusCode: http.StatusOK, body: []byte(`{"schema_version":2,"snapshot_sha256":"x","skills":[]}`)},
+		{name: "wrong schema", statusCode: http.StatusOK, body: []byte(`{"schema_version":3,"snapshot_sha256":"x","skills":[]}`)},
 		{name: "unsorted", statusCode: http.StatusOK, body: mustJSON(t, unsorted)},
 		{name: "invalid canonical name", statusCode: http.StatusOK, body: mustJSON(t, invalidName)},
 		{name: "invalid source", statusCode: http.StatusOK, body: mustJSON(t, invalidSource)},
@@ -178,6 +178,40 @@ func TestRemoteRuntimeSkillsSnapshotRejectsInvalidResponses(t *testing.T) {
 			assert.NotContains(t, err.Error(), "runtime-secret")
 		})
 	}
+}
+
+func TestRemoteRuntimeSkillsSnapshotV2(t *testing.T) {
+	content := "---\nname: runtime-skill\ndescription: From the frontmatter.\n---\n# Runtime skill\nProse.\n"
+	snapshot := func(source agentV3SkillSource, description string) agentV3SkillSnapshot {
+		skills := []agentV3SkillDescriptor{{
+			Name:        "runtime-skill",
+			Description: description,
+			Content:     content,
+			SHA256:      agentV3SkillContentSHA256(content),
+			Source:      source,
+			VirtualPath: "/skills/runtime-skill/SKILL.md",
+		}}
+		return agentV3SkillSnapshot{SchemaVersion: 2, SnapshotSHA256: agentV3SkillSnapshotSHA256(2, skills), Skills: skills}
+	}
+
+	valid := snapshot(agentV3SkillSourceRuntimeGlobal, "From the frontmatter.")
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		assert.NoError(t, json.NewEncoder(w).Encode(valid))
+	}))
+	defer server.Close()
+	client := &RemoteRuntimeClient{Endpoint: server.URL, HTTPClient: server.Client()}
+	got, err := client.SkillsSnapshot(t.Context())
+	require.NoError(t, err)
+	assert.Equal(t, valid, got)
+
+	catalog, _, err := mergeAgentV3SkillSnapshots(emptyAgentV3SkillSnapshot(agentV3SkillSourceBotLocal), got)
+	require.NoError(t, err)
+	assert.Equal(t, "From the frontmatter.", catalog.ByName["runtime-skill"].Description)
+
+	_, err = validateAgentV3SkillSnapshot(snapshot(agentV3SkillSourceRuntimeGlobal, " "), agentV3SkillSourceRuntimeGlobal)
+	require.ErrorIs(t, err, errAgentV3InvalidSkillSnapshot)
+	_, err = validateAgentV3SkillSnapshot(snapshot(agentV3SkillSourceBotLocal, "From the frontmatter."), agentV3SkillSourceBotLocal)
+	require.ErrorIs(t, err, errAgentV3InvalidSkillSnapshot)
 }
 
 func mustAgentV3RuntimeSnapshot(t *testing.T) agentV3SkillSnapshot {

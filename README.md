@@ -3,8 +3,8 @@
 [![Go Report](https://goreportcard.com/badge/github.com/csusters/csust-got)](https://goreportcard.com/report/github.com/csusters/csust-got)
 [![codebeat badge](https://codebeat.co/badges/4d134b7f-e345-4378-b00d-7ab2177b94bc)](https://codebeat.co/projects/github-com-csusters-csust-got-master)
 
-![GitHub Workflow Status](https://img.shields.io/github/actions/workflow/status/CSUSTers/csust-got/test.yml?branch=master&label=Test%20%7C%20master)
-![GitHub Workflow Status](https://img.shields.io/github/actions/workflow/status/CSUSTers/csust-got/test.yml?branch=dev&label=Test%20%7C%20dev)
+[![Build and Deploy (master)](https://img.shields.io/github/actions/workflow/status/CSUSTers/csust-got/push.yml?branch=master&label=CI%20%7C%20master)](https://github.com/CSUSTers/csust-got/actions/workflows/push.yml)
+[![Build and Deploy (dev)](https://img.shields.io/github/actions/workflow/status/CSUSTers/csust-got/push.yml?branch=dev&label=CI%20%7C%20dev)](https://github.com/CSUSTers/csust-got/actions/workflows/push.yml)
 
 ![GitHub language count](https://img.shields.io/github/languages/count/csusters/csust-got)
 ![GitHub](https://img.shields.io/github/license/csusters/csust-got)
@@ -24,12 +24,10 @@ A modern Telegram bot for CSUST, developed in Go.
 - 🔧 Flexible Configuration System
 - 🎯 Regular Expression Triggers
 - 🛡️ Comprehensive Permission Management
-- 🔗 MCP (Model Context Protocol) Support
 
 ## System Requirements
 
 - Go 1.27+
-- Rust 1.95+ (required only to build or verify the Agent Runtime from source)
 - Redis
 - Docker Engine with Docker Compose v2 (recommended)
 
@@ -51,6 +49,8 @@ Before starting the checked-in Compose deployment, set these required base input
 `AGENT_RUNTIME_TOKEN`, `AGENT_RUNTIME_CGROUP_PARENT`, `AGENT_RUNTIME_WORKSPACE_MAX_BYTES`, `AGENT_RUNTIME_WORKSPACE_FS_MAX_BYTES`, `AGENT_RUNTIME_LOG_FS_MAX_BYTES`, `AGENT_RUNTIME_WORKSPACE_HOST_ROOT`, `AGENT_RUNTIME_LOG_HOST_ROOT`, and `AGENT_RUNTIME_CGROUP_HOST_ROOT`.
 
 The host aggregate/delegated cgroup and the bounded workspace and Runtime-log mount roots must already exist. Compose does not create them. The full host validation is part of the controlled-Fetch preflight below; do not claim a host has passed it with only these base inputs.
+
+To run the Runtime as a deployment of its own, or one Runtime for each of several bots, see [Deploying the Runtime separately](docs/agent_runtime_deployment.md) (Chinese).
 
 Then start the base deployment. Fetch remains disabled:
 
@@ -75,37 +75,25 @@ make build
 ./got
 ```
 
-For direct source verification, use a supported Linux builder. The production Agent Runtime build is Linux-only:
-
-```bash
-go build ./...
-cargo build --manifest-path agent-runtime/Cargo.toml --locked --release --bins
-```
-
 ## Upgrade
 
-The checked-in Compose files build the Runtime from source, and build the Broker from source when the Fetch overlay is enabled. Update the source checkout first, then rebuild before starting the base deployment:
+The Compose files use published images. The Runtime and the Broker are pinned to a release of [`CSUSTers/agent-runtime`](https://github.com/CSUSTers/agent-runtime) and must have the same version. Read its [changelog](https://github.com/CSUSTers/agent-runtime/blob/master/CHANGELOG.md) before you change the tags.
 
 ```bash
 git pull --ff-only
-docker compose build --pull agent-runtime
+docker compose pull
 docker compose up -d
 ```
 
-For a controlled-Fetch deployment, rebuild both source-built services with the overlay:
+For a controlled-Fetch deployment, use the overlay:
 
 ```bash
 git pull --ff-only
-docker compose --profile agent-fetch -f docker-compose.yml -f docker-compose.fetch.yml build --pull agent-runtime agent-fetch-broker
-docker compose --profile agent-fetch -f docker-compose.yml -f docker-compose.fetch.yml up -d
-```
-
-`docker compose pull` does not update a source-built Runtime or Broker. For an operator-maintained image deployment, replace the deployment-specific `build:` entries with matching Bot, Runtime, and, when Fetch is enabled, Broker image tags. Pull those matching image tags and then start the same deployment:
-
-```bash
 docker compose --profile agent-fetch -f docker-compose.yml -f docker-compose.fetch.yml pull
 docker compose --profile agent-fetch -f docker-compose.yml -f docker-compose.fetch.yml up -d
 ```
+
+Checkouts from before the Runtime moved to its own repository keep an unused `agent-runtime/` directory, see [the migration steps](docs/deployment_checklist.md#runtime-改用发布的镜像).
 
 ## Configuration
 
@@ -131,7 +119,7 @@ These bot configuration gates do not, by themselves, activate production egress.
 
 Before the first validator run, provide the complete Runtime and controlled-Fetch host contract. Although base Fetch is off, the validator unconditionally requires `AGENT_FETCH_AUDIT_HOST_ROOT`, `AGENT_FETCH_HMAC_SECRET_FILE`, `AGENT_FETCH_AUDIT_FS_MAX_BYTES`, `AGENT_FETCH_DNS_SERVERS`, and `AGENT_FETCH_EXTRA_DENY_CIDRS`, in addition to the Runtime inputs listed above. `AGENT_FETCH_ENABLE` and `AGENT_FETCH_POLICY_VERSION` are not validator inputs. The host aggregate/delegated cgroup and all bounded mount roots, including the Fetch audit root, must already exist. Neither Compose nor the validator creates host paths or migrates data.
 
-Run the read-only validator as root on the target native Linux host, then start controlled Fetch only with the overlay and profile:
+Load the [firewall rules](https://github.com/CSUSTers/agent-runtime/blob/v0.3.0/deploy/agent-fetch-egress.nft) of the Runtime repository first and add the addresses of `AGENT_FETCH_EXTRA_DENY_CIDRS` to their sets, see [its Fetch guide](https://github.com/CSUSTers/agent-runtime/blob/v0.3.0/docs/fetch.md#防火墙). Run the read-only validator as root on the target native Linux host, then start controlled Fetch only with the overlay and profile:
 
 ```bash
 bash scripts/validate-agent-runtime-host.sh
@@ -141,29 +129,28 @@ bash scripts/validate-agent-runtime-host.sh
 docker compose --profile agent-fetch -f docker-compose.yml -f docker-compose.fetch.yml up -d
 ```
 
-Model and MCP tools are direct model tool calls using registered schemas. Runtime Fetch instead runs `/usr/local/bin/fetch` inside the Bash environment through the `bash` tool, conceptually `bash(command="fetch GET ...")`. An MCP/MCPO tool named `fetch` is a separate capability and does not pass through the Runtime Egress Broker. If the Runtime Broker must be the only web-egress policy boundary, remove or disable fetch-like MCP tools for that Agent.
+Model tools are direct model tool calls using registered schemas. Runtime Fetch instead runs `/usr/local/bin/fetch` inside the Bash environment through the `bash` tool, conceptually `bash(command="fetch GET ...")`.
 
-Shell direct IPv4 and IPv6 access is denied; the Bash CLI reaches the Runtime proxy through an inherited Unix FD, and the Broker alone has public egress, enforcing SSRF, DNS, redirect, budget, and audit controls. MCP fetch does not use this path.
+Shell direct IPv4 and IPv6 access is denied; the Bash CLI reaches the Runtime proxy through an inherited Unix FD, and the Broker alone has public egress, enforcing SSRF, DNS, redirect, budget, and audit controls.
 
-PRoot creates and executes a temporary loader, so the Runtime `/tmp` must be executable. The base Compose deployment supplies `/tmp:rw,exec,nosuid,nodev,size=64m,mode=1777` for this deployment-only compatibility requirement; it does not add a Runtime readiness gate.
+Since version 0.3.0, the Runtime defaults to `namespace` and offers no Bash while namespaces are unavailable. `AGENT_RUNTIME_BASH_SANDBOX=auto` or `proot` allows the weaker PRoot, which needs the executable `/tmp` supplied by Compose. See [Bash sandbox deployment](docs/deployment_checklist.md#bash-沙箱部署与配置) for the Seccomp and Ubuntu AppArmor profiles, configuration precedence, status checks and rollback.
 
 Before enabling Fetch in production, run these recommended deployment checks on the target native Linux host:
 
 ```bash
 bash scripts/validate-agent-runtime-host.sh
 bash scripts/test-agent-runtime-compose.sh
-bash scripts/agent-runtime-attack-matrix.sh
 ```
 
-The validator, Compose/static test, and attack matrix are deployment checks, not Runtime gates: the Runtime does not dynamically consume or gate on their receipt. Each command should exit 0, the attack matrix should report `fail=0 skipped=0`, and cleanup should leave zero residue. The host validator accepts equivalent nftables reject rendering such as `iifname "br-agent-fetch" reject with icmp port-unreachable`, while still requiring the exact bridge match, required deny sets, hook/priority/policy, and a reject verdict immediately after the expected match. Do not compensate for PRoot issues by using `privileged`, Docker `seccomp=unconfined`, AppArmor unconfined, or `SYS_PTRACE` unless that risk is separately accepted. Before enabling production Fetch, obtain and retain a complete receipt for the version being deployed on the target native Linux host, then obtain operations approval. Documentation and local fixtures don't establish production acceptance. See the [Agent Runtime Fetch Egress design](docs/superpowers/specs/2026-08-25-agent-runtime-fetch-egress-design.md) for the full threat model and deployment contract.
+The validator and the static Compose test are deployment checks, not Runtime gates. Each command should exit 0. The tests of the sandbox and of Fetch itself are in the Runtime repository. The host validator accepts equivalent nftables reject rendering such as `iifname "br-agent-fetch" reject with icmp port-unreachable`, while still requiring the exact bridge match, required deny sets, hook/priority/policy, and a reject verdict immediately after the expected match. Do not compensate for PRoot issues by using `privileged`, Docker `seccomp=unconfined`, AppArmor unconfined, or `SYS_PTRACE` unless that risk is separately accepted. See [security](https://github.com/CSUSTers/agent-runtime/blob/v0.3.0/docs/security.md) and [Fetch](https://github.com/CSUSTers/agent-runtime/blob/v0.3.0/docs/fetch.md) in the Runtime repository for the threat model and the accepted risks.
 
-The Agent Runtime workflow publishes `ghcr.io/csusters/agent-runtime:<tag>` and `ghcr.io/csusters/agent-fetch-broker:<tag>`. The `dev` branch publishes `dev` and `latest-dev`; a published release publishes its release tag and `latest`.
+The standalone [`CSUSTers/agent-runtime`](https://github.com/CSUSTers/agent-runtime) repository publishes `ghcr.io/csusters/agent-runtime:<tag>` and `ghcr.io/csusters/agent-fetch-broker:<tag>`. Branch pushes publish `<branch>` and `latest-<branch>` (for example, `master` and `latest-master`); a published release publishes its release tag and `latest`.
 
 ### Skills, native SearXNG, and Fetch User-Agent
 
 The [skill snapshot and SearXNG specification](docs/superpowers/specs/2026-08-31-agent-v3-unified-skills-searxng-fetch-ua-design.md)
-defines the wire format and activation rules. See [Runtime and state safety](docs/superpowers/specs/2026-08-30-agent-v3-review-remediation-design.md)
-for workspace ownership, reset, persistence and trace requirements.
+defines the wire format and activation rules. See [state safety](docs/superpowers/specs/2026-08-30-agent-v3-review-remediation-design.md)
+for persistence and trace requirements.
 
 The new skill sources are closed by default:
 
@@ -179,14 +166,14 @@ agent_v3:
 `agent_v3.skills.root` is a Bot-local root. `runtime_global` controls the
 optional Runtime-global snapshot. The three sources merge with the fixed
 precedence `builtin > bot-local > runtime-global`. A malformed or duplicate
-skill in one source fails the startup of the process that owns it. A collision
+Bot-local skill fails the startup of the Bot; the Runtime skips malformed skills. A collision
 between sources is not fatal: the higher-precedence skill wins and a shadow
 warning is logged without skill content.
 
 Each filesystem skill is exactly `<root>/<canonical-name>/SKILL.md`, where the
 name matches `^[a-z0-9][a-z0-9-]{0,63}$`. The loader ignores ordinary root
-files such as `README.md`, but a malformed direct-child directory fails the
-source. It does not recurse, follow symlinks, or require YAML/frontmatter.
+files such as `README.md`, but not malformed direct-child directories. It does
+not recurse, follow symlinks, or require YAML/frontmatter.
 `SKILL.md` must be nonempty UTF-8, is limited to 64 KiB, and a source is limited
 to 128 skills and 1 MiB of content. Its description is the first nonempty
 non-ATX-heading prose line, trimmed and capped at 200 Unicode runes.
@@ -221,11 +208,12 @@ compatible with an old Runtime; loading a Runtime-global skill always requires
 version 1 because only the Runtime can see its `.env`. Do not route one
 endpoint to mixed Runtime versions.
 Protect the Bot-to-Runtime HTTP link and disable logging of secret request
-bodies. Runtime skill directories remain readable through the existing
-`/skills` mount even before activation: activation is **not** a secret-access
-boundary, and Bash output or an allowed Fetch request can expose values. Do
-not place credentials there that must be hidden from other commands sharing
-that Runtime. No Bot-local root is mounted by the checked-in Compose file.
+bodies. Although Runtime blocks `/skills/**/.env` in `/v1/read` and `/v1/grep`
+and masks discovered `.env` entries in both Bash backends, other files in
+`/skills` remain readable, and once activated, Bash output or an allowed Fetch
+request can still expose loaded values. Do not place credentials there that must
+be hidden from other commands sharing that Runtime. No Bot-local root is mounted
+by the checked-in Compose file.
 
 #### Runtime-global rollout and mounts
 
@@ -257,9 +245,7 @@ skill and exactly these native tools for one fixed configured instance:
 
 The model must successfully call `load_skill("searxng")` in every turn before
 using any of those tools. Before activation they perform zero HTTP I/O,
-including DNS, connections, and credential reads. If an MCPO tool has the same
-name, the native tool wins and logs a warning. MCPO remains enabled for its
-other tools.
+including DNS, connections, and credential reads.
 
 The configuration is under `agent_v3.skills.searxng`: `enable`, `base_url`,
 `username_env`, `password_env`, `timeout`, `max_response_bytes`,
@@ -279,7 +265,6 @@ is `text` or `json`.
 
 SearXNG does not support multiple instances, failover, fanout, caching, HTML
 fallback, a proxy, or a browser solver. It does not add a generic URL reader.
-This work does not remove MCPO.
 
 #### Fetch Broker User-Agent
 
@@ -295,8 +280,8 @@ more than one, the last caller value wins and no default is added. This does
 not add browser headers or browser emulation: no `Accept`, `Accept-Language`,
 Client Hints, cookies, or other browser behavior is injected.
 
-The host validator, Compose/static checks, and attack matrix are recommended
-deployment evidence only. They never become a Bot or Runtime base startup,
+The host validator and the static Compose checks are recommended deployment
+evidence only. They never become a Bot or Runtime base startup,
 readiness, or activation gate. If host conditions are not met, an operator may
 still run the base deployment but must not claim those deployment checks passed.
 
@@ -332,8 +317,15 @@ github - <Key Words> Search on GitHub
 
 ``` text
 chat - <text> Chat with AI
+sear - <text> Search with AI tools before answering
+whatis - <text> Concisely explain a concept (also regex-triggered)
 think - <text> Deep thinking mode
 summary - Summarize replied content (reply to a message)
+trace_last - Show the latest Agent v3 trace summary [Admin]
+token_usage - Show this chat's token usage per model; as a reply to an agent's answer, that conversation's usage
+context_cache - Show the latest Agent v3 context cache summary [Admin]
+runtime_status - Show remote Agent Runtime status [Admin]
+runtime_reset - confirm Reset this chat's Agent Runtime workspace [Admin]
 ```
 
 ### Management Functions
@@ -363,7 +355,7 @@ reburn - Respawn (MC game)
 ### Voice Related
 
 ``` text
-getvoice - character=<character> gender=<sex> theme=<topic> type=<type> <text> 
+getvoice - [index_alias] [i|index|p|索引|游戏=<index>] [ch|角色=<character>] [text] Search or fetch a random game voice line
 ```
 
 ### Utility Functions

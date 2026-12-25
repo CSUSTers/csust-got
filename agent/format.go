@@ -206,8 +206,7 @@ type telegramChunk struct {
 
 // formatTelegramChunks formats text and reasoning into messages that each fit within limit UTF-16 units.
 // Every chunk is formatted from its own raw slice so escaping and wrappers stay balanced per message.
-func formatTelegramChunks(text string, nativeReason string, format *config.AgentOutputConfig, limit int) []telegramChunk {
-	parts := splitOutputWithReason(text, nativeReason, format)
+func formatTelegramChunks(parts outputParts, format *config.AgentOutputConfig, limit int) []telegramChunk {
 	whole := formatOutputParts(parts, format)
 	if whole == "" {
 		return nil

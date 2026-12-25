@@ -3,38 +3,43 @@ package main
 import (
 	"context"
 	agentv3 "csust-got/agent"
+	"csust-got/base"
+	"csust-got/config"
 	"csust-got/inline"
+	"csust-got/log"
+	"csust-got/orm"
+	"csust-got/restrict"
 	"csust-got/store"
+	"csust-got/util"
 	"encoding/json"
 	"fmt"
 	"net/http"
 	"net/url"
 	"os"
 	"os/signal"
-	"regexp"
-	"sync"
-	"sync/atomic"
+	"strings"
 	"syscall"
 	"time"
 
-	"csust-got/base"
-	"csust-got/config"
-	"csust-got/entities"
-	"csust-got/log"
-	"csust-got/orm"
-	"csust-got/restrict"
-	"csust-got/util"
-
 	"go.uber.org/zap"
 	. "gopkg.in/telebot.v3"
+	"gopkg.in/telebot.v3/middleware"
 )
 
+const messageStoreDrainTimeout = 5 * time.Second
+
 func main() {
+	log.InitBootstrapLogger()
 	config.InitConfig("config.yaml", "BOT")
 	log.InitLogger()
 	defer log.Close()
 	config.LogDiagnostics()
 	orm.InitRedis()
+	defer func() {
+		if closeErr := orm.Close(); closeErr != nil {
+			log.Error("orm close failed", zap.Error(closeErr))
+		}
+	}()
 
 	if err := agentv3.Init(context.Background()); err != nil {
 		log.Panic("agentv3: init failed", zap.Error(err))
@@ -43,7 +48,9 @@ func main() {
 	defer agentv3.Close()
 	orm.LoadWhiteList()
 	orm.LoadBlockList()
-	initAgentRegexHandlers(*config.BotConfig.Agents)
+	if config.BotConfig.Agents != nil {
+		initAgentRegexHandlers(*config.BotConfig.Agents)
+	}
 
 	err := base.InitGetVoice()
 	if err != nil {
@@ -64,15 +71,17 @@ func main() {
 	registerEventHandler(bot)
 	registerAgentConfigHandler(bot)
 
-	// inline mode
 	inline.RegisterInlineHandler(bot)
-
-	base.Init()
-
-	store.InitQueues(bot)
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
+
+	base.Init(ctx)
+	defer base.Close()
+
+	store.InitQueues(ctx, bot)
+	defer store.CloseQueues()
+
 	if err := agentv3.StartCron(ctx, bot); err != nil {
 		log.Panic("agentv3: cron startup failed", zap.Error(err))
 	}
@@ -83,6 +92,7 @@ func main() {
 	}()
 	bot.Start()
 	drainInflightTurns()
+	drainMessageStore(messageStoreDrainTimeout)
 }
 
 func drainInflightTurns() {
@@ -101,7 +111,12 @@ func drainInflightTurns() {
 
 func initBot() (*Bot, error) {
 	errorHandler := func(err error, c Context) {
-		log.Error("bot has error", zap.Int("update_id", c.Update().ID), zap.String("error_type", fmt.Sprintf("%T", err)))
+		updateID := 0
+		if c != nil {
+			updateID = c.Update().ID
+		}
+		log.Error("bot has error", zap.Int("update_id", updateID),
+			zap.String("error_type", fmt.Sprintf("%T", err)), zap.Error(err))
 	}
 
 	httpClient := http.DefaultClient
@@ -111,7 +126,9 @@ func initBot() (*Bot, error) {
 		if err != nil {
 			log.Panic("proxy is wrong!", zap.Error(err))
 		}
-		httpClient = &http.Client{Transport: &http.Transport{Proxy: http.ProxyURL(proxyURL)}}
+		transport := http.DefaultTransport.(*http.Transport).Clone()
+		transport.Proxy = http.ProxyURL(proxyURL)
+		httpClient = &http.Client{Transport: transport}
 	}
 
 	settings := Settings{
@@ -133,14 +150,17 @@ func initBot() (*Bot, error) {
 		return nil, err
 	}
 
-	bot.Use(loggerMiddleware, skipMiddleware, blockMiddleware, fakeBanMiddleware,
-		rateMiddleware, noStickerMiddleware, shutdownMiddleware,
-		messageStoreMiddleware, byeWorldMiddleware,
-		mcMiddleware)
+	bot.Use(middleware.Recover(), loggerMiddleware, skipMiddleware, blockMiddleware,
+		chatFlagsMiddleware, fakeBanMiddleware, rateMiddleware, noStickerMiddleware,
+		shutdownMiddleware, messageStoreMiddleware, byeWorldMiddleware, mcMiddleware)
 
 	config.BotConfig.Bot = bot
 	log.Info("Success Authorized", zap.String("botUserName", bot.Me.Username))
 	return bot, nil
+}
+
+func escapeCodeBlock(s string) string {
+	return strings.NewReplacer(`\`, `\\`, "`", "\\`").Replace(s)
 }
 
 func registerDebugHandler(bot *Bot) {
@@ -152,7 +172,7 @@ func registerDebugHandler(bot *Bot) {
 			if err != nil {
 				return err
 			}
-			_, err = util.SendReplyWithError(ctx.Chat(), util.RawTgText(fmt.Sprintf("```%s```", obj)), ctx.Message(), ModeMarkdownV2)
+			_, err = util.SendReplyWithError(ctx.Chat(), util.RawTgText(fmt.Sprintf("```%s```", escapeCodeBlock(string(obj)))), ctx.Message(), ModeMarkdownV2)
 			return err
 		})
 	}
@@ -192,11 +212,11 @@ func registerBaseHandler(bot *Bot) {
 
 	bot.Handle("/getvoice", base.GetVoice)
 	bot.Handle("/trace_last", agentv3.TraceLastCommand)
+	bot.Handle("/token_usage", agentv3.TokenUsageCommand)
 	bot.Handle("/context_cache", agentv3.ContextCacheCommand)
 	bot.Handle("/runtime_status", agentv3.RuntimeStatusCommand)
 	bot.Handle("/runtime_reset", agentv3.RuntimeResetCommand)
 
-	// get sticker handler
 	bot.Handle("/iwant", base.GetSticker)
 	bot.Handle("/setiwant", base.SetStickerConfig)
 	bot.Handle("/iwant_config", base.SetStickerConfig)
@@ -206,78 +226,18 @@ func registerBaseHandler(bot *Bot) {
 	bot.Handle("/hello_world", util.GroupCommand(base.HelloWorld))
 	bot.Handle("/helloworld", util.GroupCommand(base.HelloWorld))
 
-	// custom regexp handler
 	bot.Handle(OnText, customHandler)
 
-	// edited messages and channel posts only refresh the message cache through the middleware chain
 	bot.Handle(OnEdited, base.DoNothing)
 	bot.Handle(OnEditedChannelPost, base.DoNothing)
 
-	// download sticker in private chat
 	bot.Handle(OnSticker, stickerDlHandler)
 }
 
 func stickerDlHandler(ctx Context) error {
-	if ctx.Chat().Type == ChatPrivate && ctx.Message() != nil && ctx.Message().Sticker != nil {
+	if ctx.Chat() != nil && ctx.Chat().Type == ChatPrivate && ctx.Message() != nil && ctx.Message().Sticker != nil {
 		return base.GetSticker(ctx)
 	}
-	return nil
-}
-
-func handleAgentConfig(ctx Context, agentConfig *config.AgentConfig, trigger *config.AgentTrigger) error {
-	if !agentConfig.IsAgentV3Enabled() {
-		return nil
-	}
-	if config.BotConfig.WhiteListConfig.Enabled &&
-		!config.BotConfig.WhiteListConfig.Check(ctx.Chat().ID) {
-		zap.L().Info("agent ignore by white list",
-			zap.Int64("chat_id", ctx.Chat().ID),
-			zap.String("agent", agentConfig.Name),
-		)
-		return nil
-	}
-	if !agentv3.HasCompiledAgent(agentConfig.Name) {
-		return nil
-	}
-	return agentv3.Chat(ctx, agentConfig, trigger)
-}
-
-func customHandler(ctx Context) error {
-
-	cmd := entities.FromMessage(ctx.Message())
-	if cmd != nil {
-		cmdText := cmd.Name()
-
-		if base.DecodeCommandPatt.MatchString(cmdText) {
-			return base.Decode(ctx)
-		}
-		return nil
-	}
-
-	text := ctx.Message().Text
-	if text == "" {
-		text = ctx.Message().Caption
-	}
-	for _, v := range regexHandlers {
-		if v.Regex.MatchString(text) {
-			return v.Func(ctx)
-		}
-	}
-
-	// reply to bot
-	if text != "" && ctx.Message().ReplyTo != nil {
-		reply := ctx.Message().ReplyTo
-		if reply.Sender != nil && ctx.Bot() != nil && ctx.Bot().Me != nil && reply.Sender.Username == ctx.Bot().Me.Username {
-			for _, agentConfig := range *config.BotConfig.Agents {
-				if trigger, ok := agentConfig.TriggerOnReply(); ok {
-					return handleAgentConfig(ctx, agentConfig, agentInvocationTrigger(trigger, agentTriggerReply))
-				}
-			}
-		}
-	}
-
-	// all text message will be handled by this handler,
-	// but only command should be processed, so return nil for non-command message
 	return nil
 }
 
@@ -296,342 +256,12 @@ func registerRestrictHandler(bot *Bot) {
 
 func registerEventHandler(bot *Bot) {
 	bot.Handle(OnUserJoined, base.WelcomeNewMember)
-	// bot.Handle(OnUserLeft, base.LeftMember)
-	// bot.Handle(OnText, base.DoNothing)
-	// bot.Handle(OnSticker, base.DoNothing)
 	bot.Handle(OnAnimation, base.DoNothing)
 	bot.Handle(OnMedia, base.DoNothing)
 	bot.Handle(OnPhoto, customHandler)
-	bot.Handle(OnVideo, base.DoNothing)
-	bot.Handle(OnVoice, base.DoNothing)
-	bot.Handle(OnVideoNote, base.DoNothing)
-	bot.Handle(OnDocument, base.DoNothing)
-}
-
-func registerAgentConfigHandler(bot *Bot) {
-	for _, agentConfig := range *config.BotConfig.Agents {
-		for _, trigger := range agentConfig.Trigger {
-			if trigger.Command != "" {
-				bot.Handle("/"+trigger.Command, func(ctx Context) error {
-					return handleAgentConfig(ctx, agentConfig, agentInvocationTrigger(trigger, agentTriggerCommand))
-				})
-			}
-		}
-	}
-}
-
-var regexHandlers []struct {
-	Regex *regexp.Regexp
-	Func  func(Context) error
-}
-
-type agentTriggerKind uint8
-
-const (
-	agentTriggerCommand agentTriggerKind = iota
-	agentTriggerRegex
-	agentTriggerReply
-)
-
-func agentInvocationTrigger(trigger *config.AgentTrigger, kind agentTriggerKind) *config.AgentTrigger {
-	switch kind {
-	case agentTriggerCommand:
-		return &config.AgentTrigger{Command: trigger.Command, Hint: trigger.Hint}
-	case agentTriggerRegex:
-		return &config.AgentTrigger{Regex: trigger.Regex, Hint: trigger.Hint}
-	case agentTriggerReply:
-		return &config.AgentTrigger{Reply: true, Hint: trigger.Hint}
-	default:
-		return &config.AgentTrigger{}
-	}
-}
-
-func initAgentRegexHandlers(agents config.AgentV3Configs) {
-	for _, agentConfig := range agents {
-		for _, trigger := range agentConfig.Trigger {
-			if trigger.Regex != "" {
-				regexHandlers = append(regexHandlers, struct {
-					Regex *regexp.Regexp
-					Func  func(Context) error
-				}{Regex: regexp.MustCompile(trigger.Regex), Func: func(ctx Context) error {
-					return handleAgentConfig(ctx, agentConfig, agentInvocationTrigger(trigger, agentTriggerRegex))
-				}})
-			}
-		}
-	}
-}
-
-func loggerMiddleware(next HandlerFunc) HandlerFunc {
-	return func(ctx Context) error {
-		log.Debug("bot receive update", zap.Int("update_id", ctx.Update().ID))
-		return next(ctx)
-	}
-}
-
-func skipMiddleware(next HandlerFunc) HandlerFunc {
-	skipSec := config.BotConfig.SkipDuration
-	return func(ctx Context) error {
-		m := ctx.Message()
-		q := ctx.Query()
-		if m == nil && q == nil {
-			log.Debug("bot skip non-message and non-query update", zap.Int("update_id", ctx.Update().ID))
-		}
-
-		if m != nil {
-			d := time.Since(updateTime(ctx, m))
-			if skipSec > 0 && int64(d.Seconds()) > skipSec {
-				log.Debug("bot skip expired update", zap.Int("update_id", ctx.Update().ID))
-				return nil
-			}
-		}
-
-		return next(ctx)
-	}
-}
-
-func blockMiddleware(next HandlerFunc) HandlerFunc {
-	return func(ctx Context) error {
-		if ctx.Chat() != nil && config.BotConfig.BlockListConfig.Check(ctx.Chat().ID) {
-			log.Info("chat ignore by block list", zap.String("chat", ctx.Chat().Title))
-			return nil
-		}
-		if ctx.Sender() != nil && config.BotConfig.BlockListConfig.Check(ctx.Sender().ID) {
-			log.Info("sender ignore by block list", zap.String("user", ctx.Sender().Username))
-			return nil
-		}
-		return next(ctx)
-	}
-}
-
-func fakeBanMiddleware(next HandlerFunc) HandlerFunc {
-	return func(ctx Context) error {
-		if !isChatMessageHasSender(ctx) || isEditedUpdate(ctx) {
-			return next(ctx)
-		}
-
-		m := ctx.Message()
-		// continue with inline query
-		if m == nil && ctx.Query() != nil {
-			return next(ctx)
-		}
-
-		if orm.IsBanned(ctx.Chat().ID, ctx.Sender().ID) {
-			util.DeleteMessage(m)
-			log.Info("message deleted by fake ban", zap.String("chat", ctx.Chat().Title),
-				zap.String("user", ctx.Sender().Username))
-			return nil
-		}
-		return next(ctx)
-	}
-}
-
-func rateMiddleware(next HandlerFunc) HandlerFunc {
-	return func(ctx Context) error {
-		if !isChatMessageHasSender(ctx) || ctx.Chat().Type == ChatPrivate || isEditedUpdate(ctx) {
-			return next(ctx)
-		}
-
-		// inline mode unlimited
-		if ctx.Query() != nil && ctx.Message() == nil {
-			return next(ctx)
-		}
-
-		if !restrict.CheckLimit(ctx.Message()) {
-			log.Info("message deleted by rate limit", zap.String("chat", ctx.Chat().Title),
-				zap.String("user", ctx.Sender().Username))
-			return nil
-		}
-		return next(ctx)
-	}
-}
-
-func noStickerMiddleware(next HandlerFunc) HandlerFunc {
-	return func(ctx Context) error {
-		m := ctx.Message()
-		if !isChatMessageHasSender(ctx) || m.Sticker == nil || isEditedUpdate(ctx) {
-			return next(ctx)
-		}
-
-		if !orm.IsShutdown(ctx.Chat().ID) && orm.IsNoStickerMode(ctx.Chat().ID) {
-			util.DeleteMessage(m)
-			log.Info("message deleted by no sticker", zap.String("chat", ctx.Chat().Title),
-				zap.String("user", ctx.Sender().Username))
-			return nil
-		}
-		return next(ctx)
-	}
-}
-
-func shutdownMiddleware(next HandlerFunc) HandlerFunc {
-	return func(ctx Context) error {
-		if !isChatMessageHasSender(ctx) || isEditedUpdate(ctx) {
-			return next(ctx)
-		}
-		if isAllowedMessageCommand(ctx.Message(), "boot", "info") {
-			return next(ctx)
-		}
-		if orm.IsShutdown(ctx.Chat().ID) {
-			log.Info("message ignore by shutdown", zap.String("chat", ctx.Chat().Title),
-				zap.String("user", ctx.Sender().Username))
-			return nil
-		}
-		return next(ctx)
-	}
-}
-
-// byeWorldMiddleware auto delete message.
-func byeWorldMiddleware(next HandlerFunc) HandlerFunc {
-	return func(ctx Context) error {
-		if !isChatMessageHasSender(ctx) || isEditedUpdate(ctx) {
-			return next(ctx)
-		}
-
-		m := ctx.Message()
-		if m.Text != "" {
-			cmd := entities.FromMessage(ctx.Message())
-			if cmd != nil && cmd.Name() == "hello_world" {
-				return next(ctx)
-			}
-		}
-
-		deleteAfter, isBye, _ := orm.IsByeWorld(ctx.Chat().ID, ctx.Sender().ID)
-		if isBye {
-			deletedAt := m.Time().Add(deleteAfter)
-			err := store.ByeWorldQueue.Push(m, deletedAt)
-			if err != nil {
-				log.Error("bye world queue push failed", zap.String("chat", ctx.Chat().Title),
-					zap.String("user", ctx.Sender().Username), zap.String("error_type", fmt.Sprintf("%T", err)))
-				return next(ctx)
-			}
-			log.Debug("message push to bye world queue", zap.String("chat", ctx.Chat().Title),
-				zap.String("user", ctx.Sender().Username))
-			orm.KeepByeWorldDuration(ctx.Chat().ID, ctx.Sender().ID)
-		}
-
-		return next(ctx)
-	}
-}
-
-func mcMiddleware(next HandlerFunc) HandlerFunc {
-	if config.BotConfig.McConfig.Mc2Dead <= 0 {
-		return next
-	}
-
-	return func(ctx Context) error {
-		chat := ctx.Chat()
-		if chat == nil || (chat.Type != ChatGroup && chat.Type != ChatSuperGroup) {
-			return next(ctx)
-		}
-
-		m := ctx.Message()
-		if m == nil || isEditedUpdate(ctx) {
-			return next(ctx)
-		}
-
-		if ok, err := orm.IsMcDead(chat.ID); err != nil || !ok {
-			return next(ctx)
-		}
-
-		cmd, _, err := entities.CommandTakeArgs(m, 0)
-		if err != nil {
-			log.Error("parse command failed", zap.String("error_type", fmt.Sprintf("%T", err)))
-			return next(ctx)
-		}
-
-		if !isAllowedMcDeadCommand(cmd.Name(), orm.IsShutdown(chat.ID)) {
-			return nil
-		}
-		return next(ctx)
-	}
-}
-
-func isAllowedMcDeadCommand(commandName string, isShutdown bool) bool {
-	if isAllowedCommandName(commandName, "reburn", "info") {
-		return true
-	}
-	return commandName == "boot" && isShutdown
-}
-
-func isAllowedMessageCommand(m *Message, allowed ...string) bool {
-	if m == nil || m.Text == "" {
-		return false
-	}
-	cmd := entities.FromMessage(m)
-	if cmd == nil {
-		return false
-	}
-	return isAllowedCommandName(cmd.Name(), allowed...)
-}
-
-func isAllowedCommandName(commandName string, allowed ...string) bool {
-	for _, name := range allowed {
-		if commandName == name {
-			return true
-		}
-	}
-	return false
-}
-
-var messageStoreSeq = newMessageStoreSeq()
-
-// newMessageStoreSeq starts at the wall clock in microseconds so receive order also survives restarts and stays exact in Lua numbers.
-func newMessageStoreSeq() *atomic.Uint64 {
-	seq := &atomic.Uint64{}
-	seq.Store(uint64(time.Now().UnixMicro()))
-	return seq
-}
-
-var messageStoreAsync *sync.WaitGroup
-
-func messageStoreMiddleware(next HandlerFunc) HandlerFunc {
-	return func(ctx Context) error {
-		m := ctx.Message()
-		if shouldStoreMessage(m) {
-			seq := uint64(max(ctx.Update().ID, 0))
-			if seq == 0 {
-				seq = messageStoreSeq.Add(1)
-			}
-			pending := messageStoreAsync
-			if pending != nil {
-				pending.Add(1)
-			}
-			// 异步存储完整消息结构体到Redis
-			go func() {
-				if pending != nil {
-					defer pending.Done()
-				}
-				// Store to stream
-				if err := orm.PushMessageToStreamWithSeq(m, seq); err != nil {
-					log.Error("Store message to Redis stream failed", zap.Error(err))
-				}
-				// Also store as a retrievable message
-				if err := orm.SetMessageWithSeq(m, seq); err != nil {
-					log.Error("Store message to Redis failed", zap.Error(err))
-				}
-			}()
-		}
-		return next(ctx)
-	}
-}
-
-func shouldStoreMessage(m *Message) bool {
-	return m != nil && (m.Text != "" || m.Caption != "" || m.Photo != nil || m.Sticker != nil || m.Document != nil)
-}
-
-func isChatMessageHasSender(ctx Context) bool {
-	return ctx.Chat() != nil && ctx.Message() != nil && ctx.Sender() != nil
-}
-
-// isEditedUpdate reports an edited message or channel post; edits only refresh the message cache.
-func isEditedUpdate(ctx Context) bool {
-	update := ctx.Update()
-	return update.EditedMessage != nil || update.EditedChannelPost != nil
-}
-
-// updateTime is the edit time for edited updates so late edits of old messages still refresh the cache.
-func updateTime(ctx Context, m *Message) time.Time {
-	if m.LastEdit != 0 && isEditedUpdate(ctx) {
-		return time.Unix(m.LastEdit, 0)
-	}
-	return m.Time()
+	bot.Handle(OnAudio, customHandler)
+	bot.Handle(OnVideo, customHandler)
+	bot.Handle(OnVoice, customHandler)
+	bot.Handle(OnVideoNote, customHandler)
+	bot.Handle(OnDocument, customHandler)
 }

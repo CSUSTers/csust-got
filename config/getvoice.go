@@ -1,6 +1,9 @@
 package config
 
-import "github.com/spf13/viper"
+import (
+	"github.com/spf13/viper"
+	"go.uber.org/zap"
+)
 
 // GetVoiceConfig is config
 type GetVoiceConfig struct {
@@ -41,8 +44,12 @@ func (c *GetVoiceConfig) readConfig() {
 }
 
 func (c *GetVoiceConfig) checkConfig() {
-	// 修正字段名为 HostAddr
-	if c.Enable && (BotConfig.MeiliConfig == nil || BotConfig.MeiliConfig.HostAddr == "") {
-		panic("MeiliSearch URL is required when GetVoice is enabled")
+	if !c.Enable {
+		return
+	}
+	hasOwnHost := c.Meili != nil && c.Meili.Host != ""
+	hasGlobalHost := BotConfig.MeiliConfig != nil && BotConfig.MeiliConfig.HostAddr != ""
+	if !hasOwnHost && !hasGlobalHost {
+		zap.L().Panic("MeiliSearch URL is required when GetVoice is enabled")
 	}
 }

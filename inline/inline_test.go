@@ -51,7 +51,6 @@ func Test_writeAll(t *testing.T) {
 		input          string
 		want           string
 		wantTranslated string
-		shouldErr      bool
 	}{
 		{
 			name:  "single URL",
@@ -117,21 +116,27 @@ func Test_writeAll(t *testing.T) {
 			want: "感觉 https://item.jd.com/100008348542.html " +
 				"不如 https://item.taobao.com/item.htm?id=100008348542",
 		},
+		{
+			name:  "youtube retains video params and uppercase zhihu clears query",
+			input: "https://www.youtube.com/watch?v=dQw4w9WgXcQ&t=42&list=PL123&index=2&si=track https://WWW.ZHIHU.COM/question/1?utm=1",
+			want:  "https://www.youtube.com/watch?index=2&list=PL123&t=42&v=dQw4w9WgXcQ https://WWW.ZHIHU.COM/question/1",
+		},
+		{
+			name:  "failing short url keeps original without aborting rest",
+			input: "https://b23.tv:8443/short https://www.zhihu.com/question/1?utm=1",
+			want:  "https://b23.tv:8443/short https://www.zhihu.com/question/1",
+		},
 	}
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			buf := bytes.NewBufferString("")
 			translatedBuf := bytes.NewBufferString("")
-			translated, err := writeAll(buf, translatedBuf, urlx.ExtractStr(tt.input))
-			if (err != nil) != tt.shouldErr {
-				t.Errorf("writeAll() error = %v, wantErr %v", err, tt.shouldErr)
-			} else if err == nil {
-				assert.Equal(t, tt.want, buf.String())
-				assert.Equal(t, tt.wantTranslated != "", translated)
-				if translated {
-					assert.Equal(t, tt.wantTranslated, translatedBuf.String())
-				}
+			translated := writeAll(buf, translatedBuf, urlx.ExtractStr(tt.input))
+			assert.Equal(t, tt.want, buf.String())
+			assert.Equal(t, tt.wantTranslated != "", translated)
+			if translated {
+				assert.Equal(t, tt.wantTranslated, translatedBuf.String())
 			}
 		})
 	}

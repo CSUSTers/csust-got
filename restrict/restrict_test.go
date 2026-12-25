@@ -33,6 +33,67 @@ func TestBanAndGetMessageNilReplyDoesNotPanic(t *testing.T) {
 	})
 }
 
+func TestFakeBanNilReplySenderDoesNotPanic(t *testing.T) {
+	origConfig := config.BotConfig
+	t.Cleanup(func() { config.BotConfig = origConfig })
+
+	config.BotConfig = config.NewBotConfig()
+	config.BotConfig.RestrictConfig.KillSeconds = 300
+
+	tests := []struct {
+		name string
+		msg  *Message
+	}{
+		{
+			name: "nil message",
+			msg:  nil,
+		},
+		{
+			name: "nil reply",
+			msg: &Message{
+				Chat:   &Chat{ID: 1},
+				Sender: &User{ID: 2},
+			},
+		},
+		{
+			name: "nil reply sender",
+			msg: &Message{
+				Chat:    &Chat{ID: 1},
+				Sender:  &User{ID: 2},
+				ReplyTo: &Message{ID: 10},
+			},
+		},
+		{
+			name: "nil sender",
+			msg: &Message{
+				Chat:    &Chat{ID: 1},
+				ReplyTo: &Message{ID: 10, Sender: &User{ID: 3}},
+			},
+		},
+		{
+			name: "nil chat",
+			msg: &Message{
+				Sender:  &User{ID: 2},
+				ReplyTo: &Message{ID: 10, Sender: &User{ID: 3}},
+			},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			require.NotPanics(t, func() {
+				msg, ok := fakeBanCheckMessage(tt.msg, time.Minute)
+				require.False(t, ok)
+				require.NotEmpty(t, msg)
+			})
+		})
+	}
+
+	require.NotPanics(t, func() {
+		ExecFakeBan(&Message{ReplyTo: &Message{ID: 10}}, time.Minute)
+	})
+}
+
 func TestCheckRateExpiredMessageUsesSubsecondNanos(t *testing.T) {
 	origConfig := config.BotConfig
 	t.Cleanup(func() { config.BotConfig = origConfig })
@@ -55,7 +116,8 @@ func TestCheckLimitConcurrentAccess(t *testing.T) {
 	t.Cleanup(func() {
 		config.BotConfig = origConfig
 		limitMu.Lock()
-		limitMap = make(map[string]*rate.Limiter, 16)
+		limitMap = make(map[string]*rateEntry, 16)
+		lastEvict = time.Time{}
 		limitMu.Unlock()
 	})
 
@@ -80,4 +142,42 @@ func TestCheckLimitConcurrentAccess(t *testing.T) {
 		}()
 	}
 	wg.Wait()
+}
+
+func TestCheckLimitChargesFirstMessageAndEvictsStaleEntries(t *testing.T) {
+	origConfig := config.BotConfig
+	t.Cleanup(func() {
+		config.BotConfig = origConfig
+		limitMu.Lock()
+		limitMap = make(map[string]*rateEntry, 16)
+		lastEvict = time.Time{}
+		limitMu.Unlock()
+	})
+
+	config.BotConfig = config.NewBotConfig()
+	config.BotConfig.RateLimitConfig.Limit = 0.001
+	config.BotConfig.RateLimitConfig.MaxToken = 1
+	config.BotConfig.RateLimitConfig.Cost = 1
+	config.BotConfig.RateLimitConfig.ExpireTime = time.Minute
+
+	now := time.Now()
+	limitMu.Lock()
+	limitMap["stale:1"] = &rateEntry{limiter: rate.NewLimiter(1, 1), lastSeen: now.Add(-time.Hour)}
+	lastEvict = now.Add(-time.Hour)
+	limitMu.Unlock()
+
+	msg := &Message{
+		Chat:     &Chat{ID: 100},
+		Sender:   &User{ID: 200},
+		Unixtime: now.Unix(),
+	}
+	require.True(t, CheckLimit(msg))
+
+	limitMu.Lock()
+	_, staleExists := limitMap["stale:1"]
+	entry := limitMap["100:200"]
+	limitMu.Unlock()
+	require.False(t, staleExists)
+	require.NotNil(t, entry)
+	require.False(t, checkRate(msg, entry.limiter))
 }

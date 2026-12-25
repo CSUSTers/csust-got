@@ -15,18 +15,9 @@ import (
 )
 
 func (r *AgentV3SessionRepository) sessionDAGs(ctx context.Context, s sessionScopeKeys, scope session.Scope) ([]string, map[string]*sessionMeta, map[string]error, int64, error) {
-	var ids []string
-	err := r.atomic(ctx, func(t *sessionTxn) error {
-		ids = nil
-		if err := t.check(map[string]string{s.dags: sessionRedisSet}); err != nil {
-			return err
-		}
-		var err error
-		ids, err = t.tx.SMembers(ctx, s.dags).Result()
-		return err
-	})
+	ids, err := r.client.SMembers(ctx, s.dags).Result()
 	if err != nil {
-		return nil, nil, nil, 0, err
+		return nil, nil, nil, 0, sessionRedisError(err)
 	}
 	commands := map[string]*redis.StringCmd{}
 	var clock *redis.TimeCmd
@@ -61,7 +52,7 @@ func (r *AgentV3SessionRepository) sessionDAGs(ctx context.Context, s sessionSco
 			continue
 		}
 		meta, err := sessionReadMeta(ctx, commands[id], s.dag(id), scope)
-		if err != nil && !sessionPureCorruption(err) {
+		if err != nil && !session.IsPureError(err, session.ErrCorrupt) {
 			return nil, nil, nil, 0, err
 		}
 		if err != nil || meta == nil {
@@ -70,7 +61,7 @@ func (r *AgentV3SessionRepository) sessionDAGs(ctx context.Context, s sessionSco
 			metas[id] = meta
 		}
 	}
-	if pipeErr != nil && !errors.Is(pipeErr, redis.Nil) && !sessionPureCorruption(sessionRedisError(pipeErr)) {
+	if pipeErr != nil && !errors.Is(pipeErr, redis.Nil) && !session.IsPureError(sessionRedisError(pipeErr), session.ErrCorrupt) {
 		return nil, nil, nil, 0, pipeErr
 	}
 	return ids, metas, failures, now, nil
@@ -111,14 +102,6 @@ func (t *sessionTxn) member(s sessionScopeKeys, d sessionDAGKeys) (bool, error) 
 	return t.tx.SIsMember(t.ctx, s.dags, d.id).Result()
 }
 
-func (t *sessionTxn) intents(d sessionDAGKeys, meta *sessionMeta) ([]session.Intent, error) {
-	raw, err := t.tx.HGetAll(t.ctx, d.intents).Result()
-	if err != nil {
-		return nil, sessionRedisError(err)
-	}
-	return sessionDecodeIntents(t.ctx, raw, meta)
-}
-
 func sessionDecodeIntents(ctx context.Context, raw map[string]string, meta *sessionMeta) ([]session.Intent, error) {
 	intents := make([]session.Intent, 0, len(raw))
 	for run, value := range raw {
@@ -134,42 +117,53 @@ func sessionDecodeIntents(ctx context.Context, raw map[string]string, meta *sess
 	return intents, nil
 }
 
-func (t *sessionTxn) manifest(d sessionDAGKeys, meta *sessionMeta) (session.Deletion, error) {
-	var nodesCmd *redis.MapStringStringCmd
-	var leasesCmd *redis.MapStringStringCmd
-	var rejectedCmd *redis.MapStringStringCmd
+func (t *sessionTxn) manifest(d sessionDAGKeys, meta *sessionMeta, leasesValidated bool) (session.Deletion, error) {
+	var nodesCmd, leasesCmd, rejectedCmd, intentsCmd *redis.MapStringStringCmd
 	_, err := t.tx.Pipelined(t.ctx, func(p redis.Pipeliner) error {
 		nodesCmd = p.HGetAll(t.ctx, d.nodes)
-		leasesCmd = p.HGetAll(t.ctx, d.leases)
+		if !leasesValidated {
+			leasesCmd = p.HGetAll(t.ctx, d.leases)
+		}
 		rejectedCmd = p.HGetAll(t.ctx, d.rejectedContexts)
+		intentsCmd = p.HGetAll(t.ctx, d.intents)
 		return nil
 	})
 	if err != nil {
 		return session.Deletion{}, sessionRedisError(err)
 	}
-	nodes, err := sessionDecodeNodes(t.ctx, nodesCmd.Val(), meta.Scope, d.id)
+	var leasesRaw map[string]string
+	if leasesCmd != nil {
+		leasesRaw = leasesCmd.Val()
+	}
+	return sessionBuildManifest(t.ctx, d, meta, nodesCmd.Val(), leasesRaw, rejectedCmd.Val(), intentsCmd.Val(), leasesValidated)
+}
+
+func sessionBuildManifest(ctx context.Context, d sessionDAGKeys, meta *sessionMeta, nodesRaw, leasesRaw, rejectedRaw, intentsRaw map[string]string, leasesValidated bool) (session.Deletion, error) {
+	nodes, err := sessionDecodeNodes(ctx, nodesRaw, meta.Scope, d.id)
 	if err != nil {
 		return session.Deletion{}, err
 	}
-	if err := sessionValidateRejectedContexts(t.ctx, rejectedCmd.Val(), nodes); err != nil {
+	if err := sessionValidateRejectedContexts(ctx, rejectedRaw, nodes); err != nil {
 		return session.Deletion{}, err
 	}
-	for token, value := range leasesCmd.Val() {
-		if err := t.ctx.Err(); err != nil {
-			return session.Deletion{}, err
-		}
-		var l session.Lease
-		if json.Unmarshal([]byte(value), &l) != nil || l.Token != token || sessionValidateLease(l, meta) != nil {
-			return session.Deletion{}, session.ErrCorrupt
+	if !leasesValidated {
+		for token, value := range leasesRaw {
+			if err := ctx.Err(); err != nil {
+				return session.Deletion{}, err
+			}
+			var l session.Lease
+			if json.Unmarshal([]byte(value), &l) != nil || l.Token != token || sessionValidateLease(l, meta) != nil {
+				return session.Deletion{}, session.ErrCorrupt
+			}
 		}
 	}
-	intents, err := t.intents(d, meta)
+	intents, err := sessionDecodeIntents(ctx, intentsRaw, meta)
 	if err != nil {
 		return session.Deletion{}, err
 	}
 	manifest := session.Deletion{DAGID: d.id, Generation: meta.Generation, Intents: intents}
 	for _, node := range nodes {
-		if err := t.ctx.Err(); err != nil {
+		if err := ctx.Err(); err != nil {
 			return session.Deletion{}, err
 		}
 		if node.Parent != nil {
@@ -180,12 +174,12 @@ func (t *sessionTxn) manifest(d sessionDAGKeys, meta *sessionMeta) (session.Dele
 		manifest.Nodes = append(manifest.Nodes, node)
 	}
 	for _, intent := range intents {
-		if err := t.ctx.Err(); err != nil {
+		if err := ctx.Err(); err != nil {
 			return session.Deletion{}, err
 		}
 		node, published := nodes[intent.Node.Ref.NodeID]
 		if intent.Status == sessionIntentPublished {
-			if !published || node.CommitSequence != intent.Node.CommitSequence || !sessionSamePublication(node, intent.Node, intent.Node.Digest, intent.Node.Size, session.DeliveryReceipt{MessageIDs: intent.Node.ReplyMessageIDs}) {
+			if !published || node.CommitSequence != intent.Node.CommitSequence || !sessionSamePublication(node, intent.Node, intent.Node.Digest, intent.Node.Size, session.DeliveryReceipt{MessageIDs: intent.Node.ReplyMessageIDs, RedirectFrom: intent.Node.RedirectedFrom}) {
 				return session.Deletion{}, session.ErrCorrupt
 			}
 		} else if published {
@@ -294,6 +288,7 @@ func (r *AgentV3SessionRepository) deletions(ctx context.Context, scope session.
 			if meta == nil {
 				return session.ErrCorrupt
 			}
+			leasesValidated := false
 			if meta.State == sessionDAGActive {
 				now, err := t.tx.Time(ctx).Result()
 				if err != nil {
@@ -324,8 +319,9 @@ func (r *AgentV3SessionRepository) deletions(ctx context.Context, scope session.
 				if live {
 					return nil
 				}
+				leasesValidated = true
 			}
-			manifest, err := t.manifest(d, meta)
+			manifest, err := t.manifest(d, meta, leasesValidated)
 			if err != nil {
 				return err
 			}
@@ -369,10 +365,11 @@ func (r *AgentV3SessionRepository) deletions(ctx context.Context, scope session.
 				}
 			}
 			current = &manifest
+			t.verifyRead = true
 			return t.handoffDeleting(s, d)
 		})
 		if err != nil {
-			if !sessionPureCorruption(err) {
+			if !session.IsPureError(err, session.ErrCorrupt) {
 				return nil, sessionMaintenanceFailure(err)
 			}
 			failures = append(failures, sessionDAGError(scope, id, err))
@@ -419,7 +416,7 @@ func (r *AgentV3SessionRepository) FinishDelete(ctx context.Context, scope sessi
 		if !member {
 			return session.ErrCorrupt
 		}
-		manifest, err := t.manifest(d, meta)
+		manifest, err := t.manifest(d, meta, false)
 		if err != nil {
 			return err
 		}

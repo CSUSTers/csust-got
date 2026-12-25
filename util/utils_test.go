@@ -1,9 +1,15 @@
 package util
 
 import (
+	"fmt"
+	"net/http"
+	"net/http/httptest"
 	"testing"
 
+	"csust-got/config"
+
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 	tb "gopkg.in/telebot.v3"
 )
 
@@ -31,5 +37,31 @@ func TestFloodRetryAfterIgnoresOtherErrors(t *testing.T) {
 		wait, flooded := FloodRetryAfter(err)
 		assert.False(t, flooded)
 		assert.Zero(t, wait)
+	}
+}
+
+func TestGetNameHandlesNilAndFormatsNames(t *testing.T) {
+	assert.Equal(t, "", GetName(nil))
+	assert.Equal(t, "Alice", GetName(&tb.User{FirstName: "Alice"}))
+	assert.Equal(t, "Alice Smith", GetName(&tb.User{FirstName: "Alice", LastName: "Smith"}))
+}
+
+func TestCanRestrictMembers(t *testing.T) {
+	for member, want := range map[string]bool{
+		`{"status":"creator","is_anonymous":false}`:               true,
+		`{"status":"administrator","can_restrict_members":true}`:  true,
+		`{"status":"administrator","can_restrict_members":false}`: false,
+		`{"status":"member"}`:                                     false,
+	} {
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			_, _ = fmt.Fprintf(w, `{"ok":true,"result":%s}`, member)
+		}))
+		t.Cleanup(server.Close)
+		bot, err := tb.NewBot(tb.Settings{Token: "fixture", Offline: true, URL: server.URL})
+		require.NoError(t, err)
+		old := config.BotConfig
+		config.BotConfig = &config.Config{Bot: bot}
+		t.Cleanup(func() { config.BotConfig = old })
+		require.Equal(t, want, CanRestrictMembers(&tb.Chat{ID: -100}, &tb.User{ID: 7}), member)
 	}
 }

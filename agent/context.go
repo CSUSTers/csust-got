@@ -28,6 +28,7 @@ type ContextMessage struct {
 	Text        string
 	Type        string
 	PhotoFileID string
+	Media       *ContextMedia
 }
 
 // userNames represents a user's first and last name
@@ -84,6 +85,24 @@ func contextMessageFromTelegram(msg *tb.Message) *ContextMessage {
 	case msg.Photo != nil:
 		contextMsg.Type = contextMessageTypePhoto
 		contextMsg.PhotoFileID = msg.Photo.FileID
+	case msg.Voice != nil:
+		contextMsg.Type = contextMessageTypeVoice
+		contextMsg.Media = primaryMessageMedia(msg)
+	case msg.Audio != nil:
+		contextMsg.Type = contextMessageTypeAudio
+		contextMsg.Media = primaryMessageMedia(msg)
+		if contextMsg.Text == "" {
+			contextMsg.Text = mediaFallbackText(contextMsg.Media)
+		}
+	case msg.Video != nil:
+		contextMsg.Type = contextMessageTypeVideo
+		contextMsg.Media = primaryMessageMedia(msg)
+		if contextMsg.Text == "" {
+			contextMsg.Text = mediaFallbackText(contextMsg.Media)
+		}
+	case msg.VideoNote != nil:
+		contextMsg.Type = contextMessageTypeVideoNote
+		contextMsg.Media = primaryMessageMedia(msg)
 	case msg.Sticker != nil:
 		contextMsg.Type = contextMessageTypeSticker
 		if contextMsg.Text == "" {
@@ -91,6 +110,7 @@ func contextMessageFromTelegram(msg *tb.Message) *ContextMessage {
 		}
 	case msg.Document != nil:
 		contextMsg.Type = contextMessageTypeDocument
+		contextMsg.Media = primaryMessageMedia(msg)
 		if contextMsg.Text == "" {
 			contextMsg.Text = msg.Document.FileName
 		}
@@ -105,27 +125,28 @@ func contextMessageFromTelegram(msg *tb.Message) *ContextMessage {
 // GetMessageContext 获取消息的上下文
 // 返回的消息数组按照时间顺序排列，最早的消息在前，最新的消息在后
 func GetMessageContext(bot *tb.Bot, msg *tb.Message, maxContext int) ([]*ContextMessage, error) {
-	return getMessageContext(context.Background(), bot, msg, maxContext)
+	messages, _, err := loadMessageContext(context.Background(), bot, msg, maxContext)
+	return messages, err
 }
 
-func getMessageContext(ctx context.Context, bot *tb.Bot, msg *tb.Message, maxContext int) ([]*ContextMessage, error) {
+func loadMessageContext(ctx context.Context, bot *tb.Bot, msg *tb.Message, maxContext int) ([]*ContextMessage, []*tb.Message, error) {
 	if err := ctx.Err(); err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	ctx, done := withContextMessageResolver(ctx)
 	defer done()
 	var messages []*ContextMessage
-	var result []*ContextMessage
+	var fullMessages []*tb.Message
 
 	// 如果存在回复链，收集回复链上的消息
 	if msg.ReplyTo != nil {
 		parent, _ := replySessionEmbeddedParent(msg.ReplyTo, msg.Chat)
-		replyChain, err := getReplyChainContext(ctx, bot, parent, maxContext+1)
+		replyChain, replyFull, err := loadReplyChain(ctx, bot, parent, maxContext+1)
 		if err != nil {
 			log.Error("[MessageContext] Failed to get reply chain", zap.Error(err))
-			// 继续执行，只是回复链获取失败而已
 		} else {
 			messages = append(replyChain, messages...)
+			fullMessages = append(replyFull, fullMessages...)
 		}
 	}
 
@@ -135,48 +156,44 @@ func getMessageContext(ctx context.Context, bot *tb.Bot, msg *tb.Message, maxCon
 		curMsgID = messages[0].ID
 	}
 	if len(messages) < maxContext {
-		additionalMessages, err := getPreviousMessagesContext(ctx, msg.Chat.ID, curMsgID, maxContext-len(messages))
+		additionalMessages, additionalFull, err := loadPreviousMessages(ctx, msg.Chat.ID, curMsgID, maxContext-len(messages))
 		if err != nil {
 			log.Error("[MessageContext] Failed to get previous messages", zap.Error(err))
 		} else {
 			messages = append(additionalMessages, messages...)
+			fullMessages = append(additionalFull, fullMessages...)
 		}
 	}
 
 	// 取最多maxContext条消息
 	if len(messages) > maxContext {
-		result = messages[len(messages)-maxContext:]
-	} else {
-		result = messages
+		start := len(messages) - maxContext
+		messages = messages[start:]
+		fullMessages = fullMessages[start:]
 	}
 
-	return result, ctx.Err()
+	return messages, fullMessages, ctx.Err()
 }
 
-// getReplyChain 获取回复链上的所有消息，按照时间顺序排列（最早的消息在前）
-func getReplyChain(bot *tb.Bot, msg *tb.Message, maxContext int) ([]*ContextMessage, error) {
-	return getReplyChainContext(context.Background(), bot, msg, maxContext)
-}
-
-func getReplyChainContext(ctx context.Context, bot *tb.Bot, msg *tb.Message, maxContext int) ([]*ContextMessage, error) {
+// loadReplyChain 获取回复链上的所有消息，按照时间顺序排列（最早的消息在前）
+func loadReplyChain(ctx context.Context, bot *tb.Bot, msg *tb.Message, maxContext int) ([]*ContextMessage, []*tb.Message, error) {
 	if err := ctx.Err(); err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	ctx, done := withContextMessageResolver(ctx)
 	defer done()
 	if msg != nil && msg.Chat != nil {
 		if err := ctx.Value(contextMessageResolverKey{}).(*contextMessageResolver).prime(msg.Chat.ID, msg); err != nil {
-			return nil, err
+			return nil, nil, err
 		}
 	}
 	var chain []*ContextMessage
+	var full []*tb.Message
 	currentMsg := msg
-	visited := make(map[int]bool) // 避免出现回复循环
+	visited := make(map[int]bool)
 
-	// 向上追溯回复链
 	for currentMsg != nil && len(chain) < maxContext-1 && len(visited) < replySessionAncestorLimit {
 		if visited[currentMsg.ID] {
-			// 检测到循环引用，跳出循环
 			break
 		}
 
@@ -189,32 +206,33 @@ func getReplyChainContext(ctx context.Context, bot *tb.Bot, msg *tb.Message, max
 		}
 		resolved, process, err := resolveContextMessage(ctx, chatID, currentMsg)
 		if err != nil {
-			return nil, err
+			return nil, nil, err
 		}
 		currentMsg = resolved
 		if contextMsg := contextMessageFromTelegram(currentMsg); !process && contextMsg != nil {
-			// 将消息添加到链的前面，这样链就是按时间顺序排列的
 			chain = append(chain, contextMsg)
+			full = append(full, currentMsg)
 		}
 
-		// 继续向上追溯
 		if currentMsg.ReplyTo == nil {
 			break
 		}
 		currentMsg = currentMsg.ReplyTo
 	}
 	slices.Reverse(chain)
+	slices.Reverse(full)
 
-	return chain, nil
+	return chain, full, nil
 }
 
-// getPreviousMessagesContext 通过消息ID获取之前的消息
-func getPreviousMessagesContext(ctx context.Context, chatID int64, messageID int, count int) ([]*ContextMessage, error) {
+// loadPreviousMessages 通过消息ID获取之前的消息及其完整结构体
+func loadPreviousMessages(ctx context.Context, chatID int64, messageID int, count int) ([]*ContextMessage, []*tb.Message, error) {
 	ctx, done := withContextMessageResolver(ctx)
 	defer done()
 	var messages []*ContextMessage
+	var full []*tb.Message
 	if messageID <= 1 {
-		return messages, nil
+		return messages, full, nil
 	}
 
 	resolver := ctx.Value(contextMessageResolverKey{}).(*contextMessageResolver)
@@ -224,24 +242,27 @@ func getPreviousMessagesContext(ctx context.Context, chatID int64, messageID int
 		Reverse: true,
 	})
 	if err != nil {
-		return messages, err
+		return messages, full, err
 	}
 	if err := resolver.prime(chatID, msgs...); err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	slices.Reverse(msgs)
 	for _, msg := range msgs {
 		resolved, process, err := resolveContextMessage(ctx, chatID, msg)
 		if err != nil {
-			return nil, err
+			return nil, nil, err
 		}
 		if contextMsg := contextMessageFromTelegram(resolved); !process && contextMsg != nil {
 			messages = append(messages, contextMsg)
+			full = append(full, resolved)
 		}
 	}
 	if count > 0 && len(messages) > count {
-		messages = messages[len(messages)-count:]
+		start := len(messages) - count
+		messages = messages[start:]
+		full = full[start:]
 	}
 
-	return messages, nil
+	return messages, full, nil
 }

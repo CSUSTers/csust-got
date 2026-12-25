@@ -4,26 +4,29 @@
 
 ## 1. 步骤预算（`max_steps`）
 
-`agent.max_steps` 是**模型调用次数**上限：每个工具轮次消耗一次模型调用，最终回答再消耗一次。`calcGuidanceLevel` 据此计算 `remaining = max_steps - toolRounds - 1`（当前这次调用不算在 remaining 内）：
+`agent.max_steps` 是**模型调用次数**上限：每个工具轮次消耗一次模型调用，提交答案再消耗一次。`calcGuidanceLevel` 据此计算 `remaining = max_steps - toolRounds - 1`（当前这次调用不算在 remaining 内）：
 
 | 条件 | 级别 | 行为 |
 | --- | --- | --- |
 | `toolRounds == 0` | none | 不注入 |
 | `toolRounds >= 2 && remaining*3 < max_steps` | soft | 追加「已进行 N 轮工具调用，信息足够就直接回答」 |
-| `remaining <= 1` | hard | 追加 `finalTurnGuidance`，禁止再调工具（工具仍绑定） |
+| `remaining <= 1` | hard | 追加 `finalTurnGuidance`，不能再用工具继续工作（工具仍绑定） |
 
-最后一次预算内的调用（`round == max_steps-1`）用**未绑定工具的模型**执行并追加 `finalTurnGuidance`。若模型仍然返回 tool call，循环不会清掉文本收场，而是再做**一次**无工具调用并追加 `forcedSummaryGuidance` 要求总结；若这次仍无文本，才输出「已达到本轮工具调用上限」提示。该额外调用是 `max_steps` 之外的一次，且被调用的 tool call 不会执行、也不会进入模型历史。
+主 agent 在 `bash` 里用 `bot submit` 提交答案（见 [agent_delivery.md](agent_delivery.md#1-提交答案submit)），提交成功即结束本轮，同一次回复中排在后面的工具调用不再执行。模型只写了文字、没有提交就停下时，循环追加一次 `submitReminder`，模型可以提交，也可以继续工作。仍不提交时，它的第一条回复就是答案；提醒之后又去干活，或提交被退回的，以最后一条回复为准。答案已经发出一部分时不提醒，后写的文字直接补发，什么都没写就以已发出的部分为准。提交时 Runtime 不可用的话，工具结果直接请模型写出答案，这一轮不再提醒。每轮最多提醒一次，消耗一次模型调用；定时任务里这次调用只用到收尾时间为止（§2），以便按时报告。提醒不进会话归档，被提醒的那条回复只在它就是答案时才进，以免后续轮次学着做。子 agent 和 `agent_v3.skills.inject_builtin: false` 时的主 agent 没有 `submit`，不带工具调用的回复就是答案。
+
+最后一次预算内的调用（`round == max_steps-1`）只绑定 `bash` 用于提交（没有 `submit` 时不绑定工具），并追加 `finalTurnGuidance`；这时直接写出的文字也算答案，不再提醒。若模型仍然要求执行别的工具，或提交没有成功，循环再做**一次**无工具调用并追加 `forcedSummaryGuidance` 要求总结；若这次仍无文本，才输出「已达到本轮工具调用上限」提示。该额外调用是 `max_steps` 之外的一次，其中的 tool call 不会执行、也不会进入模型历史。
 
 去重告警（同参数同工具调用 ≥3 次）保持不变，与上述引导合并到同一条追加消息中。
 
-示例（`max_steps: 4`）：调用 1、2 可自由调工具；调用 3 收到 hard 引导；调用 4 不带工具。
+示例（`max_steps: 4`）：调用 1、2 可自由调工具；调用 3 收到 hard 引导；调用 4 只能提交答案。
 
 ## 2. 截止时间预留（`agent.final_reserve`）
 
-从第二次模型调用起（即至少完成一轮工具调用后），每轮开始前检查 turn ctx 的 deadline；第一次调用始终带工具。若剩余时间 `<= reserve`，本轮视作最终轮：不再开始新的工具轮次，用未绑定工具的模型执行一次，并追加 `deadlineTurnGuidance`（时间预算将尽，请基于已有信息回答）。
+进入收尾时间时，执行中的工具和子 agent 会收到取消信号。同批尚未启动的工具会逐一返回与调用 ID 对应的跳过结果。模型随后根据已有信息提交答案，不能再用其他工具。
 
 - 配置键：`agents[].agent.final_reserve`，时长字符串，默认 `90s`；`"0s"` 关闭。
 - 为避免短 `timeout`（默认 30s）被 90s 预留直接吞掉，运行时会把预留压到 `min(final_reserve, 剩余总时长/3)`。
+- 子 agent 在自己的可用时间内按同一规则预留最后一轮。设置 `final_reserve: "0s"` 时，主、子 agent 共用整轮截止时间。
 - 测试可通过 `CustomAgentConfig.FinalReserve` 直接覆盖。
 - 仓库 `config.yaml` 示例在 `assistant` 的 `agent.final_reserve` 处列出了默认值。
 
@@ -33,11 +36,11 @@
 
 - 配置键：`model.stream_idle_timeout`，默认 `60s`；`"0s"` 关闭看门狗。
 - 配置键：`model.request_timeout`，默认 `0`（不限制），作用于 OpenAI HTTP client 的整请求超时。流式请求的总时长可能很长，一般只需 `stream_idle_timeout`，`request_timeout` 保持可选。
-- 仓库 `config.yaml` 示例在 `&main_model` 锚点处列出了这两个键及默认值，复用该锚点的 agent 自动继承。
+- 仓库 `config.yaml` 示例在 `&main_model` 锚点处列出了这两个键，其中 `stream_idle_timeout` 放宽为 `180s`，复用该锚点的 agent 自动继承。
 
 ## 4. 空响应
 
-模型返回空内容（nil、空白文本、无 tool call、无媒体）时，用**完全相同**的输入重试一次；仍为空则向用户输出 `emptyModelResponseNotice`，避免占位消息停留在 `...`。该提示只是输出，不进入模型历史。
+模型返回空内容时，使用相同输入重试一次。重试或强制总结后仍无最终回答，交互主 agent 向用户显示提示，子 agent 和定时任务则返回失败。聊天提示不进入模型历史。
 
 ## 5. 进程级并发上限（`agent_v3.concurrency`）
 
@@ -50,7 +53,7 @@ agent_v3:
 ```
 
 - `max_runs`：`Chat()` 在过滤器和输入解析之后、构建上下文之前非阻塞获取名额；拿不到就直接回复 `busy_message` 并返回，不排队。没有按 chat 的队列（按 chat 的并发是产品决策，保持现状）。
-- `max_model_calls`：名额在 `buildModel` 统一包裹的 `retryingChatModel.Generate/Stream` 内获取，因此主 agent、ADK 子 agent、`analyze_image` 的视觉模型、进度摘要模型和 cron runner 都受同一限制；拿不到则等待，受调用 ctx 期限约束。流式调用整条流都持有名额，直到上游 EOF、不可重试错误或调用方关闭 reader（关闭后在下一个上游 chunk 或空闲看门狗触发时释放），重试期间不释放。
+- `max_model_calls` 限制主 agent、子 agent、`analyze_image` 的视觉模型、进度摘要模型和 cron runner 的并发模型请求。请求在 `retryingChatModel.Generate/Stream` 内等待名额，受调用 ctx 期限约束。流式调用持有名额直到上游 EOF、不可重试错误或调用方关闭 reader（关闭后在下一个上游 chunk 或空闲看门狗触发时释放），重试期间不释放。
 - 两个限制默认 0（保持原有行为）。容量变化时限流器会重建；`AgentConcurrencySnapshot()` 返回当前占用数，并在 `streamOneTurn` 发起模型调用前作为 `runs_in_flight` / `model_in_flight` 写入 `model_stream` trace span（不含本次调用）。
 - `Chat()` 同时调用 `BeginInflightTurn/EndInflightTurn`，供优雅退出（`shutdown_grace`）等待进行中的轮次。
 
