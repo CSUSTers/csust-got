@@ -6,8 +6,9 @@ Telegram chat and forum topic. It is off while `agent_v3.cron.runner_agent` is e
 
 ## Configuration
 
-Uncomment and enable the example `cron-runner` agent in `config.yaml`, give it the intended model,
-tools and permissions, and set `agent_v3.cron.runner_agent: cron-runner`. It needs no
+The example `config.yaml` enables the `cron-runner` agent and sets
+`agent_v3.cron.runner_agent: cron-runner`. Give the runner the intended model, tools and
+permissions; to turn cron off, empty `runner_agent` and disable the runner. It needs no
 command/regex/reply triggers. The name must identify exactly one enabled, compiled
 agent; invalid configuration fails startup even if no agents are enabled.
 
