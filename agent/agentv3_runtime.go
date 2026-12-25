@@ -639,7 +639,7 @@ func (c *RemoteRuntimeClient) postWithProtection(ctx context.Context, path strin
 		if protected {
 			return protectedRuntimeError(resp.StatusCode, body)
 		}
-		return fmt.Errorf("%w: runtime %s returned %d: %s", errRuntimeHTTPStatus, path, resp.StatusCode, strings.TrimSpace(string(body)))
+		return runtimeRequestError(resp.StatusCode, body, c)
 	}
 	if len(body) == 0 {
 		if protected {
@@ -656,6 +656,29 @@ func (c *RemoteRuntimeClient) postWithProtection(ctx context.Context, path strin
 	return nil
 }
 
+// runtimeRequestError tells the model why the Runtime refused a request. The reasons of errors of the server and
+// of the authentication are left out: they concern the operator and can name paths of the host.
+func runtimeRequestError(status int, body []byte, runtime *RemoteRuntimeClient) error {
+	message := fmt.Sprintf("HTTP %d", status)
+	var parsed struct {
+		Error string `json:"error"`
+		Code  string `json:"code"`
+	}
+	if json.Unmarshal(body, &parsed) != nil {
+		return safeDetailError{cause: errRuntimeHTTPStatus, msg: message}
+	}
+	if runtimeErrorCodePattern.MatchString(parsed.Code) {
+		message += ", " + parsed.Code
+	}
+	if status < http.StatusInternalServerError && status != http.StatusUnauthorized && status != http.StatusForbidden {
+		reason := redactMediaSecrets(strings.Join(strings.Fields(parsed.Error), " "), nil, runtime)
+		if reason != "" {
+			message += ": " + truncateRunes(reason, 512)
+		}
+	}
+	return safeDetailError{cause: errRuntimeHTTPStatus, msg: message}
+}
+
 // protectedRuntimeError names the error code but not the message, which could repeat a secret of the request.
 func protectedRuntimeError(status int, body []byte) error {
 	var parsed struct {
@@ -665,7 +688,7 @@ func protectedRuntimeError(status int, body []byte) error {
 	if json.Unmarshal(body, &parsed) != nil || !runtimeErrorCodePattern.MatchString(parsed.Code) {
 		return errRuntimeEnvResponse
 	}
-	return fmt.Errorf("%w: HTTP %d, code %s, retryable %t", errRuntimeEnvResponse, status, parsed.Code, parsed.Retryable)
+	return safeDetailError{cause: errRuntimeEnvResponse, msg: fmt.Sprintf("%s: HTTP %d, code %s, retryable %t", errRuntimeEnvResponse.Error(), status, parsed.Code, parsed.Retryable)}
 }
 
 func (c *RemoteRuntimeClient) get(ctx context.Context, path string, out any) error {
@@ -746,7 +769,7 @@ func agentV3ToolDefinitionsText(includeLoadSkill, fetchEnabled, searxngEnabled, 
 		{agentV3ToolNameField: agentV3ToolRead, agentV3ToolArgsField: agentV3ToolPathField, agentV3ToolDescField: "Read a file from /workspace."},
 		{agentV3ToolNameField: agentV3ToolGrep, agentV3ToolArgsField: "pattern,path?", agentV3ToolDescField: "Search literal or regex text in /workspace."},
 		{agentV3ToolNameField: agentV3ToolWrite, agentV3ToolArgsField: "path,content", agentV3ToolDescField: "Write a file under /workspace."},
-		{agentV3ToolNameField: agentV3ToolEdit, agentV3ToolArgsField: "path,patch", agentV3ToolDescField: "Apply a unified diff patch to a file under /workspace."},
+		{agentV3ToolNameField: agentV3ToolEdit, agentV3ToolArgsField: "path,patch", agentV3ToolDescField: "Apply a unified diff with hunk headers such as @@ -12,3 +12,4 @@ to a file under /workspace."},
 		{agentV3ToolNameField: agentV3ToolBash, agentV3ToolArgsField: "command,cwd?,timeout?", agentV3ToolDescField: agentV3BashToolDescription(fetchEnabled)},
 	}
 	if searxngEnabled {
@@ -901,6 +924,9 @@ func (t *remoteWriteTool) InvokableRun(ctx context.Context, argsJSON string, _ .
 
 type remoteEditTool struct{}
 
+const agentV3PatchDescription = "Unified diff. Every change is in a hunk with a header such as @@ -12,3 +12,4 @@, which gives the first line and the number of lines, before and after the change. " +
+	"Below it, each line starts with a space (unchanged), - (removed) or + (added). Unchanged and removed lines must be exactly as in the file, so read it first."
+
 type remoteEditArgs struct {
 	Path  string `json:"path"`
 	Patch string `json:"patch"`
@@ -913,7 +939,7 @@ func (t *remoteEditTool) Info(context.Context) (*schema.ToolInfo, error) {
 		Desc: "Apply a unified diff patch to a workspace file in the remote runtime.",
 		ParamsOneOf: schema.NewParamsOneOfByParams(map[string]*schema.ParameterInfo{
 			agentV3ToolPathField:  {Type: "string", Desc: "Workspace file path", Required: true},
-			agentV3ToolPatchField: {Type: "string", Desc: "Unified diff patch", Required: true},
+			agentV3ToolPatchField: {Type: "string", Desc: agentV3PatchDescription, Required: true},
 			agentV3ToolCWDField:   {Type: "string", Desc: agentV3ToolCWDDescription},
 		}),
 	}, nil

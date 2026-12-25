@@ -848,6 +848,9 @@ func (e safeDetailError) safeToolMessage() string { return e.msg }
 
 // Upstream errors can contain request URLs, credentials and response bodies.
 func safeAgentError(err error) string {
+	if detail, ok := errors.AsType[safeDetailError](err); ok {
+		return detail.safeToolMessage()
+	}
 	for _, known := range []error{
 		context.Canceled, context.DeadlineExceeded, errModelStreamIdle, errEmptyFinalResponse, errSubAgentRequest,
 		errInvalidMsgID, errNegativeRecentSeconds, errNegativeAfterMessageID, errNegativeBeforeMessageID, errInvalidLimitFrom,
