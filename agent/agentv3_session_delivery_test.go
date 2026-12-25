@@ -211,6 +211,49 @@ func TestCommitAgentV3DeliveryNotesPartialDelivery(t *testing.T) {
 	}
 }
 
+func TestCommitAgentV3DeliveryAfterPartialResubmission(t *testing.T) {
+	f := newAgentSessionFixture(t)
+	cfg := &config.AgentConfig{Name: "partial-resubmit", ContextMode: "reply_chain"}
+	compiled := f.compile(t, cfg, &scriptedToolModel{turns: [][]*schema.Message{{schema.AssistantMessage("FULL_ANSWER", nil)}}})
+	tc := &TurnContext{Bot: f.bot, BotUser: f.bot.Me, Message: sessionMessage(10, 7, 0, "input"), ChatID: -100, Config: cfg}
+	ctx := WithTurnContext(t.Context(), tc)
+	setupAgentV3SessionTurn(tc)
+	defer closeAgentV3SessionTurn(tc)
+	messages, err := prepareAgentV3Turn(ctx, compiled, tc, nil)
+	require.NoError(t, err)
+	_, err = compiled.Agent.Generate(WithSessionCapture(ctx, tc.Session.capture), messages)
+	require.NoError(t, err)
+
+	delivery := telegramResponseResult{
+		response:     "第一段\n\n未发送段\n\n第三段",
+		deliveredAll: []*tb.Message{{ID: 42}},
+		partial:      &telegramPartialDelivery{sent: 1, total: 3, visible: "第一段"},
+	}
+	delivery.add(telegramResponseResult{response: "补交正文", deliveredAll: []*tb.Message{{ID: 43}}})
+	visible := commitAgentV3Delivery(tc, delivery, delivery.response)
+
+	require.Equal(t, "第一段\n\n补交正文", visible)
+	require.NotContains(t, visible, "未发送段")
+	delta := sessionRecordMessages(f.archive(t, f.node(t, 42)).Delta)
+	last := delta[len(delta)-1]
+	require.Equal(t, agentV3PartialDeliveryNote(delivery.partial), last.Content)
+	require.Contains(t, last.Content, "仅前 1 段")
+}
+
+func TestTelegramResponseResultAddPreservesPartialBothDirections(t *testing.T) {
+	var a telegramResponseResult
+	a.add(telegramResponseResult{response: "第一段\n\n未发送段", partial: &telegramPartialDelivery{sent: 1, total: 2, visible: "第一段"}})
+	a.add(telegramResponseResult{response: "补交正文"})
+	require.NotNil(t, a.partial)
+	require.Equal(t, "第一段\n\n补交正文", a.partial.visible)
+
+	var b telegramResponseResult
+	b.add(telegramResponseResult{response: "完整首段"})
+	b.add(telegramResponseResult{response: "补交第一段\n\n未发送段", partial: &telegramPartialDelivery{sent: 1, total: 2, visible: "补交第一段"}})
+	require.NotNil(t, b.partial)
+	require.Equal(t, "完整首段\n\n补交第一段", b.partial.visible)
+}
+
 func TestAgentV3SessionDeliveryPlaceholderFailureClosesCapture(t *testing.T) {
 	f := newAgentSessionFixture(t)
 	d := newDeliveryTelegram(t)

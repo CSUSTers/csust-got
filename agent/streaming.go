@@ -31,9 +31,29 @@ type telegramResponseResult struct {
 
 // add appends a further text to an answer.
 func (r *telegramResponseResult) add(text telegramResponseResult) {
+	newVisible := text.response
+	if text.partial != nil {
+		newVisible = text.partial.visible
+	}
+	oldVisible := r.response
+	if r.partial != nil {
+		oldVisible = r.partial.visible
+	}
 	text.response = strings.TrimSpace(r.response + "\n\n" + text.response)
 	text.deliveredAll = slices.Concat(r.deliveredAll, text.deliveredAll)
 	text.rich = text.rich || r.rich
+	if r.partial != nil || text.partial != nil {
+		merged := telegramPartialDelivery{}
+		if r.partial != nil {
+			merged = *r.partial
+		}
+		if text.partial != nil {
+			merged.sent += text.partial.sent
+			merged.total += text.partial.total
+		}
+		merged.visible = strings.TrimSpace(oldVisible + "\n\n" + newVisible)
+		text.partial = &merged
+	}
 	*r = text
 }
 
