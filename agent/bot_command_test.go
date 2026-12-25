@@ -13,6 +13,7 @@ import (
 	"strconv"
 	"strings"
 	"testing"
+	"time"
 
 	"csust-got/config"
 
@@ -93,9 +94,31 @@ func TestBotShellFunction(t *testing.T) {
 	require.Empty(t, requests)
 }
 
+func TestBotShellFunctionCleansOldRequests(t *testing.T) {
+	bash, err := exec.LookPath("bash")
+	if err != nil || runtime.GOOS == "windows" {
+		t.Skip("needs bash")
+	}
+	root := t.TempDir()
+	shell, dir := withBotShellFunction("bot token-usage")
+	local := filepath.Join(root, dir)
+	parent := filepath.Dir(local)
+	oldRequest := filepath.Join(parent, "old-request")
+	newRequest := filepath.Join(parent, "new-request")
+	require.NoError(t, os.MkdirAll(oldRequest, 0o755))
+	require.NoError(t, os.MkdirAll(newRequest, 0o755))
+	old := time.Now().Add(-2 * time.Hour)
+	require.NoError(t, os.Chtimes(oldRequest, old, old))
+
+	output, err := exec.CommandContext(t.Context(), bash, "-c", strings.ReplaceAll(shell, dir, local)).CombinedOutput()
+	require.NoError(t, err, string(output))
+	require.NoDirExists(t, oldRequest)
+	require.DirExists(t, newRequest)
+}
+
 func TestCallsBotCommand(t *testing.T) {
 	for command, want := range map[string]bool{
-		"bot submit":                                  true,
+		"bot submit": true,
 		"cd /workspace && bot submit --rich <<'A'\nA": true,
 		"cat a.md | bot submit":                       true,
 		"make\n  bot submit < a.md":                   true,
