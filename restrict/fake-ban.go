@@ -82,12 +82,14 @@ func ExecFakeBan(m *Message, d time.Duration) {
 	// check if user 'banned' already banned
 	maxAdd := time.Duration(config.BotConfig.RestrictConfig.FakeBanMaxAddSeconds) * time.Second
 	ad := min(d, maxAdd)
-	if orm.AddBanDuration(m.Chat.ID, m.Sender.ID, banned.ID, ad) {
+	switch orm.FakeBan(m.Chat.ID, m.Sender.ID, banned.ID, d, ad) {
+	case orm.FakeBanCooldown:
+		banCD := orm.GetBannerDuration(m.Chat.ID, m.Sender.ID)
+		text = fmt.Sprintf("技能冷却剩余时长：%v，现在您应当保持沉默，如果他罪不可赦，请寻求其他人的帮助。", banCD)
+	case orm.FakeBanExtended:
 		text = fmt.Sprintf("好耶，成功为 %s 追加%v，希望 %s 过得开心", bannedName, ad, bannedName)
-		util.SendReply(m.Chat, text, m)
-		return
-	}
-	if !orm.Ban(m.Chat.ID, m.Sender.ID, banned.ID, d) {
+	case orm.FakeBanCreated:
+	case orm.FakeBanFailed:
 		text = "对不起，我没办法完成想让我做的事情——我的记忆似乎失灵了。但这也是一件好事……至少我能有短暂的安宁。"
 	}
 	util.SendReply(m.Chat, text, m)

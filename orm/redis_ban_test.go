@@ -1,6 +1,7 @@
 package orm
 
 import (
+	"sync"
 	"testing"
 	"time"
 
@@ -46,6 +47,46 @@ func TestBanSetsCDOnSuccess(t *testing.T) {
 	require.True(t, IsBanned(chatID, bannedID))
 	require.True(t, IsFakeBanInCD(chatID, bannerID))
 	require.InDelta(t, util.GetBanCD(60*time.Second).Seconds(), GetBannerDuration(chatID, bannerID).Seconds(), 2)
+}
+
+func TestFakeBanConcurrentExtensionClaimsCooldownOnce(t *testing.T) {
+	mr := setupAgentV3Redis(t)
+
+	const (
+		chatID   int64 = -1003
+		bannerID int64 = 12
+		bannedID int64 = 22
+		callers        = 32
+	)
+	require.True(t, Ban(chatID, 0, bannedID, time.Minute))
+
+	start := make(chan struct{})
+	results := make(chan FakeBanResult, callers)
+	var wg sync.WaitGroup
+	for range callers {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			<-start
+			results <- FakeBan(chatID, bannerID, bannedID, time.Minute, 30*time.Second)
+		}()
+	}
+	close(start)
+	wg.Wait()
+	close(results)
+
+	extended := 0
+	for result := range results {
+		if result == FakeBanExtended {
+			extended++
+		} else {
+			require.Equal(t, FakeBanCooldown, result)
+		}
+	}
+	require.Equal(t, 1, extended)
+	require.Equal(t, 90*time.Second, mr.TTL(wrapKeyWithChatMember("banned", chatID, bannedID)))
+	require.True(t, IsFakeBanInCD(chatID, bannerID))
+	require.InDelta(t, util.GetBanCD(30*time.Second).Seconds(), GetBannerDuration(chatID, bannerID).Seconds(), 2)
 }
 
 func TestLegacyRedisAtomicityFileCacheAndMiddlewareFlags(t *testing.T) {

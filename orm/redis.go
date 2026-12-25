@@ -39,6 +39,21 @@ end
 return redis.call('PEXPIRE', KEYS[1], newTTL)
 `)
 
+	fakeBanScript = redis.NewScript(`
+if redis.call('EXISTS', KEYS[1]) == 1 then
+	return 0
+end
+local pttl = redis.call('PTTL', KEYS[2])
+if pttl > 0 then
+	redis.call('PEXPIRE', KEYS[2], pttl + tonumber(ARGV[2]))
+	redis.call('SET', KEYS[1], '1', 'PX', ARGV[4])
+	return 2
+end
+redis.call('SET', KEYS[2], '1', 'PX', ARGV[1])
+redis.call('SET', KEYS[1], '1', 'PX', ARGV[3])
+return 1
+`)
+
 	mcRaiseSoulScript = redis.NewScript(`
 local count = redis.call('RPUSH', KEYS[1], ARGV[1])
 local maxCount = tonumber(ARGV[2])
@@ -342,6 +357,33 @@ func AddBanDuration(chatID int64, bannerID, bannedID int64, ad time.Duration) bo
 		MakeBannerCD(chatID, bannerID, util.GetBanCD(ad))
 	}
 	return true
+}
+
+// FakeBanResult is the outcome of an atomic fake-ban attempt.
+type FakeBanResult int
+
+const (
+	// FakeBanCooldown reports that the banner is still in cooldown.
+	FakeBanCooldown FakeBanResult = iota
+	// FakeBanCreated reports that a new ban was created.
+	FakeBanCreated
+	// FakeBanExtended reports that an existing ban was extended.
+	FakeBanExtended
+	// FakeBanFailed reports that Redis rejected the operation.
+	FakeBanFailed
+)
+
+// FakeBan atomically claims the banner's cooldown and creates or extends a ban.
+func FakeBan(chatID int64, bannerID, bannedID int64, d, ad time.Duration) FakeBanResult {
+	bannerKey := wrapKeyWithChatMember("banner", chatID, bannerID)
+	bannedKey := wrapKeyWithChatMember("banned", chatID, bannedID)
+	result, err := fakeBanScript.Run(context.Background(), rc, []string{bannerKey, bannedKey},
+		d.Milliseconds(), ad.Milliseconds(), util.GetBanCD(d).Milliseconds(), util.GetBanCD(ad).Milliseconds()).Int64()
+	if err != nil {
+		log.Error("FakeBan failed", zap.Int64("chatID", chatID), zap.Int64("userID", bannedID), zap.Error(err))
+		return FakeBanFailed
+	}
+	return FakeBanResult(result)
 }
 
 // Ban ban someone.
