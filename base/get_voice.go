@@ -3,6 +3,7 @@ package base
 import (
 	"bufio"
 	"cmp"
+	"context"
 	"csust-got/config"
 	"csust-got/entities"
 	"csust-got/log"
@@ -333,7 +334,7 @@ func getVoiceMeta(indexName string, query *GetVoiceQuery) (ret *GetVoiceResult, 
 				searchOpt.Limit = 2000
 				setSearchRequestHitsPerPage(searchOpt, 1)
 
-				resp, err = idx.Search(query.Text, searchOpt)
+				resp, err = idx.Search(context.Background(), query.Text, searchOpt)
 				if err != nil {
 					return nil, err
 				}
@@ -348,7 +349,7 @@ func getVoiceMeta(indexName string, query *GetVoiceQuery) (ret *GetVoiceResult, 
 
 			if resp.TotalHits == 0 {
 				searchOpt.Filter = filter
-				resp, err = idx.Search(query.Text, searchOpt)
+				resp, err = idx.Search(context.Background(), query.Text, searchOpt)
 				if err != nil {
 					return nil, err
 				}
@@ -359,7 +360,7 @@ func getVoiceMeta(indexName string, query *GetVoiceQuery) (ret *GetVoiceResult, 
 
 			setSearchRequestHitsPerPage(searchOpt, 1)
 			searchOpt.Page = rand.N(resp.TotalHits) + 1
-			resp, err = idx.Search(query.Text, searchOpt)
+			resp, err = idx.Search(context.Background(), query.Text, searchOpt)
 			if err != nil {
 				return nil, err
 			}
@@ -380,7 +381,7 @@ func getVoiceMeta(indexName string, query *GetVoiceQuery) (ret *GetVoiceResult, 
 		idx := getVoiceClient.Index(index.IndexUid)
 		searchOpt.Limit = 2000
 		setSearchRequestHitsPerPage(searchOpt, 2000)
-		resp, err := idx.Search(query.Text, searchOpt)
+		resp, err := idx.Search(context.Background(), query.Text, searchOpt)
 		if err != nil {
 			return nil, err
 		}
