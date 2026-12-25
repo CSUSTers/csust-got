@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"regexp"
 	"strconv"
 	"strings"
 
@@ -22,13 +21,10 @@ const (
 	errSubmitNoFile      safeDomainError = "--caption, --name and --as belong after a --file"
 	errSubmitNoValue     safeDomainError = "a value is missing after "
 	errSubmitArgument    safeDomainError = "the text belongs into the heredoc, not on the command line; quote a value that has spaces"
-	errSubmitTextOptions safeDomainError = "options such as --rich and --file belong on the command line, not into the text"
 	errSubmitNoRich      safeDomainError = "--rich is not enabled for this agent"
 	errSubmitBackslash   safeDomainError = `a backslash got lost: in the JSON of the call \frac is written \\frac`
 	errSubmitReportImage safeDomainError = "a scheduled task cannot show images of /workspace in the text, send them with --file"
 )
-
-var submitTextOptionPattern = regexp.MustCompile(`^--(?:rich|file|caption|name|as)\b|\n--file ` + workspaceImagePrefix)
 
 func agentV3SubmitSkill(chatCfg *config.AgentConfig, cfg *config.AgentV3Config) agentV3SkillDescriptor {
 	description := "Hand in the answer. Every answer goes to the chat this way, small talk too; other text is not sent. Run the command bot submit in bash, as the description of bash shows, with the whole answer in the heredoc: it goes out exactly as written, Markdown is not rendered, and the turn ends. " +
@@ -146,8 +142,6 @@ func parseSubmittedAnswer(command botCommand) (submittedAnswer, error) {
 	switch {
 	case answer.text == "" && len(answer.files) == 0:
 		return answer, errSubmitEmpty
-	case submitTextOptionPattern.MatchString(answer.text):
-		return answer, errSubmitTextOptions
 	case strings.ContainsAny(answer.text, "\b\f"):
 		// \beta or \frac, whose backslash the JSON has taken as an escape.
 		return answer, errSubmitBackslash

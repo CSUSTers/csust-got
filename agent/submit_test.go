@@ -29,11 +29,11 @@ import (
 type submitFixture struct {
 	*agentSessionFixture
 	runtime *fakeWorkspaceRuntimeServer
-	cfg    *config.AgentConfig
-	model  *submitModel
-	calls  []string // What went to the chat, in order
-	refuse string   // Telegram refuses calls that contain it
-	flood  string   // Telegram lets the next call that contains it wait
+	cfg     *config.AgentConfig
+	model   *submitModel
+	calls   []string // What went to the chat, in order
+	refuse  string   // Telegram refuses calls that contain it
+	flood   string   // Telegram lets the next call that contains it wait
 }
 
 // submitModel plays its script and records the tools of every call.
@@ -195,8 +195,9 @@ func TestParseSubmittedAnswer(t *testing.T) {
 		{"no value", args("--file"), "正文", submittedAnswer{}, "a value is missing after --file"},
 		{"name without file", args("--name", "a.csv"), "正文", submittedAnswer{}, string(errSubmitNoFile)},
 		{"text on the command line", args("正文"), "", submittedAnswer{}, string(errSubmitArgument)},
-		{"options before the text", nil, "--rich\n正文", submittedAnswer{}, string(errSubmitTextOptions)},
-		{"options after the text", nil, "正文\n--file /workspace/a.csv", submittedAnswer{}, string(errSubmitTextOptions)},
+		{"options before the text", nil, "--rich\n正文", submittedAnswer{text: "--rich\n正文"}, ""},
+		{"options after the text", nil, "正文\n--file /workspace/a.csv", submittedAnswer{text: "正文\n--file /workspace/a.csv"}, ""},
+		{"file option documentation", nil, "--file /workspace/a.txt 用于指定文件", submittedAnswer{text: "--file /workspace/a.txt 用于指定文件"}, ""},
 		{"formula", args("--rich"), `$\frac{a}{b}$`, submittedAnswer{text: `$\frac{a}{b}$`, rich: true}, ""},
 		{"formula after a lost backslash", args("--rich"), "$\frac{a}{b}$", submittedAnswer{}, `a backslash got lost: in the JSON of the call \frac is written \\frac`},
 	} {
