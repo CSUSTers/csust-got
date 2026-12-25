@@ -71,7 +71,7 @@ node, err := svc.Commit(commitCtx, session.CommitRequest{
 - 只有完整 Load 返回的 opaque LoadedParent 能续接。调用者改动 `loaded.Messages` 不会改动失租 fallback 的私有快照。提交前失租使用完整 replay 建新根，记录 Warn 并累加 `session.ForkedRootCommits()`；写中失租返回 fence 错误并补偿，绝不连接旧父，也不重跑模型。
 - Frame/Guidance 显式分类；`Bootstrap` 和 `Delta` 中也可放带 SourceFrame/SourceGuidance 的 Record，归档保留但 replay 不注入。用户文本中的框架标记没有分类作用。system 必须分类为 frame。调用层把 system 和当前群记忆目录归为 Frame，不回放；群记忆工具调用及配对结果在提交前剔除。Runtime guidance、模板附加指令和普通工具消息按 `SourceHistory` 归档，按原顺序回放。
 - `DeliveryReceipt.MessageIDs` 可包含同一轮次拆分发送的全部 Telegram 消息 ID；Publish 为每个 ID 建立 message 索引，回复任意分片都能解析到该节点，首个 ID 为主消息。
-- 根保存 bootstrap + delta；子节点禁止带 bootstrap，只保存新轮次。完整工具链和非空最终 assistant、Complete、正数成功交付消息 ID 都是发布门槛。进度消息、用户消息 ID 和发送失败不能成为 receipt。
+- 根保存 bootstrap + delta；子节点禁止带 bootstrap，只保存新轮次。完整工具链、末尾非空的 assistant 或工具结果（答案用 `submit` 提交时）、Complete、正数成功交付消息 ID 都是发布门槛。进度消息、用户消息 ID 和发送失败不能成为 receipt。
 - `Commit` 自动 JSON 深快照。消息保存完整 schema.Message，包括多模态、工具参数/响应、推理签名、ToolSearchResult、Extra/ResponseMeta；JSON 数字使用 `json.Number` 保精度，不保证 Extra 中任意自定义 Go 类型身份。
 - RunID 是 `NewID` 返回的 32 位小写十六进制 ID；同 scope 不得用于不同轮次。提交成功后的相同 RunID 返回原节点。`ErrUnknown` 表示结果尚不可确认：保留原 RunID，不重发、不换 ID 盲目重复发布，稍后查询/Recover 恢复。
 - 文件、加载整链各最多 256MiB，消息/record 最多 100000；超限明确失败，绝不截断/摘要。调用层按正常 fallback 或告警跳过保存处理。

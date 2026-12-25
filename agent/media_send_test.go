@@ -2,9 +2,7 @@ package agentv3
 
 import (
 	"bytes"
-	"crypto/sha256"
-	"encoding/hex"
-	"encoding/json"
+	"context"
 	"fmt"
 	"io"
 	"net/http"
@@ -15,7 +13,6 @@ import (
 
 	"csust-got/config"
 
-	"github.com/cloudwego/eino/schema"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"go.uber.org/zap"
@@ -40,9 +37,8 @@ func TestValidateSendTelegramFilePathAndFilename(t *testing.T) {
 		{"/workspace/media_downloads/video.mkv", ".mkv"},
 	}
 	for _, tc := range validPaths {
-		got, ext, err := validateSendTelegramFilePath(tc.raw)
+		ext, err := sendTelegramFileExt(tc.raw)
 		require.NoError(t, err, tc.raw)
-		assert.Equal(t, tc.raw, got)
 		assert.Equal(t, tc.wantExt, ext)
 	}
 
@@ -62,7 +58,7 @@ func TestValidateSendTelegramFilePathAndFilename(t *testing.T) {
 		"/workspace/file.srt\n",
 	}
 	for _, raw := range hiddenOrBadPaths {
-		_, _, err := validateSendTelegramFilePath(raw)
+		_, err := sendTelegramFileExt(raw)
 		assert.ErrorIs(t, err, errSendFileInvalidPath, "expected path rejection for %q", raw)
 	}
 
@@ -77,7 +73,7 @@ func TestValidateSendTelegramFilePathAndFilename(t *testing.T) {
 		"/workspace/archive.tar",
 	}
 	for _, raw := range disallowedExts {
-		_, _, err := validateSendTelegramFilePath(raw)
+		_, err := sendTelegramFileExt(raw)
 		assert.ErrorIs(t, err, errSendFileExtNotAllowed, "expected ext rejection for %q", raw)
 	}
 
@@ -111,7 +107,15 @@ func TestValidateSendTelegramFilePathAndFilename(t *testing.T) {
 	})
 }
 
-func TestSendTelegramFileToolSuccessAndLimits(t *testing.T) {
+// sendSubmittedFile does what the skill submit does with each file.
+func sendSubmittedFile(ctx context.Context, tc *TurnContext, file submittedFile) (*tb.Message, error) {
+	if err := file.check(ctx, tc); err != nil {
+		return nil, err
+	}
+	return file.send(ctx, tc)
+}
+
+func TestSubmittedFileGoesToTheChat(t *testing.T) {
 	oldCfg := config.BotConfig
 	config.BotConfig = config.NewBotConfig()
 	t.Cleanup(func() { config.BotConfig = oldCfg })
@@ -164,22 +168,10 @@ func TestSendTelegramFileToolSuccessAndLimits(t *testing.T) {
 		RuntimeClient: rt.client("rt-send-secret"),
 		V3:            &AgentV3TurnState{},
 	}
-	ctx := WithTurnContext(t.Context(), tc)
-	tool := &sendTelegramFileTool{}
 
-	// 1. Send with Chinese display filename and caption.
-	out, err := tool.InvokableRun(ctx, `{"path":"/workspace/crypto_crisis.srt","filename":"密码学之危_世界周刊.srt","caption":"完整中文字幕"}`)
+	sent, err := sendSubmittedFile(t.Context(), tc, submittedFile{path: "/workspace/crypto_crisis.srt", name: "密码学之危_世界周刊.srt", caption: "完整中文字幕"})
 	require.NoError(t, err)
-
-	var receipt sendTelegramFileResult
-	require.NoError(t, json.Unmarshal([]byte(out), &receipt))
-	assert.Equal(t, 1001, receipt.MessageID)
-	assert.Equal(t, telegramSendDocumentMethod, receipt.Method)
-	assert.Equal(t, "密码学之危_世界周刊.srt", receipt.Filename)
-	assert.Equal(t, int64(len(srtContent)), receipt.SizeBytes)
-	assert.Equal(t, "/workspace/crypto_crisis.srt", receipt.Path)
-	assert.Len(t, receipt.SHA256, 64)
-
+	assert.Equal(t, 1001, sent.ID)
 	assert.Equal(t, "-100500", lastChatID)
 	assert.Equal(t, "9", lastThreadID)
 	assert.JSONEq(t, `{"message_id":42,"allow_sending_without_reply":true}`, lastReplyParams)
@@ -187,37 +179,28 @@ func TestSendTelegramFileToolSuccessAndLimits(t *testing.T) {
 	assert.Equal(t, "密码学之危_世界周刊.srt", lastFileName)
 	assert.Equal(t, srtContent, lastFileBytes)
 
-	// 2. Failed calls (empty file, symlink escape, oversized caption) must not consume per-turn send slots.
-	_, err = tool.InvokableRun(ctx, `{"path":"/workspace/empty.srt"}`)
-	assert.ErrorIs(t, err, errSendFileEmpty)
+	for _, refused := range []struct {
+		file submittedFile
+		want error
+	}{
+		{submittedFile{path: "/workspace/empty.srt"}, errSendFileEmpty},
+		{submittedFile{path: "/workspace/symlink.srt"}, errSendFileInvalidPath},
+		{submittedFile{path: "/workspace/crypto_crisis.srt", caption: strings.Repeat("a", telegramPhotoCaptionMaxRunes+1)}, errSendFileCaptionTooLong},
+	} {
+		_, err = sendSubmittedFile(t.Context(), tc, refused.file)
+		assert.ErrorIs(t, err, refused.want)
+	}
 
-	_, err = tool.InvokableRun(ctx, `{"path":"/workspace/symlink.srt"}`)
-	assert.ErrorIs(t, err, errSendFileInvalidPath)
-
-	longCaptionArgs, err := json.Marshal(sendTelegramFileArgs{
-		Path:    "/workspace/crypto_crisis.srt",
-		Caption: strings.Repeat("a", telegramPhotoCaptionMaxRunes+1),
-	})
-	require.NoError(t, err)
-	_, err = tool.InvokableRun(ctx, string(longCaptionArgs))
-	assert.ErrorIs(t, err, errSendFileCaptionTooLong)
-
-	// 3. Remaining 2 slots succeed (default max_send_files_per_turn = 3), 4th is rejected.
-	_, err = tool.InvokableRun(ctx, `{"path":"/workspace/crypto_crisis.srt"}`)
-	require.NoError(t, err)
 	tc.Message.TopicMessage = false
-	_, err = tool.InvokableRun(ctx, `{"path":"/workspace/crypto_crisis.srt"}`)
+	_, err = sendSubmittedFile(t.Context(), tc, submittedFile{path: "/workspace/crypto_crisis.srt"})
 	require.NoError(t, err)
+	assert.Equal(t, "crypto_crisis.srt", lastFileName)
 	assert.Empty(t, lastThreadID, "a chain of replies in an ordinary group is no topic")
-	_, err = tool.InvokableRun(ctx, `{"path":"/workspace/crypto_crisis.srt"}`)
-	assert.ErrorIs(t, err, errSendFileTurnLimit)
-	assert.Equal(t, 3, sentCount)
+	assert.Equal(t, 2, sentCount)
 }
 
-func TestSendTelegramFileOversizedRejectedBeforeReadingChunks(t *testing.T) {
-	oldLimit := sendFileMaxBytesOverride
-	sendFileMaxBytesOverride = 16
-	t.Cleanup(func() { sendFileMaxBytesOverride = oldLimit })
+func TestSubmittedFileTooLargeIsNotRead(t *testing.T) {
+	withAgentV3Config(t, &config.AgentV3Config{Runtime: config.AgentV3RuntimeConfig{MaxSendFileBytes: 16}})
 
 	bigData := bytes.Repeat([]byte("A"), 64)
 	rt := newFakeWorkspaceRuntimeServer(t, map[string][]byte{
@@ -233,13 +216,13 @@ func TestSendTelegramFileOversizedRejectedBeforeReadingChunks(t *testing.T) {
 		V3:            &AgentV3TurnState{},
 	}
 
-	_, err = (&sendTelegramFileTool{}).InvokableRun(WithTurnContext(t.Context(), tc), `{"path":"/workspace/big.txt"}`)
+	_, err = sendSubmittedFile(t.Context(), tc, submittedFile{path: "/workspace/big.txt"})
 	assert.ErrorIs(t, err, errSendFileTooLarge)
 	// Only 1 bash call (probe) should have occurred; dd chunk read must not execute.
 	assert.Equal(t, 1, rt.bashCalls)
 }
 
-func TestSendTelegramFileRedactsSecretsAndStageLabel(t *testing.T) {
+func TestSubmittedFileErrorHidesSecrets(t *testing.T) {
 	oldCfg := config.BotConfig
 	config.BotConfig = config.NewBotConfig()
 	t.Cleanup(func() { config.BotConfig = oldCfg })
@@ -263,10 +246,11 @@ func TestSendTelegramFileRedactsSecretsAndStageLabel(t *testing.T) {
 	tc := &TurnContext{
 		ChatID:        -999,
 		Bot:           bot,
+		Message:       &tb.Message{ID: 1},
 		RuntimeClient: rt.client(secretRuntimeToken),
 		V3:            &AgentV3TurnState{},
 	}
-	_, err = (&sendTelegramFileTool{}).InvokableRun(WithTurnContext(t.Context(), tc), `{"path":"/workspace/note.txt"}`)
+	_, err = sendSubmittedFile(t.Context(), tc, submittedFile{path: "/workspace/note.txt"})
 	require.Error(t, err)
 
 	var logBuf bytes.Buffer
@@ -278,36 +262,18 @@ func TestSendTelegramFileRedactsSecretsAndStageLabel(t *testing.T) {
 		assert.NotContains(t, text, tgServer.URL)
 		assert.NotContains(t, text, secretRuntimeToken)
 	}
-
-	assert.Equal(t, "正在发送文件到 Telegram", agentV3ToolStageLabel(schema.ToolCall{
-		Function: schema.FunctionCall{Name: agentV3ToolSendTelegramFile},
-	}))
-
-	// Verify built-in tool registry recognizes send_telegram_file.
-	tools, err := BuildBuiltinTools([]string{agentV3ToolSendTelegramFile}, nil)
-	require.NoError(t, err)
-	require.Len(t, tools, 1)
-	info, err := tools[0].Info(t.Context())
-	require.NoError(t, err)
-	assert.Equal(t, agentV3ToolSendTelegramFile, info.Name)
 }
 
-func TestSendTelegramFileStreamingReadBytesAndSendAsModes(t *testing.T) {
+func TestSubmittedFileKinds(t *testing.T) {
 	oldCfg := config.BotConfig
 	config.BotConfig = config.NewBotConfig()
 	t.Cleanup(func() { config.BotConfig = oldCfg })
-
-	oldPerTurn := sendFileMaxPerTurnOverride
-	sendFileMaxPerTurnOverride = 10
-	t.Cleanup(func() { sendFileMaxPerTurnOverride = oldPerTurn })
 
 	// 180 KiB synthetic binary MP4/M4A/MKV payloads to exercise multi-chunk 64 KiB streaming.
 	mp4Data := make([]byte, 180*1024)
 	for i := range mp4Data {
 		mp4Data[i] = byte((i*31 + 7) % 251)
 	}
-	mp4Sum := sha256.Sum256(mp4Data)
-	mp4SHA := hex.EncodeToString(mp4Sum[:])
 
 	m4aData := bytes.Repeat([]byte{0x00, 0x00, 0x00, 0x20, 'f', 't', 'y', 'p'}, 4096)
 	mkvData := bytes.Repeat([]byte{0x1A, 0x45, 0xDF, 0xA3}, 4096)
@@ -383,82 +349,58 @@ func TestSendTelegramFileStreamingReadBytesAndSendAsModes(t *testing.T) {
 		RuntimeClient: rt.client("rt-stream-secret"),
 		V3:            &AgentV3TurnState{},
 	}
-	ctx := WithTurnContext(t.Context(), tc)
-	tool := &sendTelegramFileTool{}
+	const clip = "/workspace/media_downloads/clip.mp4"
+	last := func() tgCall { return calls[len(calls)-1] }
 
-	t.Run("auto .mp4 uses sendVideo with supports_streaming via /v1/read_bytes", func(t *testing.T) {
-		out, err := tool.InvokableRun(ctx, `{"path":"/workspace/media_downloads/clip.mp4","filename":"演示视频.mp4"}`)
+	t.Run("mp4 goes as a video through /v1/read_bytes", func(t *testing.T) {
+		_, err := sendSubmittedFile(t.Context(), tc, submittedFile{path: clip, name: "演示视频.mp4"})
 		require.NoError(t, err)
-		var res sendTelegramFileResult
-		require.NoError(t, json.Unmarshal([]byte(out), &res))
-		assert.Equal(t, telegramSendVideoMethod, res.Method)
-		assert.Equal(t, int64(len(mp4Data)), res.SizeBytes)
-		assert.Equal(t, mp4SHA, res.SHA256)
-		assert.Equal(t, "演示视频.mp4", res.Filename)
-
-		assert.Zero(t, rt.bashCalls, "streaming /v1/read_bytes must not shell out to bash")
-		assert.Equal(t, 1, rt.readBytesCalls)
-		last := calls[len(calls)-1]
-		assert.Equal(t, telegramSendVideoMethod, last.method)
-		assert.Equal(t, "true", last.supportsStreaming)
-		assert.Equal(t, mp4Data, last.body)
+		assert.Zero(t, rt.bashCalls)
+		assert.Equal(t, 2, rt.readBytesCalls, "once to check the file and once to send it")
+		assert.Equal(t, tgCall{method: telegramSendVideoMethod, fieldName: "video", fileName: "演示视频.mp4", supportsStreaming: "true", body: mp4Data}, last())
 	})
 
-	t.Run("auto .m4a uses sendAudio and .mkv uses sendDocument", func(t *testing.T) {
-		out, err := tool.InvokableRun(ctx, `{"path":"/workspace/media_downloads/track.m4a"}`)
+	t.Run("m4a goes as audio, mkv as a document", func(t *testing.T) {
+		_, err := sendSubmittedFile(t.Context(), tc, submittedFile{path: "/workspace/media_downloads/track.m4a"})
 		require.NoError(t, err)
-		var audioRes sendTelegramFileResult
-		require.NoError(t, json.Unmarshal([]byte(out), &audioRes))
-		assert.Equal(t, telegramSendAudioMethod, audioRes.Method)
-		assert.Equal(t, m4aData, calls[len(calls)-1].body)
-
-		out, err = tool.InvokableRun(ctx, `{"path":"/workspace/media_downloads/raw.mkv"}`)
+		assert.Equal(t, tgCall{method: telegramSendAudioMethod, fieldName: "audio", fileName: "track.m4a", body: m4aData}, last())
+		_, err = sendSubmittedFile(t.Context(), tc, submittedFile{path: "/workspace/media_downloads/raw.mkv"})
 		require.NoError(t, err)
-		var mkvRes sendTelegramFileResult
-		require.NoError(t, json.Unmarshal([]byte(out), &mkvRes))
-		assert.Equal(t, telegramSendDocumentMethod, mkvRes.Method)
-		assert.Equal(t, mkvData, calls[len(calls)-1].body)
+		assert.Equal(t, tgCall{method: telegramSendDocumentMethod, fieldName: "document", fileName: "raw.mkv", body: mkvData}, last())
 	})
 
-	t.Run("explicit send_as=document forces sendDocument for .mp4", func(t *testing.T) {
-		out, err := tool.InvokableRun(ctx, `{"path":"/workspace/media_downloads/clip.mp4","send_as":"document"}`)
+	t.Run("--as document", func(t *testing.T) {
+		_, err := sendSubmittedFile(t.Context(), tc, submittedFile{path: clip, sendAs: "document"})
 		require.NoError(t, err)
-		var res sendTelegramFileResult
-		require.NoError(t, json.Unmarshal([]byte(out), &res))
-		assert.Equal(t, telegramSendDocumentMethod, res.Method)
-		assert.Empty(t, calls[len(calls)-1].supportsStreaming)
+		assert.Equal(t, tgCall{method: telegramSendDocumentMethod, fieldName: "document", fileName: "clip.mp4", body: mp4Data}, last())
 	})
 
-	t.Run("sendVideo rejection reopens /v1/read_bytes stream and falls back to sendDocument", func(t *testing.T) {
-		beforeReads := rt.readBytesCalls
-		mu.Lock()
+	t.Run("a refused video goes as a document", func(t *testing.T) {
+		before := rt.readBytesCalls
 		rejectVideoOnce = true
-		mu.Unlock()
-
-		out, err := tool.InvokableRun(ctx, `{"path":"/workspace/media_downloads/clip.mp4","send_as":"video"}`)
+		_, err := sendSubmittedFile(t.Context(), tc, submittedFile{path: clip, sendAs: "video"})
 		require.NoError(t, err)
-		var res sendTelegramFileResult
-		require.NoError(t, json.Unmarshal([]byte(out), &res))
-		assert.Equal(t, telegramSendDocumentMethod, res.Method)
-		assert.Equal(t, int64(len(mp4Data)), res.SizeBytes)
-		assert.Equal(t, mp4SHA, res.SHA256)
-		assert.Equal(t, beforeReads+2, rt.readBytesCalls, "fallback must reopen a fresh stream from runtime")
-		assert.Equal(t, mp4Data, calls[len(calls)-1].body)
+		assert.Equal(t, tgCall{method: telegramSendDocumentMethod, fieldName: "document", fileName: "clip.mp4", body: mp4Data}, last())
+		assert.Equal(t, before+3, rt.readBytesCalls, "the second attempt reads the file anew")
 	})
 
-	t.Run("invalid send_as and mismatched extension are rejected", func(t *testing.T) {
-		_, err := tool.InvokableRun(ctx, `{"path":"/workspace/media_downloads/clip.mp4","send_as":"photo"}`)
-		assert.ErrorIs(t, err, errSendFileInvalidSendAs)
-
-		_, err = tool.InvokableRun(ctx, `{"path":"/workspace/media_downloads/clip.mp4","send_as":"audio"}`)
-		assert.ErrorIs(t, err, errSendFileSendAsMismatch)
-
-		_, err = tool.InvokableRun(ctx, `{"path":"/workspace/media_downloads/track.m4a","send_as":"video"}`)
-		assert.ErrorIs(t, err, errSendFileSendAsMismatch)
+	t.Run("--as that does not fit", func(t *testing.T) {
+		for _, refused := range []struct {
+			file submittedFile
+			want error
+		}{
+			{submittedFile{path: clip, sendAs: "photo"}, errSendFileInvalidSendAs},
+			{submittedFile{path: clip, sendAs: "audio"}, errSendFileSendAsMismatch},
+			{submittedFile{path: "/workspace/media_downloads/track.m4a", sendAs: "video"}, errSendFileSendAsMismatch},
+		} {
+			_, err := sendSubmittedFile(t.Context(), tc, refused.file)
+			assert.ErrorIs(t, err, refused.want)
+		}
 	})
 }
 
-func TestSendTelegramFileLegacyRuntime404Over2MiBRequiresUpgrade(t *testing.T) {
+func TestSubmittedFileOver2MiBNeedsCurrentRuntime(t *testing.T) {
+	withBotConfig(t, nil)
 	// > 2 MiB file on an older runtime without /v1/read_bytes (404) must fail fast after probe.
 	bigData := make([]byte, workspaceLegacyReadMaxBytes+1024)
 	rt := newFakeWorkspaceRuntimeServer(t, map[string][]byte{
@@ -475,15 +417,13 @@ func TestSendTelegramFileLegacyRuntime404Over2MiBRequiresUpgrade(t *testing.T) {
 		V3:            &AgentV3TurnState{},
 	}
 
-	_, err = (&sendTelegramFileTool{}).InvokableRun(WithTurnContext(t.Context(), tc), `{"path":"/workspace/media_downloads/large.mp4"}`)
+	_, err = sendSubmittedFile(t.Context(), tc, submittedFile{path: "/workspace/media_downloads/large.mp4"})
 	assert.ErrorIs(t, err, errRuntimeReadBytesUpgradeRequired)
 	assert.Equal(t, 1, rt.bashCalls, "should only probe size and not attempt 256+ bash dd chunks")
 }
 
-func TestSendTelegramFileReadBytes413Rejected(t *testing.T) {
-	oldLimit := sendFileMaxBytesOverride
-	sendFileMaxBytesOverride = 32
-	t.Cleanup(func() { sendFileMaxBytesOverride = oldLimit })
+func TestSubmittedFileRefusedByRuntimeForItsSize(t *testing.T) {
+	withAgentV3Config(t, &config.AgentV3Config{Runtime: config.AgentV3RuntimeConfig{MaxSendFileBytes: 32}})
 
 	rt := newFakeWorkspaceRuntimeServer(t, map[string][]byte{
 		"/workspace/media_downloads/clip.mp4": bytes.Repeat([]byte{0x42}, 128),
@@ -499,7 +439,7 @@ func TestSendTelegramFileReadBytes413Rejected(t *testing.T) {
 		V3:            &AgentV3TurnState{},
 	}
 
-	_, err = (&sendTelegramFileTool{}).InvokableRun(WithTurnContext(t.Context(), tc), `{"path":"/workspace/media_downloads/clip.mp4"}`)
+	_, err = sendSubmittedFile(t.Context(), tc, submittedFile{path: "/workspace/media_downloads/clip.mp4"})
 	assert.ErrorIs(t, err, errSendFileTooLarge)
 	assert.Equal(t, 1, rt.readBytesCalls)
 	assert.Zero(t, rt.bashCalls)
@@ -533,7 +473,7 @@ func TestSendTelegramMultipartStreamPreservesEarlyServerError(t *testing.T) {
 			FieldName: contextMessageTypeDocument,
 			FileName:  "big.mp4",
 			Reader:    largeReader,
-			MaxBytes:  sendFileHardMaxBytes,
+			MaxBytes:  50 << 20,
 		},
 	)
 	require.Error(t, err)

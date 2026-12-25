@@ -31,8 +31,8 @@ type agentV3SkillDescriptor struct {
 	Source      agentV3SkillSource `json:"source"`
 	VirtualPath string             `json:"virtual_path"`
 	environment map[string]string
-	// live returns current data that load_skill adds to the content, so an earlier load never counts as restored.
-	live func(ctx context.Context, args string) (string, error)
+	// run makes the skill a command of bot in the shell. It gets the usage of the skill and returns the result.
+	run func(ctx context.Context, usage string, command botCommand) string
 }
 
 type agentV3SkillSnapshot struct {

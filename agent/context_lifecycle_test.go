@@ -26,7 +26,7 @@ func TestContextUsesDeliveredFinalInsteadOfLivePlaceholder(t *testing.T) {
 	reader, writer := schema.Pipe[*schema.Message](1)
 	writer.Send(schema.AssistantMessage("reliable final", nil), nil)
 	writer.Close()
-	result, err := streamToTelegramWithDelivery(t.Context(), d.bot.NewContext(tb.Update{Message: user}), reader, &config.AgentOutputConfig{}, nil, false)
+	result, err := streamToTelegramWithDelivery(t.Context(), d.bot.NewContext(tb.Update{Message: user}), reader, &config.AgentOutputConfig{}, nil)
 	require.NoError(t, err)
 	require.NotNil(t, result.sent)
 	result.sent.Text = result.response
@@ -72,7 +72,7 @@ func TestContextSkipsSuccessfullySentProcessAndKeepsAncestors(t *testing.T) {
 	reader, writer := schema.Pipe[*schema.Message](1)
 	writer.Send(nil, assert.AnError)
 	writer.Close()
-	result, err := streamToTelegramWithDelivery(t.Context(), d.bot.NewContext(tb.Update{Message: user}), reader, &config.AgentOutputConfig{}, nil, false)
+	result, err := streamToTelegramWithDelivery(t.Context(), d.bot.NewContext(tb.Update{Message: user}), reader, &config.AgentOutputConfig{}, nil)
 	require.Error(t, err)
 	require.NotNil(t, result.sent)
 	process := *result.sent
@@ -226,7 +226,10 @@ func TestSaveResponseCacheFailuresDoNotResendOrExposeOldProcess(t *testing.T) {
 			stale := *process
 			stale.Text = "outdated progress"
 			stale.ReplyTo = parent
-			result, err := nonStreamResponseWithDelivery(t.Context(), d.bot, d.bot.NewContext(tb.Update{Message: parent}), "accepted final", "", &config.AgentOutputConfig{}, process, false, false)
+			reader, writer := schema.Pipe[*schema.Message](1)
+			writer.Send(schema.AssistantMessage("accepted final", nil), nil)
+			writer.Close()
+			result, err := streamToTelegramWithDelivery(t.Context(), d.bot.NewContext(tb.Update{Message: parent}), reader, &config.AgentOutputConfig{}, process)
 			require.NoError(t, err)
 			require.NotNil(t, result.sent)
 			result.sent.Text = result.response

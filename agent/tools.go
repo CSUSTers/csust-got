@@ -33,7 +33,7 @@ var (
 	errInvalidLimitFrom        = errors.New("limit_from must be \"latest\" or \"earliest\"")
 	errTelegramBotUnavailable  = telegramBotUnavailableError{}
 
-	progressResult = "ok. If your task is done, output a concise final answer now — do not make additional tool calls."
+	progressResult = "ok. If your task is done, give a concise final answer now instead of working on."
 )
 
 const (
@@ -153,7 +153,6 @@ var builtinToolFactories = map[string]func() tool.InvokableTool{
 	"analyze_image":               func() tool.InvokableTool { return &analyzeImageTool{} },
 	agentV3ToolUpdateProgress:     func() tool.InvokableTool { return &updateProgressTool{} },
 	agentV3ToolStageTelegramMedia: func() tool.InvokableTool { return &stageTelegramMediaTool{} },
-	agentV3ToolSendTelegramFile:   func() tool.InvokableTool { return &sendTelegramFileTool{} },
 }
 
 // BuildBuiltinTools creates tool instances from a list of tool names.
@@ -773,7 +772,7 @@ func (t *updateProgressTool) Info(_ context.Context) (*schema.ToolInfo, error) {
 			"start a new step by changing the step title when moving to the next phase. " +
 			"Only use mode='replace' when you must overwrite all displayed progress. " +
 			"The note appears in a dedicated collapsed quote message, separate from your final answer. " +
-			"Do NOT use this to deliver final results — just output your final answer as plain text when done. " +
+			"Do NOT use this to deliver final results. " +
 			"Legacy content-only calls still replace the current progress note.",
 		ParamsOneOf: schema.NewParamsOneOfByParams(map[string]*schema.ParameterInfo{
 			"content": {

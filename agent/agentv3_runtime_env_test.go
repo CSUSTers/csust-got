@@ -252,7 +252,7 @@ func TestAgentV3BotLocalSkillWithoutEnvKeepsLegacyRuntimeBash(t *testing.T) {
 			ctx := WithTurnContext(t.Context(), tc)
 			_, err := (&loadSkillTool{}).InvokableRun(ctx, `{"name":"alpha"}`)
 			require.NoError(t, err)
-			require.True(t, tc.hasLoadedSkill("alpha"))
+			require.True(t, tc.skills.loaded("alpha"))
 			_, layers := tc.runtimeEnvironment()
 			assert.Empty(t, layers)
 			out, err := (&remoteBashTool{}).InvokableRun(ctx, `{"command":"true"}`)

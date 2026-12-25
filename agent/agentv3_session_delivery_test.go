@@ -27,7 +27,13 @@ func TestAgentV3SessionDeliveryHiddenThinkDoesNotPublishPlaceholder(t *testing.T
 			scopes, err := f.repo.Scopes(t.Context())
 			require.NoError(t, err)
 			require.Empty(t, scopes, "a placeholder is not a final delivery receipt")
-			require.Empty(t, d.finalCalls(), "hidden-only final must not edit/send")
+			if streaming {
+				require.Empty(t, d.finalCalls(), "hidden-only final must not edit/send")
+				return
+			}
+			calls := d.finalCalls()
+			require.Len(t, calls, 1)
+			require.Equal(t, cfg.GetErrorMessage(), deliveryText(calls[0]))
 		})
 	}
 }
@@ -87,13 +93,12 @@ func TestAgentV3SessionDeliveryFallbackAndNotModifiedPublish(t *testing.T) {
 	tests := []struct {
 		name          string
 		streaming     bool
-		placeholder   bool
 		failFormatted bool
 		editError     string
 	}{
 		{name: "send fallback", failFormatted: true},
 		{name: "stream edit fallback", streaming: true, failFormatted: true},
-		{name: "edit not modified", placeholder: true, editError: tb.ErrMessageNotModified.Description},
+		{name: "stream edit not modified", streaming: true, editError: tb.ErrMessageNotModified.Description},
 		{name: "stream fallback not modified", streaming: true, failFormatted: true, editError: tb.ErrSameMessageContent.Description},
 	}
 	for _, tt := range tests {
@@ -103,9 +108,6 @@ func TestAgentV3SessionDeliveryFallbackAndNotModifiedPublish(t *testing.T) {
 			f.bot = d.bot
 			d.failFormatted, d.editError = tt.failFormatted, tt.editError
 			cfg := &config.AgentConfig{Name: "fallback-delivery", ContextMode: "reply_chain", Format: config.AgentOutputConfig{StreamOutput: tt.streaming, EditInterval: "1h"}}
-			if tt.placeholder {
-				cfg.Format.ProgressSummary = &config.ProgressSummaryConfig{Enable: true}
-			}
 			final := schema.AssistantMessage("final answer", nil)
 			f.compile(t, cfg, &scriptedToolModel{turns: [][]*schema.Message{{final}}})
 			require.NoError(t, Chat(f.bot.NewContext(tb.Update{Message: sessionMessage(10, 7, 0, "input")}), cfg, nil))
@@ -119,52 +121,6 @@ func TestAgentV3SessionDeliveryFallbackAndNotModifiedPublish(t *testing.T) {
 			capture := f.archive(t, f.node(t, d.finalID))
 			require.Equal(t, final, capture.Delta[len(capture.Delta)-1].Message)
 		})
-	}
-}
-
-func TestAgentV3SessionDeliveryRichRequiresSuccessfulFinalReceipt(t *testing.T) {
-	for _, streaming := range []bool{false, true} {
-		for _, outcome := range []string{"success", "send failure", "invalid receipt"} {
-			t.Run(fmt.Sprintf("stream=%t/%s", streaming, outcome), func(t *testing.T) {
-				f := newAgentSessionFixture(t)
-				config.BotConfig.AgentV3.Enable = true
-				d := newDeliveryTelegram(t)
-				f.bot = d.bot
-				d.failFinal, d.invalidFinalID = outcome == "send failure", outcome == "invalid receipt"
-				cfg := &config.AgentConfig{Name: "rich-delivery", ContextMode: "reply_chain", Agent: &config.AgentOptions{Enable: true, Rich: true}, Format: config.AgentOutputConfig{StreamOutput: streaming, EditInterval: "1h", ProgressSummary: &config.ProgressSummaryConfig{Enable: true}}}
-				final := schema.AssistantMessage(mustTelegramRichEnvelope("**rich final**"), nil)
-				mdl := &agentSessionModel{scriptedToolModel: &scriptedToolModel{turns: [][]*schema.Message{{final}}}, before: func(ctx context.Context, _ []*schema.Message) error {
-					GetTurnContext(ctx).markSkillLoaded("rich-message")
-					return nil
-				}}
-				f.compile(t, cfg, mdl)
-				err := Chat(f.bot.NewContext(tb.Update{Message: sessionMessage(10, 7, 0, "input")}), cfg, nil)
-				if d.failFinal {
-					require.Error(t, err)
-				} else {
-					require.NoError(t, err)
-				}
-				calls := d.finalCalls()
-				require.Equal(t, telegramSendRichMessageMethod, calls[0].method)
-				if outcome == "send failure" {
-					require.Len(t, calls, 3, "a failed rich send falls back to plain text, which fails here too")
-					for _, call := range calls[1:] {
-						require.Equal(t, "editMessageText", call.method)
-						require.Equal(t, "rich final", call.payload["text"])
-					}
-				} else {
-					require.Len(t, calls, 1)
-				}
-				if outcome == "success" {
-					capture := f.archive(t, f.node(t, d.finalID))
-					require.Equal(t, final, capture.Delta[len(capture.Delta)-1].Message)
-				} else {
-					scopes, err := f.repo.Scopes(t.Context())
-					require.NoError(t, err)
-					require.Empty(t, scopes, "failed rich send must not reuse the progress placeholder's ID")
-				}
-			})
-		}
 	}
 }
 

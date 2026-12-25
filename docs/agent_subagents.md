@@ -9,7 +9,7 @@
   不会另开命名空间。`bash` 的 fetch 指引跟随全局 `agent_v3.runtime.fetch_enabled`。
 - `skills: [...]`：子 agent 获得 `load_skill` 工具，但只能加载列出的 agent-v3 技能（builtin / bot-local / runtime-global 目录中的同名技能）。
   其它技能名一律返回 `[Skill Error] requested skill is not available.`。子 agent 的 system prompt 末尾会追加一段静态的
-  `<subagent_skills>` 列表；技能内容仍需 `load_skill` 后才生效，加载后只在本轮有效。
+  `<subagent_skills>` 列表；技能内容仍需 `load_skill` 后才生效，加载后只在本轮有效。不要列 `submit` 和 `token-usage`：它们靠 `bash` 里的 `bot` 命令，只有主 agent 能用。
 - `skill_bundles: [...]`：静态组合包，复用主 agent 的 `SkillConfig` 结构，支持 `name`、`tools`、`tool_models`、`system_prompt_addon`。
   它不改变 `skills` 的字符串列表形状，也不授予组合包同名 agent-v3 技能的加载权限。
 - `max_result_chars` 默认 4000 字符。过长的回答保留首尾各一半，中间插入省略标记。调用失败时主 agent 收到同一长度限制内的错误摘要。
@@ -23,9 +23,9 @@
 - 显式 `tool_models` 优先于组合包；组合包中同名模型覆盖以先出现的为准。空组合包条目忽略，合并不会修改配置对象。
 - system prompt 依次包含 `system_prompt`（未配时按名称与描述生成）、各组合包非空 addon、`skills` 白名单提示。有工具时还会加入工具调用规则。
 - 未知 builtin 会使该子 agent 构建失败，父 agent 记录错误并跳过它。
-- 子 agent 每次调用的技能激活、技能环境及 rich 权限相互隔离，也不会授权父 agent。基础 Runtime 环境、群级 namespace 与 run ID 仍共享；
+- 子 agent 每次调用的技能激活和技能环境相互隔离，也不会授权父 agent。基础 Runtime 环境、群级 namespace 与 run ID 仍共享；
   父 agent 的技能环境不进入子调用，子调用加载的技能环境不回传父 agent，也不进入下一次子调用。
-- 组合包不增加独立 timeout/session/temperature 或嵌套子 agent 配置；内部对话归档、返回上限与最终 rich 输出规则保持独立边界。
+- 组合包不增加独立 timeout/session/temperature 或嵌套子 agent 配置；内部对话归档与返回上限保持独立边界。
 
 ## 示例
 

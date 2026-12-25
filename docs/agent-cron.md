@@ -216,24 +216,23 @@ delivery is suppressed. Background turns, including nested subagents and skills,
 cannot invoke either cron tool. They use fresh synthetic context, no reply-chain
 lookup, and do not save synthetic turns into ordinary chat history.
 
-Generation and reporting are independent: final output (not reasoning) is saved
-before Telegram sending, capped at 12000 runes plus an explicit truncation marker.
-Ordinary text, older results, failures, and skipped runs keep their plain-text
-report layout. `cron_tasks get` always returns the original bounded response in
-`latest_result.text`, including any envelope and surrounding text; its fields
-are unchanged. Only a successful run with rich enabled and a successful
-`load_skill(name="rich-message")` in that same turn may save a rich delivery
-marker, and only if its bounded original text still contains the complete,
-nonempty first envelope selected by the generation-time resolver. Truncation
-through the envelope or a different selected body keeps the plain layout.
-Rich reports send task/run status and next schedule as plain metadata first,
-then only the envelope's Markdown body via a separate `sendRichMessage` in the
+Generation and reporting are independent. The runner hands in its result with the
+command `bot submit` in `bash`, like every main agent ([details](agent_delivery.md)). The
+text (not the reasoning) is saved before Telegram sending, capped at 12000 runes plus
+an explicit truncation marker, and goes out with the report. `cron_tasks get` returns
+it in `latest_result.text`. Files that the runner adds with `--file` go to the chat at
+once, before the report. A retry of the report does not send them again, a new
+execution can.
+Ordinary text, failures, and skipped runs keep the plain-text report layout. If the
+runner submits its text with `--rich` (needs `agent.rich: true` on the runner) and the
+text was not truncated, the report has the rich layout: task/run status and next
+schedule as plain metadata first, then the text via a separate `sendRichMessage` in the
 original chat/topic/reply context (normally two messages; long metadata may
-require multiple 1800-rune chunks). The saved format fixes the delivery layout:
-later configuration changes cannot upgrade old results or downgrade a rich retry.
-Any text outside the envelope remains available through `get` but is not sent
-in the rich body. A damaged stored rich envelope fails before any report send;
-it is never reclassified as plain during delivery.
+require multiple 1800-rune chunks). A submission with images of the workspace in its
+text is refused; the runner sends them with `--file`.
+The saved format fixes the delivery layout: later configuration changes cannot upgrade
+old results or downgrade a rich retry. Formats that this version does not know, such as
+rich results saved before `bot submit`, are sent as plain text.
 Confirmed message IDs form one cursor across metadata chunks and the rich body;
 failed delivery resumes only unsent parts, including on a `report_only` retry,
 without rerunning generation. Rich API failure does not fall back to plain text.
@@ -256,8 +255,9 @@ recreating it. It cannot undo remote side effects or a Telegram message already 
 flight. Lease fencing protects persisted state, **not exactly-once external effects**.
 A crash after Telegram accepts a chunk but before its receipt is persisted can
 duplicate that chunk. A retry may repeat earlier external effects.
-Older binaries cannot resume partially delivered rich reports using the new
-layout marker; drain or safely handle these reports before rolling back.
+Other versions of the bot send a pending rich report as plain text. If its metadata is
+already in the chat, the rest is counted by the chunks of the plain layout and can miss
+the beginning of the text; let pending reports go out before changing the version.
 
 `agent.Init` validates configuration and captures static policy before the existing
 Redis list caches are loaded. `agent.StartCron` runs only after bot identity exists.

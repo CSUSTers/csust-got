@@ -21,7 +21,7 @@ import (
 	tb "gopkg.in/telebot.v3"
 )
 
-const errTokenUsageDay safeDomainError = "args must be a day such as 2026-12-24"
+const errTokenUsageDay safeDomainError = "the only argument is a day such as 2026-12-24"
 
 // tokenUsageSaves tracks the background writes of the model calls. Init sets it, Close waits for them and clears it.
 var tokenUsageSaves atomic.Pointer[inflightTurns]
@@ -133,6 +133,15 @@ func conversationTokenUsage(ctx tb.Context, calls []orm.AgentV3TokenUsage) (stri
 	return tokenUsageTable("这个对话串", lo.Filter(calls, func(call orm.AgentV3TokenUsage, _ int) bool {
 		return call.SessionID == loaded.SessionID
 	})), nil
+}
+
+// runTokenUsage runs the command bot token-usage.
+func runTokenUsage(ctx context.Context, _ string, command botCommand) string {
+	usage, err := turnTokenUsage(ctx, strings.Join(command.args, " "))
+	if err != nil {
+		return "bot token-usage: " + safeAgentError(err)
+	}
+	return usage
 }
 
 // turnTokenUsage tells the model what the chat has used on a day, or without a day what its conversation

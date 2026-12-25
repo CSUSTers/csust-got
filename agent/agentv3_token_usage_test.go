@@ -231,12 +231,16 @@ func TestTokenUsageOfAWholeRun(t *testing.T) {
 			return
 		}
 		message, finish := map[string]any{"role": "assistant", "content": body.Model + " answer"}, "stop"
-		if body.Model == "main" && body.Messages[len(body.Messages)-1].Role == "user" {
-			message, finish = map[string]any{"role": "assistant", "content": "", "tool_calls": []any{
-				toolCall(0, "child", `{"request":"look it up"}`),
-				toolCall(1, "analyze_image", fmt.Sprintf(`{"url":%q}`, image.URL+"/a.png")),
-				toolCall(2, "update_progress", `{"content":"a long raw progress text"}`),
-			}}, "tool_calls"
+		if body.Model == "main" {
+			calls := []any{toolCall(0, "bash", `{"command":"bot submit <<'ANSWER'\nmain answer\nANSWER"}`)}
+			if body.Messages[len(body.Messages)-1].Role == "user" {
+				calls = []any{
+					toolCall(0, "child", `{"request":"look it up"}`),
+					toolCall(1, "analyze_image", fmt.Sprintf(`{"url":%q}`, image.URL+"/a.png")),
+					toolCall(2, "update_progress", `{"content":"a long raw progress text"}`),
+				}
+			}
+			message, finish = map[string]any{"role": "assistant", "content": "", "tool_calls": calls}, "tool_calls"
 		}
 		reported := map[string]any{
 			"prompt_tokens":             usage[body.Model].Prompt,
@@ -276,6 +280,7 @@ func TestTokenUsageOfAWholeRun(t *testing.T) {
 		Format: config.AgentOutputConfig{ProgressSummary: &config.ProgressSummaryConfig{Enable: true, Model: providerModel("small")}},
 	}
 	tracePath := filepath.Join(t.TempDir(), "trace.jsonl")
+	useBotRuntime(t, nil)
 	config.BotConfig.Agents = &config.AgentV3Configs{cfg}
 	config.BotConfig.AgentV3.Observability = config.AgentV3ObservabilityConfig{Enable: true, JSONLPath: tracePath}
 	oldCron := cronService.Swap(nil)
@@ -438,6 +443,7 @@ func TestTokenUsageCommand(t *testing.T) {
 func TestTokenUsageOfAConversation(t *testing.T) {
 	f := newAgentSessionFixture(t)
 	trackTokenUsage(t)
+	useBotRuntime(t, nil)
 	f.mini.Server().SetPreHook(func(_ *server.Peer, command string, _ ...string) bool {
 		if command == "LRANGE" {
 			_ = tokenUsageSaves.Load().wait(t.Context()) // The calls of the question itself are stored before its skill reads.
@@ -447,11 +453,11 @@ func TestTokenUsageOfAConversation(t *testing.T) {
 	perCall := orm.AgentV3TokenUsage{Model: "main", Prompt: 1000, Cached: 500, Completion: 50, Reasoning: 10}
 	answer := usageMessage("answer", perCall)
 	question := usageMessage("", perCall)
-	question.ToolCalls = []schema.ToolCall{{ID: "usage", Type: "function", Function: schema.FunctionCall{Name: "load_skill", Arguments: `{"name":"token-usage"}`}}}
+	question.ToolCalls = bashCall("usage", "bot token-usage").ToolCalls
 	stub := &scriptedToolModel{turns: [][]*schema.Message{{answer}, {answer}, {answer}, {question}, {answer}, {question}, {answer}, {answer}, {answer}}}
 	cfg := &config.AgentConfig{Name: "chat", ContextMode: "reply_chain"}
 	skills := buildAgentV3BuiltinSkillSnapshot(cfg, config.BotConfig.AgentV3)
-	f.compile(t, cfg, newRetryingChatModel(stub, &config.Model{Model: "main"}), &loadSkillTool{}).AgentV3SkillSources = []agentV3SkillSnapshot{skills}
+	f.compile(t, cfg, newRetryingChatModel(stub, &config.Model{Model: "main"}), &remoteBashTool{bot: true}).AgentV3SkillSources = []agentV3SkillSnapshot{skills}
 	chat := func(text string, replyTo int) int {
 		message, trigger := sessionMessage(10, 7, 0, text), &config.AgentTrigger{Command: "ask"}
 		if replyTo != 0 {
@@ -475,7 +481,7 @@ func TestTokenUsageOfAConversation(t *testing.T) {
 	loaded := func(conversation, chat int) string {
 		days := make([][]orm.AgentV3TokenUsage, 30)
 		days[29] = used(chat)
-		return agentV3LoadedSkillResponse(skills.Skills[0]) + "\n\n" + table("这个对话串（不含这次提问）", conversation) + "\n\n" + chatTokenUsage(days) +
+		return table("这个对话串（不含这次提问）", conversation) + "\n\n" + chatTokenUsage(days) +
 			"\n\n**每天**：" + beijingNow().Format(time.DateOnly) + " " + tokenCount(used(chat))
 	}
 	require.Equal(t, []string{loaded(2, 4), loaded(4, 6)}, results)
@@ -504,10 +510,9 @@ func TestTokenUsageOfAConversation(t *testing.T) {
 	require.Equal(t, unknown, f.askTokenUsage(t, &tb.Message{ID: rebuilt}), "a lookup does not keep the archive")
 	f.mini.SetError("ERR fixture failure")
 	require.Equal(t, "读取 token 用量失败，请稍后重试。", f.askTokenUsage(t, &tb.Message{ID: first}))
-	turn := &TurnContext{V3: &AgentV3TurnState{SkillCatalog: mustAgentV3SkillCatalog(t, agentV3SkillSourceBuiltin, skills.Skills[0])}}
-	for _, day := range []string{"", "2026-12-24"} {
-		_, err := (&loadSkillTool{}).InvokableRun(WithTurnContext(t.Context(), turn), `{"name":"token-usage","args":"`+day+`"}`)
-		require.ErrorContains(t, err, "ERR fixture failure")
+	for _, args := range [][]string{nil, {"2026-12-24"}} {
+		got := runTokenUsage(WithTurnContext(t.Context(), &TurnContext{V3: &AgentV3TurnState{}}), "", botCommand{args: args})
+		require.True(t, strings.HasPrefix(got, "bot token-usage: "), got)
 	}
 	f.mini.SetError("")
 	agentSessionService.Store(nil)
@@ -532,18 +537,14 @@ func TestTokenUsageOfADay(t *testing.T) {
 		add.call.AskedAt = at
 		require.NoError(t, orm.AgentV3AddTokenUsage(t.Context(), scope, add.call))
 	}
-	skill := buildAgentV3BuiltinSkillSnapshot(nil, &config.AgentV3Config{}).Skills[0]
 	turn := &TurnContext{V3: &AgentV3TurnState{
-		Scope: scope, SkillCatalog: mustAgentV3SkillCatalog(t, agentV3SkillSourceBuiltin, skill),
+		Scope:     scope,
 		frameTime: time.Date(2026, 12, 24, 15, 0, 0, 0, beijingFallbackLocation),
 	}}
-	load := func(args string) (string, error) {
-		got, err := (&loadSkillTool{}).InvokableRun(WithTurnContext(t.Context(), turn), `{"name":"token-usage","args":"`+args+`"}`)
-		return strings.TrimPrefix(got, agentV3LoadedSkillResponse(skill)+"\n\n"), err
+	run := func(day string) string {
+		return runTokenUsage(WithTurnContext(t.Context(), turn), "", botCommand{args: []string{day}})
 	}
 
-	got, err := load("2026-12-24")
-	require.NoError(t, err)
 	require.Equal(t, `**2026-12-24**：共 5.1万 token
 
 | 模型 | 调用 | 输入 | 缓存 | 输出 | 推理 |
@@ -555,12 +556,8 @@ func TestTokenUsageOfADay(t *testing.T) {
 
 **每个对话串**：
 - 张三：帮我看看这个报错（共 2.8万：输入 2.7万，其中缓存 2.2万，输出 500；00:03:00 1.5万，09:40:00 1.2万）
-- 定时任务：汇总昨天的消息（共 2.4万：输入 2.3万，其中缓存 0，输出 600；08:00:00 2.4万）`, got)
+- 定时任务：汇总昨天的消息（共 2.4万：输入 2.3万，其中缓存 0，输出 600；08:00:00 2.4万）`, run("2026-12-24"))
 
-	got, err = load("2026-12-01")
-	require.NoError(t, err)
-	require.Equal(t, "**2026-12-01**：没有记录\n\n**每小时**：\n\n**每个对话串**：", got)
-
-	_, err = load("today")
-	require.Equal(t, "args must be a day such as 2026-12-24", safeAgentError(err))
+	require.Equal(t, "**2026-12-01**：没有记录\n\n**每小时**：\n\n**每个对话串**：", run("2026-12-01"))
+	require.Equal(t, "bot token-usage: the only argument is a day such as 2026-12-24", run("today"))
 }

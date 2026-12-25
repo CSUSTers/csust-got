@@ -20,6 +20,7 @@ import (
 
 	"github.com/cloudwego/eino/components/tool"
 	"github.com/cloudwego/eino/schema"
+	"github.com/samber/lo"
 )
 
 var (
@@ -33,7 +34,6 @@ var (
 	errRuntimeBashSandbox             = errors.New("agent v3 runtime does not provide required Bash sandbox")
 	errRuntimeReadBytesNotSupported   = errors.New("agent v3 runtime does not support /v1/read_bytes")
 	errRuntimeReadBytesTooLarge       = errors.New("agent v3 runtime rejected file exceeding max_bytes")
-	errRuntimeReadBytesInvalidStatus  = errors.New("agent v3 runtime /v1/read_bytes returned non-success status")
 	errRuntimeWriteBytesNotSupported  = errors.New("agent v3 runtime does not support /v1/write_bytes")
 	errRuntimeWriteBytesTooLarge      = errors.New("agent v3 runtime rejected upload exceeding max_bytes")
 	errRuntimeWriteBytesInvalidStatus = errors.New("agent v3 runtime /v1/write_bytes returned non-success status")
@@ -293,7 +293,7 @@ func (c *RemoteRuntimeClient) ReadFileStream(ctx context.Context, req runtimeRea
 	if json.Unmarshal(errBody, &parsed) == nil && strings.TrimSpace(parsed.Error) != "" {
 		return runtimeFileStream{}, safeRuntimeMessage(parsed.Error, errWorkspaceImageReadFailed, c)
 	}
-	return runtimeFileStream{}, fmt.Errorf("%w: HTTP %d", errRuntimeReadBytesInvalidStatus, resp.StatusCode)
+	return runtimeFileStream{}, safeRuntimeMessage(fmt.Sprintf("HTTP %d", resp.StatusCode), errWorkspaceImageReadFailed, c)
 }
 
 // WriteFileStream streams raw bytes into a workspace file via POST /v1/write_bytes.
@@ -711,7 +711,7 @@ func buildAgentV3Tools(_ *config.AgentConfig, cfg *config.AgentV3Config, catalog
 		&remoteGrepTool{},
 		&remoteWriteTool{},
 		&remoteEditTool{},
-		&remoteBashTool{fetchEnabled: fetchEnabled},
+		&remoteBashTool{fetchEnabled: fetchEnabled, bot: len(catalog.botCommands()) > 0},
 	)
 	if len(catalog.Sorted) > 0 {
 		tools = append(tools, &loadSkillTool{})
@@ -743,7 +743,7 @@ func agentV3ToolDefinitionsText(includeLoadSkill, fetchEnabled, searxngEnabled, 
 	if includeLoadSkill {
 		infos = append(infos, map[string]any{
 			agentV3ToolNameField: agentV3ToolLoadSkill,
-			agentV3ToolArgsField: "name,args?",
+			agentV3ToolArgsField: "name",
 			agentV3ToolDescField: "Load an available skill from <agent_v3_skills> by name if not already restored.",
 		})
 	}
@@ -928,6 +928,7 @@ func (t *remoteEditTool) InvokableRun(ctx context.Context, argsJSON string, _ ..
 
 type remoteBashTool struct {
 	fetchEnabled bool
+	bot          bool // The command bot is there, see bot_command.go
 }
 
 type remoteBashArgs struct {
@@ -939,7 +940,7 @@ type remoteBashArgs struct {
 func (t *remoteBashTool) Info(context.Context) (*schema.ToolInfo, error) {
 	return &schema.ToolInfo{
 		Name: agentV3ToolBash,
-		Desc: agentV3BashToolDescription(t.fetchEnabled),
+		Desc: agentV3BashToolDescription(t.fetchEnabled) + lo.Ternary(t.bot, botCommandGuidance, ""),
 		ParamsOneOf: schema.NewParamsOneOfByParams(map[string]*schema.ParameterInfo{
 			agentV3ToolCommandField: {Type: "string", Desc: agentV3BashCommandDescription(t.fetchEnabled), Required: true},
 			agentV3ToolCWDField:     {Type: "string", Desc: agentV3ToolCWDDescription},
@@ -947,6 +948,12 @@ func (t *remoteBashTool) Info(context.Context) (*schema.ToolInfo, error) {
 		}),
 	}, nil
 }
+
+const botCommandGuidance = ` The command bot hands something to the chat bot itself. Hand in every answer with it:
+bot submit <<'ANSWER'
+text of the answer
+ANSWER
+This sends the answer for real and ends the turn, so never use it for a test.`
 
 func agentV3BashToolDescription(fetchEnabled bool) string {
 	desc := "Run a shell command in the remote runtime /workspace. Installed local utilities include jq, git (local repos only), tar, gzip, unzip, file, sed, grep, find, and coreutils. curl, wget, remote git, /dev/tcp, and other direct socket clients have no external network access."
@@ -981,6 +988,15 @@ func (t *remoteBashTool) InvokableRun(ctx context.Context, argsJSON string, _ ..
 	if err := json.Unmarshal([]byte(argsJSON), &args); err != nil {
 		return "", fmt.Errorf("bash: invalid arguments: %w", err)
 	}
+	command, botDir, submits := args.Command, "", false
+	if t.bot && !isSubAgent(ctx) {
+		if submits = callsBotCommand(command, agentV3SubmitSkillName); submits {
+			if refusal := refuseSubmission(command); refusal != "" {
+				return refusal, nil
+			}
+		}
+		command, botDir = withBotShellFunction(command)
+	}
 	env, layers := agentV3RuntimeEnvironment(ctx)
 	version := 0
 	if len(env) > 0 || len(layers) > 0 {
@@ -988,7 +1004,7 @@ func (t *remoteBashTool) InvokableRun(ctx context.Context, argsJSON string, _ ..
 	}
 	resp, err := tc.RuntimeClient.Bash(ctx, runtimeBashRequest{
 		runtimeCommonRequest: runtimeCommon(tc, args.Cwd),
-		Command:              args.Command,
+		Command:              command,
 		Timeout:              args.Timeout,
 		BashEnvVersion:       version,
 		Env:                  env,
@@ -999,6 +1015,13 @@ func (t *remoteBashTool) InvokableRun(ctx context.Context, argsJSON string, _ ..
 	}
 	if err != nil {
 		return "", fmt.Errorf("bash: %w", err)
+	}
+	var results []string
+	if botDir != "" && strings.Contains(args.Command, "bot") {
+		results = runBotCommands(ctx, tc, botDir, submits)
+		if len(results) > 0 && resp.ExitCode == 0 && resp.Stdout+resp.Stderr+resp.Error == "" {
+			return strings.Join(results, "\n\n"), nil
+		}
 	}
 	var b strings.Builder
 	fmt.Fprintf(&b, "exit_code: %d\nduration_ms: %d\ntruncated: %t\n", resp.ExitCode, resp.DurationMS, resp.Truncated)
@@ -1016,7 +1039,7 @@ func (t *remoteBashTool) InvokableRun(ctx context.Context, argsJSON string, _ ..
 		b.WriteString("runtime_error: ")
 		b.WriteString(resp.Error)
 	}
-	return strings.TrimSpace(b.String()), nil
+	return strings.Join(append([]string{strings.TrimSpace(b.String())}, results...), "\n\n"), nil
 }
 
 const agentV3SkillUnavailableText = "[Skill Error] requested skill is not available."
@@ -1028,16 +1051,16 @@ type loadSkillTool struct {
 
 type loadSkillArgs struct {
 	Name string `json:"name"`
-	Args string `json:"args"`
+	// Args is no parameter any more, but older conversations and prompts still show calls with it.
+	Args string `json:"args,omitempty"`
 }
 
 func (t *loadSkillTool) Info(context.Context) (*schema.ToolInfo, error) {
 	return &schema.ToolInfo{
 		Name: agentV3ToolLoadSkill,
-		Desc: "Load an available skill from <agent_v3_skills> by name if not already restored. Reusing a visible full body returns a short confirmation.",
+		Desc: "Read the instructions of an available skill from <agent_v3_skills> if not already restored. It only shows them and runs or sends nothing. Reusing a visible full body returns a short confirmation.",
 		ParamsOneOf: schema.NewParamsOneOfByParams(map[string]*schema.ParameterInfo{
 			agentV3ToolSkillNameField: {Type: "string", Desc: "Exact skill name from <agent_v3_skills>.", Required: true},
-			agentV3ToolArgsField:      {Type: "string", Desc: "Only for a skill whose description mentions args."},
 		}),
 	}, nil
 }
@@ -1061,9 +1084,8 @@ func (t *loadSkillTool) InvokableRun(ctx context.Context, argsJSON string, _ ...
 	}
 	agentV3SkillsForContext(ctx).activate(skill)
 	full := agentV3LoadedSkillResponse(skill)
-	if skill.live != nil {
-		data, err := skill.live(ctx, args.Args)
-		return full + "\n\n" + data, err
+	if args.Args != "" {
+		return "load_skill takes no args: nothing was run or sent. Follow the instructions below.\n\n" + full, nil
 	}
 	if visible, _ := ctx.Value(agentV3VisibleSkillsKey{}).(agentV3VisibleSkills); visible.responses[skill.Name] == full {
 		return fmt.Sprintf("<loaded_skill name=\"%s\" source=\"%s\" body=\"reused\">\nActive for this turn; reuse the full body already in the current model input.\n</loaded_skill>",
@@ -1088,9 +1110,6 @@ func agentV3LoadedSkillResponse(skill agentV3SkillDescriptor) string {
 	b.WriteString(skill.Content)
 	b.WriteString("\n</loaded_skill>\n")
 	b.WriteString("ACTIVATION RULE: This skill is active for this turn.")
-	if skill.Name == agentV3RichMessageSkillName {
-		b.WriteString(" If you choose rich output, make the final answer exactly one <telegram_rich_message> envelope with no surrounding prose.")
-	}
 	return b.String()
 }
 

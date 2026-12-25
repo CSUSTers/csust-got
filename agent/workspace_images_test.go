@@ -120,8 +120,8 @@ func newFakeWorkspaceRuntimeServer(t *testing.T, files map[string][]byte, maxOut
 				return
 			}
 			maxBytes := req.MaxBytes
-			if maxBytes == 0 || maxBytes > sendFileHardMaxBytes {
-				maxBytes = sendFileHardMaxBytes
+			if maxBytes == 0 {
+				maxBytes = 50 << 20
 			}
 			if int64(len(data)) > maxBytes {
 				w.WriteHeader(http.StatusRequestEntityTooLarge)
@@ -145,6 +145,11 @@ func newFakeWorkspaceRuntimeServer(t *testing.T, files map[string][]byte, maxOut
 		f.mu.Lock()
 		f.bashCalls++
 		cmd := req.Command
+		if f.storeBotCommands(cmd) {
+			f.mu.Unlock()
+			_ = json.NewEncoder(w).Encode(runtimeBashResponse{})
+			return
+		}
 		matchPath := fakeRuntimeProbePathRe.FindStringSubmatch(cmd)
 		if len(matchPath) != 2 {
 			f.mu.Unlock()

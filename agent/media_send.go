@@ -12,9 +12,8 @@ import (
 	"unicode/utf8"
 
 	"csust-got/config"
+	"csust-got/util"
 
-	"github.com/cloudwego/eino/components/tool"
-	"github.com/cloudwego/eino/schema"
 	"go.uber.org/zap"
 	tb "gopkg.in/telebot.v3"
 )
@@ -23,213 +22,121 @@ const (
 	telegramSendDocumentMethod    = "sendDocument"
 	telegramSendAudioMethod       = "sendAudio"
 	telegramSendVideoMethod       = "sendVideo"
-	sendFileModeAuto              = "auto"
-	sendFileFieldSendAs           = "send_as"
-	sendFileDefaultMaxBytes       = int64(20 * 1024 * 1024)
-	sendFileHardMaxBytes          = int64(50 * 1024 * 1024)
-	sendFileDefaultMaxPerTurn     = 3
 	sendFileMaxDisplayFilenameLen = 120
 )
 
 var (
-	sendFileMaxBytesOverride   int64
-	sendFileMaxPerTurnOverride int
-
-	sendTelegramAudioExts = map[string]struct{}{
-		stageMediaMP3Ext: {},
-		stageMediaM4AExt: {},
-		stageMediaOGGExt: {},
-		".opus":          {},
-		".wav":           {},
-		".flac":          {},
-		".aac":           {},
+	telegramSendMethods = map[string]string{
+		contextMessageTypeDocument: telegramSendDocumentMethod,
+		contextMessageTypeAudio:    telegramSendAudioMethod,
+		contextMessageTypeVideo:    telegramSendVideoMethod,
 	}
 
-	sendTelegramVideoExts = map[string]struct{}{
-		stageMediaMP4Ext:  {},
-		".mov":            {},
-		stageMediaWebMExt: {},
-		".mkv":            {},
-	}
-
-	sendTelegramDocExts = map[string]struct{}{
-		".srt":            {},
-		".vtt":            {},
-		".ass":            {},
-		".txt":            {},
-		".md":             {},
-		".csv":            {},
-		".tsv":            {},
-		".json":           {},
-		".jsonl":          {},
-		".yaml":           {},
-		".yml":            {},
-		".xml":            {},
-		".log":            {},
-		".pdf":            {},
-		".zip":            {},
-		".gz":             {},
-		".tgz":            {},
-		stageMediaPNGExt:  {},
-		stageMediaJPGExt:  {},
-		".jpeg":           {},
-		stageMediaWebPExt: {},
+	// sendFileKinds has the types that can be sent. Audio and video can go as a document, too.
+	sendFileKinds = map[string]string{
+		stageMediaMP3Ext:  contextMessageTypeAudio,
+		stageMediaM4AExt:  contextMessageTypeAudio,
+		stageMediaOGGExt:  contextMessageTypeAudio,
+		".opus":           contextMessageTypeAudio,
+		".wav":            contextMessageTypeAudio,
+		".flac":           contextMessageTypeAudio,
+		".aac":            contextMessageTypeAudio,
+		stageMediaMP4Ext:  contextMessageTypeVideo,
+		".mov":            contextMessageTypeVideo,
+		stageMediaWebMExt: contextMessageTypeVideo,
+		".mkv":            contextMessageTypeVideo,
+		".srt":            contextMessageTypeDocument,
+		".vtt":            contextMessageTypeDocument,
+		".ass":            contextMessageTypeDocument,
+		".txt":            contextMessageTypeDocument,
+		".md":             contextMessageTypeDocument,
+		".csv":            contextMessageTypeDocument,
+		".tsv":            contextMessageTypeDocument,
+		".json":           contextMessageTypeDocument,
+		".jsonl":          contextMessageTypeDocument,
+		".yaml":           contextMessageTypeDocument,
+		".yml":            contextMessageTypeDocument,
+		".xml":            contextMessageTypeDocument,
+		".log":            contextMessageTypeDocument,
+		".pdf":            contextMessageTypeDocument,
+		".zip":            contextMessageTypeDocument,
+		".gz":             contextMessageTypeDocument,
+		".tgz":            contextMessageTypeDocument,
+		stageMediaPNGExt:  contextMessageTypeDocument,
+		stageMediaJPGExt:  contextMessageTypeDocument,
+		".jpeg":           contextMessageTypeDocument,
+		stageMediaWebPExt: contextMessageTypeDocument,
 	}
 )
 
 const (
-	errSendFileNoChat          safeDomainError = "current chat_id is unavailable"
-	errSendFileInvalidPath     safeDomainError = "invalid workspace file path: must be a non-hidden ASCII path under /workspace/ with an allowed extension"
-	errSendFileExtNotAllowed   safeDomainError = "file extension is not allowed for Telegram file sending"
+	errSendFileInvalidPath     safeDomainError = "invalid workspace file path: must be under /workspace/ and have only ASCII letters, digits, . _ - and no hidden parts"
+	errSendFileExtNotAllowed   safeDomainError = "files of this type cannot be sent, pack it into a .zip"
 	errSendFileInvalidFilename safeDomainError = "invalid display filename: must not contain path separators, '..', quotes, control characters, or disallowed extension"
-	errSendFileInvalidSendAs   safeDomainError = "invalid send_as: must be one of auto, document, audio, or video"
-	errSendFileSendAsMismatch  safeDomainError = "send_as mode does not match the file extension"
+	errSendFileInvalidSendAs   safeDomainError = "--as must be document, audio, or video"
+	errSendFileSendAsMismatch  safeDomainError = "--as does not match the file extension"
 	errSendFileCaptionTooLong  safeDomainError = "caption exceeds Telegram 1024-character limit"
-	errSendFileTurnLimit       safeDomainError = "per-turn file send limit exceeded"
 	errSendFileTooLarge        safeDomainError = "workspace file exceeds maximum allowed Telegram send size"
 	errSendFileEmpty           safeDomainError = "workspace file is empty"
 )
 
-type sendTelegramFileTool struct{}
-
-type sendTelegramFileArgs struct {
-	Path     string `json:"path"`
-	Filename string `json:"filename,omitempty"`
-	Caption  string `json:"caption,omitempty"`
-	SendAs   string `json:"send_as,omitempty"`
+// submittedFile is a file of /workspace that goes to the chat with the answer.
+type submittedFile struct {
+	path, name, caption, sendAs string
 }
 
-type sendTelegramFileResult struct {
-	MessageID int    `json:"message_id"`
-	Method    string `json:"method"`
-	Filename  string `json:"filename"`
-	SizeBytes int64  `json:"size_bytes"`
-	SHA256    string `json:"sha256"`
-	Path      string `json:"path"`
+// check completes the file and opens it once, so that nothing is sent if one of the files is wrong.
+func (f *submittedFile) check(ctx context.Context, tc *TurnContext) error {
+	ext, err := sendTelegramFileExt(f.path)
+	if err != nil {
+		return err
+	}
+	if f.name, err = sanitizeSendTelegramDisplayFilename(f.name, path.Base(f.path), ext); err != nil {
+		return err
+	}
+	if f.sendAs, err = resolveSendAs(f.sendAs, ext); err != nil {
+		return err
+	}
+	if utf8.RuneCountInString(f.caption) > telegramPhotoCaptionMaxRunes {
+		return errSendFileCaptionTooLong
+	}
+	stream, err := f.open(ctx, tc)
+	if err != nil {
+		return err
+	}
+	_ = stream.Body.Close()
+	return nil
 }
 
-func (t *sendTelegramFileTool) Info(_ context.Context) (*schema.ToolInfo, error) {
-	return &schema.ToolInfo{
-		Name: agentV3ToolSendTelegramFile,
-		Desc: "Safely stream and send a file from the current chat's isolated /workspace to the current Telegram chat (sendDocument, sendAudio, or sendVideo). " +
-			"Only non-hidden files under /workspace/ with allowed subtitle/document/data/archive/image/audio/video extensions " +
-			"(.srt, .vtt, .ass, .txt, .md, .csv, .tsv, .json, .jsonl, .yaml, .yml, .xml, .log, .pdf, .zip, .gz, .tgz, .png, .jpg, .jpeg, .webp, .mp3, .m4a, .ogg, .opus, .wav, .flac, .aac, .mp4, .mov, .webm, .mkv) are permitted. " +
-			"Always use this tool (never workspace:// inside rich-message) when delivering downloadable files, audio, or video, and only tell the user the file was sent after receiving a successful message_id receipt.",
-		ParamsOneOf: schema.NewParamsOneOfByParams(map[string]*schema.ParameterInfo{
-			agentV3ToolPathField: {
-				Type:     "string",
-				Desc:     "Required non-hidden ASCII file path under /workspace/ (e.g. '/workspace/subtitles.srt' or '/workspace/media_downloads/clip.mp4'). Hidden segments starting with '.' are rejected.",
-				Required: true,
-			},
-			agentV3ToolFilenameField: {
-				Type: "string",
-				Desc: "Optional display filename shown in Telegram (Unicode/Chinese supported, e.g. '密码学之危_世界周刊.srt'). Path separators and control characters are rejected.",
-			},
-			telegramFieldCaption: {
-				Type: "string",
-				Desc: "Optional Telegram caption (at most 1024 characters).",
-			},
-			sendFileFieldSendAs: {
-				Type: "string",
-				Desc: "Optional Telegram delivery mode: 'auto' (default: .mp4 -> sendVideo with supports_streaming, .mp3/.m4a -> sendAudio, others -> sendDocument, with automatic fallback to sendDocument), 'document' (always sendDocument without compression), 'audio' (sendAudio for audio files), or 'video' (sendVideo for video files).",
-			},
-		}),
-	}, nil
+func (f *submittedFile) open(ctx context.Context, tc *TurnContext) (workspaceFileStream, error) {
+	maxBytes := config.BotConfig.AgentV3.RuntimeMaxSendFileBytes()
+	stream, err := openWorkspaceFileStreamFromRuntime(ctx, tc, f.path, maxBytes)
+	switch {
+	case errors.Is(err, errWorkspaceImageInvalidPath):
+		err = errSendFileInvalidPath
+	case errors.Is(err, errWorkspaceImageEmpty):
+		err = errSendFileEmpty
+	case errors.Is(err, errWorkspaceImageTooLarge):
+		err = safeDetailError{cause: errSendFileTooLarge, msg: fmt.Sprintf("larger than %d MiB", maxBytes>>20)}
+	}
+	return stream, err
 }
 
-func (t *sendTelegramFileTool) InvokableRun(ctx context.Context, argsJSON string, _ ...tool.Option) (string, error) {
-	tc, err := requireAgentV3Runtime(ctx, agentV3ToolSendTelegramFile)
-	if err != nil {
-		return "", err
+func (f *submittedFile) send(ctx context.Context, tc *TurnContext) (*tb.Message, error) {
+	upload := func() (*tb.Message, error) { return f.upload(ctx, tc) }
+	message, err := telegramDeliverer{ctx: ctx}.withFloodRetry(true, upload)
+	if _, flooded := util.FloodRetryAfter(err); flooded || f.sendAs == contextMessageTypeDocument || !errors.Is(err, errTelegramMultipartAPI) {
+		return message, err
 	}
-	if tc.Bot == nil || strings.TrimSpace(tc.Bot.URL) == "" || strings.TrimSpace(tc.Bot.Token) == "" {
-		return "", fmt.Errorf("%s: %w", agentV3ToolSendTelegramFile, errTelegramBotUnavailable)
-	}
-	if tc.ChatID == 0 {
-		return "", fmt.Errorf("%s: %w", agentV3ToolSendTelegramFile, errSendFileNoChat)
-	}
-
-	var args sendTelegramFileArgs
-	if err := json.Unmarshal([]byte(argsJSON), &args); err != nil {
-		return "", fmt.Errorf("%s: invalid arguments: %w", agentV3ToolSendTelegramFile, err)
-	}
-
-	cleanPath, sourceExt, err := validateSendTelegramFilePath(args.Path)
-	if err != nil {
-		return "", fmt.Errorf("%s: %w", agentV3ToolSendTelegramFile, err)
-	}
-
-	displayFilename, err := sanitizeSendTelegramDisplayFilename(args.Filename, path.Base(cleanPath), sourceExt)
-	if err != nil {
-		return "", fmt.Errorf("%s: %w", agentV3ToolSendTelegramFile, err)
-	}
-
-	method, fieldName, canFallbackToDoc, err := resolveSendTelegramMethod(args.SendAs, sourceExt)
-	if err != nil {
-		return "", fmt.Errorf("%s: %w", agentV3ToolSendTelegramFile, err)
-	}
-
-	caption := strings.TrimSpace(args.Caption)
-	if caption != "" && utf8.RuneCountInString(caption) > telegramPhotoCaptionMaxRunes {
-		return "", fmt.Errorf("%s: %w (max=%d)", agentV3ToolSendTelegramFile, errSendFileCaptionTooLong, telegramPhotoCaptionMaxRunes)
-	}
-
-	maxPerTurn := sendFileMaxPerTurn()
-	if !tc.tryAcquireSendFileSlot(maxPerTurn) {
-		return "", fmt.Errorf("%s: %w (max=%d)", agentV3ToolSendTelegramFile, errSendFileTurnLimit, maxPerTurn)
-	}
-	sentOK := false
-	defer func() {
-		if !sentOK {
-			tc.releaseSendFileSlot()
-		}
-	}()
-
-	maxBytes := sendFileMaxBytes()
-	usedMethod := method
-	msg, streamRes, sendErr := sendTelegramWorkspaceFileAttempt(ctx, tc, cleanPath, displayFilename, caption, method, fieldName, maxBytes)
-	if sendErr != nil && canFallbackToDoc && shouldFallbackSendFileToDocument(sendErr) {
-		zap.L().Warn("agentv3: media send failed, reopening stream and falling back to sendDocument",
-			zap.String("method", method),
-			zap.String("path", cleanPath),
-			zap.Error(sendErr),
-		)
-		usedMethod = telegramSendDocumentMethod
-		msg, streamRes, sendErr = sendTelegramWorkspaceFileAttempt(ctx, tc, cleanPath, displayFilename, caption, telegramSendDocumentMethod, contextMessageTypeDocument, maxBytes)
-	}
-	if sendErr != nil {
-		return "", fmt.Errorf("%s: %w", agentV3ToolSendTelegramFile, sendErr)
-	}
-	sentOK = true
-
-	out := sendTelegramFileResult{
-		MessageID: msg.ID,
-		Method:    usedMethod,
-		Filename:  displayFilename,
-		SizeBytes: streamRes.SizeBytes,
-		SHA256:    streamRes.SHA256,
-		Path:      cleanPath,
-	}
-	encoded, err := json.Marshal(out)
-	if err != nil {
-		return "", fmt.Errorf("%s: marshal result: %w", agentV3ToolSendTelegramFile, err)
-	}
-	return string(encoded), nil
+	zap.L().Warn("agentv3: media send failed, falling back to sendDocument", zap.String("send_as", f.sendAs), zap.String("path", f.path), zap.Error(err))
+	f.sendAs = contextMessageTypeDocument
+	return telegramDeliverer{ctx: ctx}.withFloodRetry(true, upload)
 }
 
-func sendTelegramWorkspaceFileAttempt(
-	ctx context.Context,
-	tc *TurnContext,
-	cleanPath string,
-	displayFilename string,
-	caption string,
-	method string,
-	fieldName string,
-	maxBytes int64,
-) (*tb.Message, telegramMultipartStreamResult, error) {
-	stream, err := openWorkspaceFileStreamFromRuntime(ctx, tc, cleanPath, maxBytes)
+func (f *submittedFile) upload(ctx context.Context, tc *TurnContext) (*tb.Message, error) {
+	stream, err := f.open(ctx, tc)
 	if err != nil {
-		return nil, telegramMultipartStreamResult{}, mapSendFileReadError(err, maxBytes)
+		return nil, err
 	}
 	defer func() { _ = stream.Body.Close() }()
 
@@ -239,44 +146,33 @@ func sendTelegramWorkspaceFileAttempt(
 	if topic := telegramTopicID(tc.Message); topic != 0 {
 		fields[telegramFieldMessageThreadID] = strconv.Itoa(topic)
 	}
-	if tc.Message != nil && tc.Message.ID > 0 {
+	if tc.Message.ID > 0 {
 		replyJSON, marshalErr := json.Marshal(telegramReplyParameters{
 			MessageID:                tc.Message.ID,
 			AllowSendingWithoutReply: true,
 		})
 		if marshalErr != nil {
-			return nil, telegramMultipartStreamResult{}, marshalErr
+			return nil, marshalErr
 		}
 		fields[telegramFieldReplyParameters] = string(replyJSON)
 	}
-	if caption != "" {
-		fields[telegramFieldCaption] = caption
+	if f.caption != "" {
+		fields[telegramFieldCaption] = f.caption
 	}
-	if method == telegramSendVideoMethod {
+	if f.sendAs == contextMessageTypeVideo {
 		fields[telegramFieldSupportsStreaming] = telegramBoolTrue
 	}
 
-	res, err := sendTelegramMultipartStreamHTTP(ctx, tc.Bot, method, fields, telegramMultipartStreamFile{
-		FieldName: fieldName,
-		FileName:  displayFilename,
+	body, err := sendTelegramMultipartStreamHTTP(ctx, tc.Bot, telegramSendMethods[f.sendAs], fields, telegramMultipartStreamFile{
+		FieldName: f.sendAs,
+		FileName:  f.name,
 		Reader:    stream.Body,
-		MaxBytes:  maxBytes,
+		MaxBytes:  config.BotConfig.AgentV3.RuntimeMaxSendFileBytes(),
 	})
 	if err != nil {
-		if errors.Is(err, errSendFileTooLarge) || errors.Is(err, errSendFileEmpty) {
-			return nil, telegramMultipartStreamResult{}, err
-		}
-		return nil, telegramMultipartStreamResult{}, safeTelegramMediaError(err, tc.Bot)
+		return nil, err
 	}
-
-	msg, err := unwrapTelegramResult(res.Body)
-	if err != nil || msg == nil || msg.ID <= 0 {
-		if err == nil {
-			err = errTelegramRichMissingResult
-		}
-		return nil, telegramMultipartStreamResult{}, err
-	}
-	return msg, res, nil
+	return unwrapTelegramResult(body)
 }
 
 // telegramTopicID returns the forum topic of the message or 0. Replies in ordinary groups carry a thread ID, too,
@@ -288,146 +184,55 @@ func telegramTopicID(message *tb.Message) int {
 	return message.ThreadID
 }
 
-func resolveSendTelegramMethod(sendAs, ext string) (string, string, bool, error) {
-	mode := strings.ToLower(strings.TrimSpace(sendAs))
-	if mode == "" {
-		mode = sendFileModeAuto
+// resolveSendAs returns how a file is sent: as document, audio or video.
+func resolveSendAs(sendAs, ext string) (string, error) {
+	kind := sendFileKinds[ext]
+	switch sendAs = strings.ToLower(sendAs); sendAs {
+	case kind, contextMessageTypeDocument:
+		return sendAs, nil
+	case "":
+		if ext == stageMediaMP4Ext || ext == stageMediaMP3Ext || ext == stageMediaM4AExt {
+			return kind, nil
+		}
+		return contextMessageTypeDocument, nil
+	case contextMessageTypeAudio, contextMessageTypeVideo:
+		return "", errSendFileSendAsMismatch
 	}
-	switch mode {
-	case contextMessageTypeDocument:
-		return telegramSendDocumentMethod, contextMessageTypeDocument, false, nil
-	case contextMessageTypeVideo:
-		if _, ok := sendTelegramVideoExts[ext]; !ok {
-			return "", "", false, errSendFileSendAsMismatch
-		}
-		return telegramSendVideoMethod, contextMessageTypeVideo, true, nil
-	case contextMessageTypeAudio:
-		if _, ok := sendTelegramAudioExts[ext]; !ok {
-			return "", "", false, errSendFileSendAsMismatch
-		}
-		return telegramSendAudioMethod, contextMessageTypeAudio, true, nil
-	case sendFileModeAuto:
-		switch ext {
-		case stageMediaMP4Ext:
-			return telegramSendVideoMethod, contextMessageTypeVideo, true, nil
-		case stageMediaMP3Ext, stageMediaM4AExt:
-			return telegramSendAudioMethod, contextMessageTypeAudio, true, nil
-		default:
-			return telegramSendDocumentMethod, contextMessageTypeDocument, false, nil
-		}
-	default:
-		return "", "", false, errSendFileInvalidSendAs
-	}
+	return "", errSendFileInvalidSendAs
 }
 
-func shouldFallbackSendFileToDocument(err error) bool {
-	if err == nil {
-		return false
+// sendTelegramFileExt checks the path of a file and returns its extension.
+func sendTelegramFileExt(file string) (string, error) {
+	if _, err := normalizeWorkspacePath(file, false); err != nil {
+		return "", errSendFileInvalidPath
 	}
-	for _, nonFallback := range []error{
-		context.Canceled,
-		context.DeadlineExceeded,
-		errSendFileTooLarge,
-		errSendFileEmpty,
-		errSendFileInvalidPath,
-		errRuntimeClientUnspecified,
-		errRuntimeReadBytesInvalidStatus,
-		errRuntimeReadBytesUpgradeRequired,
-		errStageMediaRuntimeFailed,
-		errWorkspaceImageReadFailed,
-		errWorkspaceImageIntegrity,
-		errWorkspaceImageTruncated,
-	} {
-		if errors.Is(err, nonFallback) {
-			return false
-		}
+	ext := strings.ToLower(path.Ext(file))
+	if sendFileKinds[ext] == "" {
+		return "", errSendFileExtNotAllowed
 	}
-	return true
+	return ext, nil
 }
 
-func isAllowedSendTelegramFileExt(ext string) bool {
-	if _, ok := sendTelegramDocExts[ext]; ok {
-		return true
-	}
-	if _, ok := sendTelegramAudioExts[ext]; ok {
-		return true
-	}
-	_, ok := sendTelegramVideoExts[ext]
-	return ok
-}
-
-func validateSendTelegramFilePath(raw string) (string, string, error) {
-	clean, err := normalizeWorkspacePath(raw, false)
-	if err != nil {
-		return "", "", errSendFileInvalidPath
-	}
-	ext := strings.ToLower(path.Ext(clean))
-	if !isAllowedSendTelegramFileExt(ext) {
-		return "", "", errSendFileExtNotAllowed
-	}
-	return clean, ext, nil
-}
-
-func sanitizeSendTelegramDisplayFilename(raw, fallbackName, sourceExt string) (string, error) {
-	if raw == "" {
+func sanitizeSendTelegramDisplayFilename(name, fallbackName, sourceExt string) (string, error) {
+	if name == "" {
 		return fallbackName, nil
 	}
-	if !utf8.ValidString(raw) {
-		return "", errSendFileInvalidFilename
-	}
-	for _, r := range raw {
+	for _, r := range name {
 		if unicode.IsControl(r) || r == '/' || r == '\\' || r == '"' {
 			return "", errSendFileInvalidFilename
 		}
 	}
-	trimmed := strings.TrimSpace(raw)
-	if trimmed == "" {
-		return fallbackName, nil
-	}
-	if strings.Contains(trimmed, "..") || strings.HasPrefix(trimmed, ".") || strings.HasSuffix(trimmed, ".") {
+	if strings.Contains(name, "..") || strings.HasPrefix(name, ".") || strings.HasSuffix(name, ".") {
 		return "", errSendFileInvalidFilename
 	}
-	ext := strings.ToLower(path.Ext(trimmed))
+	ext := strings.ToLower(path.Ext(name))
 	if ext == "" {
-		trimmed += sourceExt
-	} else if !isAllowedSendTelegramFileExt(ext) {
+		name += sourceExt
+	} else if sendFileKinds[ext] == "" {
 		return "", errSendFileInvalidFilename
 	}
-	if utf8.RuneCountInString(trimmed) > sendFileMaxDisplayFilenameLen {
+	if utf8.RuneCountInString(name) > sendFileMaxDisplayFilenameLen {
 		return "", errSendFileInvalidFilename
 	}
-	return trimmed, nil
-}
-
-func mapSendFileReadError(err error, maxBytes int64) error {
-	switch {
-	case errors.Is(err, errWorkspaceImageInvalidPath):
-		return errSendFileInvalidPath
-	case errors.Is(err, errWorkspaceImageEmpty):
-		return errSendFileEmpty
-	case errors.Is(err, errWorkspaceImageTooLarge):
-		return fmt.Errorf("%w (max=%d)", errSendFileTooLarge, maxBytes)
-	default:
-		return err
-	}
-}
-
-func sendFileMaxBytes() int64 {
-	if sendFileMaxBytesOverride > 0 {
-		return min(sendFileMaxBytesOverride, sendFileHardMaxBytes)
-	}
-	if config.BotConfig != nil && config.BotConfig.AgentV3 != nil {
-		return config.BotConfig.AgentV3.RuntimeMaxSendFileBytes()
-	}
-	return sendFileDefaultMaxBytes
-}
-
-func sendFileMaxPerTurn() int {
-	if sendFileMaxPerTurnOverride > 0 {
-		return sendFileMaxPerTurnOverride
-	}
-	if config.BotConfig != nil && config.BotConfig.AgentV3 != nil {
-		return config.BotConfig.AgentV3.RuntimeMaxSendFilesPerTurn()
-	}
-	return sendFileDefaultMaxPerTurn
+	return name, nil
 }

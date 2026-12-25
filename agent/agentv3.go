@@ -252,7 +252,7 @@ func Chat(tbCtx tb.Context, agentConfig *config.AgentConfig, trigger *config.Age
 		}
 	}
 	// Execute agent
-	if agentConfig.Format.StreamOutput {
+	if agentConfig.Format.StreamOutput && !compiled.Agent.submits {
 		return handleStreaming(ctx, tbCtx, compiled, messages, agentConfig)
 	}
 	return handleNonStreaming(ctx, tbCtx, compiled, messages, agentConfig)
@@ -291,7 +291,7 @@ func handleStreaming(
 	}
 	defer reader.Close()
 
-	delivery, streamErr := streamToTelegramWithDelivery(ctx, tbCtx, reader, &chatCfg.Format, tc.GetProgressMsg(), chatCfg.IsAgentV3RichEnabled())
+	delivery, streamErr := streamToTelegramWithDelivery(ctx, tbCtx, reader, &chatCfg.Format, tc.GetProgressMsg())
 	response, sentMsg := delivery.response, delivery.sent
 	if streamErr != nil {
 		if rejectAgentV3SessionContext(tc, streamErr) {
@@ -339,24 +339,26 @@ func handleNonStreaming(
 		zap.L().Error("agentv3: agent generate failed", zap.Error(err))
 		return sendAgentErrorMessage(tbCtx, tc, chatCfg, err)
 	}
-	response := result.Content
-	reasoning := result.ReasoningContent
-
-	delivery, sendErr := nonStreamResponseWithDelivery(ctx, tbCtx.Bot(), tbCtx, response, reasoning, &chatCfg.Format, tc.GetProgressMsg(), chatCfg.IsAgentV3RichEnabled(), tc.richMessageSkillLoadedForFinal())
-	sent, visibleResponse := delivery.sent, delivery.response
-	if sendErr != nil {
-		if tc != nil && tc.V3 != nil && tc.V3.Trace != nil {
-			tc.V3.Trace.SetError(sendErr)
+	if !tc.submitted {
+		parts := splitOutputWithReason(result.Content, result.ReasoningContent, &chatCfg.Format)
+		sent, sendErr := sendTelegramAnswer(ctx, tbCtx.Bot(), tbCtx.Message(), parts, &chatCfg.Format)
+		if sendErr != nil {
+			if tc.V3 != nil && tc.V3.Trace != nil {
+				tc.V3.Trace.SetError(sendErr)
+			}
+			zap.L().Error("agentv3: failed to send response", zap.Error(sendErr))
+			return sendAgentErrorMessage(tbCtx, tc, chatCfg, sendErr)
 		}
-		zap.L().Error("agentv3: failed to send response", zap.Error(sendErr))
-		return sendErr
+		tc.answer.add(sent)
 	}
 
-	visibleResponse = commitAgentV3Delivery(tc, delivery, visibleResponse)
-	if sent != nil {
-		saveAgentV3Delivery(ctx, tbCtx, tc, delivery.deliveredAll, sent, visibleResponse)
+	visible := commitAgentV3Delivery(tc, tc.answer, tc.answer.response)
+	if tc.answer.sent != nil {
+		saveAgentV3Delivery(ctx, tbCtx, tc, tc.answer.deliveredAll, tc.answer.sent, visible)
 	}
-
+	if status := tc.GetProgressMsg(); status != nil {
+		util.DeleteMessage(status)
+	}
 	return nil
 }
 
