@@ -814,8 +814,11 @@ func getFileCacheKeys(set *tb.StickerSet, opt *stickerOpts) ([]string, error) {
 		o.Vf = ""
 	}
 
-	keys := make([]string, 0, 2)
-	keys = append(keys, setName)
+	keys := []string{setName}
+	if hasVideo {
+		// Legacy keys could identify a different video format, even for a default request.
+		keys = append(keys, "v2")
+	}
 
 	hash := xxhash.New()
 	optStr, err := json.MarshalIndent(o, "", "")

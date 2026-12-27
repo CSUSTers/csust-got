@@ -1,13 +1,20 @@
 package base
 
 import (
+	"encoding/json"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
 	"path/filepath"
 	"slices"
 	"testing"
+	"time"
 
 	"csust-got/config"
 	"csust-got/log"
+	"csust-got/orm"
 
+	"github.com/alicebob/miniredis/v2"
 	"github.com/stretchr/testify/require"
 	tb "gopkg.in/telebot.v4"
 )
@@ -178,6 +185,55 @@ func TestGetFileCacheKeysVideoAndMixedPacks(t *testing.T) {
 	require.NotEqual(t, kMixFmtGif, kMixFmtPng)
 	require.NotEqual(t, kMixFmtGif, kMixFmtEmpty)
 	require.NotEqual(t, kMixFmtPng, kMixFmtEmpty)
+	staticSet := &tb.StickerSet{Name: mixedSet.Name, Stickers: []tb.Sticker{{}}}
+	legacyDefault, err := getFileCacheKeys(staticSet, &stickerOpts{Pack: true})
+	require.NoError(t, err)
+	require.NotEqual(t, legacyDefault, kMixFmtEmpty)
+}
+
+func TestStickerPackIgnoresLegacyVideoCache(t *testing.T) {
+	redis := miniredis.RunT(t)
+	old := config.BotConfig
+	config.BotConfig = config.NewBotConfig()
+	config.BotConfig.RedisConfig.RedisAddr = redis.Addr()
+	orm.InitRedis()
+	t.Cleanup(func() {
+		_ = orm.Close()
+		config.BotConfig = old
+	})
+
+	// The legacy key used only the static format, even for a video converted to MP4.
+	set := &tb.StickerSet{Name: "vidpack", Stickers: []tb.Sticker{{}}}
+	legacy, err := getFileCacheKeys(set, &stickerOpts{Pack: true, Format: "gif", Vf: "mp4"})
+	require.NoError(t, err)
+	require.NoError(t, orm.SetFileCache(legacy, &orm.FileCache{FileId: "old-mp4"}, time.Hour))
+	set.Stickers[0].Video = true
+	opts := &stickerOpts{Pack: true, Vf: "gif"}
+	keys, err := getFileCacheKeys(set, opts)
+	require.NoError(t, err)
+	cached, err := orm.GetFileCache(keys)
+	require.NoError(t, err)
+	require.Nil(t, cached)
+	require.NoError(t, orm.SetFileCache(keys, &orm.FileCache{FileId: "new-gif"}, time.Hour))
+
+	var sent struct{ Document string }
+	mux := http.NewServeMux()
+	mux.HandleFunc("/botfixture/getStickerSet", func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = fmt.Fprint(w, `{"ok":true,"result":{"name":"vidpack","stickers":[{"is_video":true}]}}`)
+	})
+	mux.HandleFunc("/botfixture/sendDocument", func(w http.ResponseWriter, r *http.Request) {
+		if err := json.NewDecoder(r.Body).Decode(&sent); err != nil {
+			t.Error(err)
+		}
+		_, _ = fmt.Fprint(w, `{"ok":true,"result":{"message_id":2}}`)
+	})
+	server := httptest.NewServer(mux)
+	t.Cleanup(server.Close)
+	bot, err := tb.NewBot(tb.Settings{Offline: true, Token: "fixture", URL: server.URL})
+	require.NoError(t, err)
+	ctx := bot.NewContext(tb.Update{Message: &tb.Message{ID: 1, Chat: &tb.Chat{ID: 42}}})
+	require.NoError(t, sendStickerPack(ctx, &tb.Sticker{SetName: set.Name}, opts))
+	require.Equal(t, "new-gif", sent.Document)
 }
 
 func TestGetVoiceFilterPercentInjectionAndQuotes(t *testing.T) {
