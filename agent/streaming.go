@@ -16,7 +16,7 @@ import (
 	"github.com/cloudwego/eino/schema"
 	"github.com/samber/lo"
 	"go.uber.org/zap"
-	tb "gopkg.in/telebot.v3"
+	tb "gopkg.in/telebot.v4"
 )
 
 type telegramResponseResult struct {
@@ -188,10 +188,11 @@ func (sp *streamProcessor) process(existingMsg *tb.Message) (string, string, *tb
 	} else {
 		// Send new placeholder message
 		parseMode := GetParseMode(sp.format)
-		sent, err := util.SendMessageWithError(
+		sent, err := util.SendReplyWithError(
 			sp.tbCtx.Chat(),
 			"...",
-			&tb.SendOptions{ParseMode: parseMode, ReplyTo: sp.tbCtx.Message()},
+			sp.tbCtx.Message(),
+			&tb.SendOptions{ParseMode: parseMode},
 		)
 		if err != nil {
 			return "", "", nil, err
@@ -200,7 +201,8 @@ func (sp *streamProcessor) process(existingMsg *tb.Message) (string, string, *tb
 		if sp.tc != nil {
 			sp.tc.SetProgressMsg(sent)
 		}
-		RecordProcessMessage(sp.tbCtx.Bot(), sent, sp.tbCtx.Message())
+		bot, _ := sp.tbCtx.Bot().(*tb.Bot)
+		RecordProcessMessage(bot, sent, sp.tbCtx.Message())
 	}
 	// Start periodic update ticker
 	ticker := time.NewTicker(sp.editInterval)
@@ -565,7 +567,11 @@ func (d telegramDeliverer) sendChunk(replyTo *tb.Message, chunk telegramChunk, w
 		return nil, errTelegramDeliveryNoChat
 	}
 	opts := func(mode tb.ParseMode) *tb.SendOptions {
-		return &tb.SendOptions{ParseMode: mode, ReplyTo: replyTo, AllowWithoutReply: replyTo != nil, ThreadID: d.topic}
+		o := &tb.SendOptions{ParseMode: mode, ThreadID: d.topic}
+		if replyTo != nil && replyTo.ID != 0 {
+			o.ReplyParams = &tb.ReplyParams{MessageID: replyTo.ID, AllowWithoutReply: true}
+		}
+		return o
 	}
 	sent, err := d.withFloodRetry(waitOnFlood, func() (*tb.Message, error) {
 		return d.sender.Send(d.chat, chunk.formatted, opts(GetParseMode(d.format)))
@@ -624,7 +630,11 @@ func (d telegramDeliverer) notifyPartialDelivery(last *tb.Message, failed, total
 	if d.chat == nil {
 		return
 	}
-	if _, err := d.sender.Send(d.chat, telegramPartialDeliveryNotice, &tb.SendOptions{ReplyTo: last, AllowWithoutReply: true}); err != nil {
+	opts := &tb.SendOptions{ThreadID: d.topic}
+	if last != nil && last.ID != 0 {
+		opts.ReplyParams = &tb.ReplyParams{MessageID: last.ID, AllowWithoutReply: true}
+	}
+	if _, err := d.sender.Send(d.chat, telegramPartialDeliveryNotice, opts); err != nil {
 		zap.L().Debug("agentv3: failed to send partial delivery notice", zap.Error(err))
 	}
 }

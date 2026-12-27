@@ -11,7 +11,7 @@ import (
 
 	"github.com/alicebob/miniredis/v2"
 	"github.com/stretchr/testify/require"
-	. "gopkg.in/telebot.v3"
+	. "gopkg.in/telebot.v4"
 )
 
 type editedTestContext struct {

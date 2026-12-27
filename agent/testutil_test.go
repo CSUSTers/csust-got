@@ -6,7 +6,7 @@ import (
 	"csust-got/config"
 
 	"github.com/cloudwego/eino/schema"
-	tb "gopkg.in/telebot.v3"
+	tb "gopkg.in/telebot.v4"
 )
 
 func withBotConfig(t testing.TB, cfg *config.Config) *config.Config {

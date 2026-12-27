@@ -1,15 +1,22 @@
 package base
 
 import (
+	"encoding/json"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
 	"path/filepath"
 	"slices"
 	"testing"
+	"time"
 
 	"csust-got/config"
 	"csust-got/log"
+	"csust-got/orm"
 
+	"github.com/alicebob/miniredis/v2"
 	"github.com/stretchr/testify/require"
-	tb "gopkg.in/telebot.v3"
+	tb "gopkg.in/telebot.v4"
 )
 
 func TestDecodeTextUTF16BEAndCodeBlockEscaping(t *testing.T) {
@@ -133,6 +140,100 @@ func TestStickerPathSafetyAndFFmpegSpecs(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, "0", webpArgs[0]["loop"])
 	require.NotContains(t, webpArgs[0], "plays")
+}
+
+func TestGetFileCacheKeysVideoAndMixedPacks(t *testing.T) {
+	videoSet := &tb.StickerSet{Name: "vidpack", Stickers: []tb.Sticker{{Video: true}}}
+	kGif, err := getFileCacheKeys(videoSet, &stickerOpts{Pack: true, Vf: "gif"})
+	require.NoError(t, err)
+	kGifFmt, err := getFileCacheKeys(videoSet, &stickerOpts{Pack: true, Format: "gif"})
+	require.NoError(t, err)
+	kMp4, err := getFileCacheKeys(videoSet, &stickerOpts{Pack: true, Vf: "mp4"})
+	require.NoError(t, err)
+	kWebm, err := getFileCacheKeys(videoSet, &stickerOpts{Pack: true, Vf: "webm"})
+	require.NoError(t, err)
+	require.Equal(t, kGif, kGifFmt)
+	require.NotEqual(t, kGif, kMp4)
+	require.NotEqual(t, kMp4, kWebm)
+	require.NotEqual(t, kGif, kWebm)
+
+	mixedSet := &tb.StickerSet{Name: "mixpack", Stickers: []tb.Sticker{{Video: true}, {Video: false}}}
+	kMix1, err := getFileCacheKeys(mixedSet, &stickerOpts{Pack: true, Vf: "gif", Sf: "png"})
+	require.NoError(t, err)
+	kMix2, err := getFileCacheKeys(mixedSet, &stickerOpts{Pack: true, Vf: "mp4", Sf: "png"})
+	require.NoError(t, err)
+	kMix3, err := getFileCacheKeys(mixedSet, &stickerOpts{Pack: true, Vf: "gif", Sf: "jpg"})
+	require.NoError(t, err)
+	require.NotEqual(t, kMix1, kMix2)
+	require.NotEqual(t, kMix1, kMix3)
+
+	kMixFmtGif, err := getFileCacheKeys(mixedSet, &stickerOpts{Pack: true, Format: "gif"})
+	require.NoError(t, err)
+	kMixFmtPng, err := getFileCacheKeys(mixedSet, &stickerOpts{Pack: true, Format: "png"})
+	require.NoError(t, err)
+	kMixFmtEmpty, err := getFileCacheKeys(mixedSet, &stickerOpts{Pack: true})
+	require.NoError(t, err)
+	kMixExplicitGif, err := getFileCacheKeys(mixedSet, &stickerOpts{Pack: true, Vf: "gif", Sf: "gif"})
+	require.NoError(t, err)
+	kMixExplicitPng, err := getFileCacheKeys(mixedSet, &stickerOpts{Pack: true, Vf: "png", Sf: "png"})
+	require.NoError(t, err)
+	kMixPartialOverride, err := getFileCacheKeys(mixedSet, &stickerOpts{Pack: true, Format: "png", Vf: "gif"})
+	require.NoError(t, err)
+	require.Equal(t, kMixExplicitGif, kMixFmtGif)
+	require.Equal(t, kMixExplicitPng, kMixFmtPng)
+	require.Equal(t, kMix1, kMixPartialOverride)
+	require.NotEqual(t, kMixFmtGif, kMixFmtPng)
+	require.NotEqual(t, kMixFmtGif, kMixFmtEmpty)
+	require.NotEqual(t, kMixFmtPng, kMixFmtEmpty)
+	staticSet := &tb.StickerSet{Name: mixedSet.Name, Stickers: []tb.Sticker{{}}}
+	legacyDefault, err := getFileCacheKeys(staticSet, &stickerOpts{Pack: true})
+	require.NoError(t, err)
+	require.NotEqual(t, legacyDefault, kMixFmtEmpty)
+}
+
+func TestStickerPackIgnoresLegacyVideoCache(t *testing.T) {
+	redis := miniredis.RunT(t)
+	old := config.BotConfig
+	config.BotConfig = config.NewBotConfig()
+	config.BotConfig.RedisConfig.RedisAddr = redis.Addr()
+	orm.InitRedis()
+	t.Cleanup(func() {
+		_ = orm.Close()
+		config.BotConfig = old
+	})
+
+	// The legacy key used only the static format, even for a video converted to MP4.
+	set := &tb.StickerSet{Name: "vidpack", Stickers: []tb.Sticker{{}}}
+	legacy, err := getFileCacheKeys(set, &stickerOpts{Pack: true, Format: "gif", Vf: "mp4"})
+	require.NoError(t, err)
+	require.NoError(t, orm.SetFileCache(legacy, &orm.FileCache{FileId: "old-mp4"}, time.Hour))
+	set.Stickers[0].Video = true
+	opts := &stickerOpts{Pack: true, Vf: "gif"}
+	keys, err := getFileCacheKeys(set, opts)
+	require.NoError(t, err)
+	cached, err := orm.GetFileCache(keys)
+	require.NoError(t, err)
+	require.Nil(t, cached)
+	require.NoError(t, orm.SetFileCache(keys, &orm.FileCache{FileId: "new-gif"}, time.Hour))
+
+	var sent struct{ Document string }
+	mux := http.NewServeMux()
+	mux.HandleFunc("/botfixture/getStickerSet", func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = fmt.Fprint(w, `{"ok":true,"result":{"name":"vidpack","stickers":[{"is_video":true}]}}`)
+	})
+	mux.HandleFunc("/botfixture/sendDocument", func(w http.ResponseWriter, r *http.Request) {
+		if err := json.NewDecoder(r.Body).Decode(&sent); err != nil {
+			t.Error(err)
+		}
+		_, _ = fmt.Fprint(w, `{"ok":true,"result":{"message_id":2}}`)
+	})
+	server := httptest.NewServer(mux)
+	t.Cleanup(server.Close)
+	bot, err := tb.NewBot(tb.Settings{Offline: true, Token: "fixture", URL: server.URL})
+	require.NoError(t, err)
+	ctx := bot.NewContext(tb.Update{Message: &tb.Message{ID: 1, Chat: &tb.Chat{ID: 42}}})
+	require.NoError(t, sendStickerPack(ctx, &tb.Sticker{SetName: set.Name}, opts))
+	require.Equal(t, "new-gif", sent.Document)
 }
 
 func TestGetVoiceFilterPercentInjectionAndQuotes(t *testing.T) {

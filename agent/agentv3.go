@@ -11,7 +11,7 @@ import (
 
 	"github.com/cloudwego/eino/schema"
 	"go.uber.org/zap"
-	tb "gopkg.in/telebot.v3"
+	tb "gopkg.in/telebot.v4"
 )
 
 var errNoCompiledConfig = errors.New("no compiled config found")
@@ -202,13 +202,18 @@ func Chat(tbCtx tb.Context, agentConfig *config.AgentConfig, trigger *config.Age
 	ctx, cancel := context.WithTimeout(context.Background(), agentConfig.GetTimeout())
 	defer cancel()
 
+	bot, _ := tbCtx.Bot().(*tb.Bot)
+	var botUser *tb.User
+	if bot != nil {
+		botUser = bot.Me
+	}
 	tc := &TurnContext{
-		Bot:     tbCtx.Bot(),
+		Bot:     bot,
 		Message: msg,
 		ChatID:  msg.Chat.ID,
 		Config:  agentConfig,
 		Trigger: trigger,
-		BotUser: tbCtx.Bot().Me,
+		BotUser: botUser,
 	}
 	ctx = WithTurnContext(ctx, tc)
 	setupAgentV3SessionTurn(tc)
@@ -234,20 +239,20 @@ func Chat(tbCtx tb.Context, agentConfig *config.AgentConfig, trigger *config.Age
 	)
 
 	// Send typing indicator
-	_ = tbCtx.Bot().Notify(tbCtx.Chat(), tb.Typing)
+	if api := tbCtx.Bot(); api != nil {
+		_ = api.Notify(tbCtx.Chat(), tb.Typing)
+	}
 
 	if ps := agentConfig.Format.ProgressSummary; ps != nil && ps.Enable {
 		ph := agentConfig.PlaceHolder
 		if ph == "" {
 			ph = "..."
 		}
-		placeholderMsg, phErr := util.SendMessageWithError(tbCtx.Chat(), ph, &tb.SendOptions{
-			ReplyTo: msg,
-		})
+		placeholderMsg, phErr := util.SendReplyWithError(tbCtx.Chat(), ph, msg)
 		if phErr != nil {
 			zap.L().Warn("agentv3: failed to send progress placeholder", zap.Error(phErr))
 		} else {
-			RecordProcessMessage(tbCtx.Bot(), placeholderMsg, msg)
+			RecordProcessMessage(tc.Bot, placeholderMsg, msg)
 			tc.SetProgressMsg(placeholderMsg)
 		}
 	}
@@ -265,7 +270,7 @@ func loadAgentHistory(tc *TurnContext) (*RichHistory, error) {
 	if tc.Config.UsesReplyChain() {
 		return &RichHistory{}, nil
 	}
-	return LoadHistory(agentV3RenderContext(tc), tc.Bot, tc.Message, tc.Config.MessageContext)
+	return LoadHistory(agentV3RenderContext(tc), tc.Message, tc.Config.MessageContext)
 }
 
 // handleStreaming processes the agent response with streaming output.

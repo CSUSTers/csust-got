@@ -4,7 +4,7 @@ This repo is a modern Telegram bot for CSUST built with Go 1.27+, featuring AI c
 
 ### Core Components
 - **Entry Point**: `main.go` (plus `middleware.go` and `agent_dispatch.go`) - Initializes all services, registers handlers, and configures middleware chain
-- **Bot Framework**: `gopkg.in/telebot.v3` - All commands registered via `bot.Handle()`
+- **Bot Framework**: `gopkg.in/telebot.v4` - All commands registered via `bot.Handle()`
 - **Configuration**: `config.yaml` → structs in `config/` → global `config.BotConfig`
 - **Data Layer**: `orm/` - Redis-based persistence (NOT a SQL ORM); stores chat state, user lists, caches
 - **Queue System**: `store/` - Background task processing (message deletion)
@@ -14,8 +14,8 @@ This repo is a modern Telegram bot for CSUST built with Go 1.27+, featuring AI c
 All requests flow through this ordered chain (registered in `initBot()` in `main.go`, implemented in `middleware.go`):
 ```go
 middleware.Recover() → loggerMiddleware → skipMiddleware → blockMiddleware →
-chatFlagsMiddleware → fakeBanMiddleware → rateMiddleware → noStickerMiddleware →
-shutdownMiddleware → messageStoreMiddleware → byeWorldMiddleware → mcMiddleware
+normalizeThreadMiddleware → chatFlagsMiddleware → fakeBanMiddleware → rateMiddleware →
+noStickerMiddleware → shutdownMiddleware → messageStoreMiddleware → byeWorldMiddleware → mcMiddleware
 ```
 **Key Insight**: Middleware order matters! `blockMiddleware` must run before permission checks, and `chatFlagsMiddleware` batches Redis chat/member flags before downstream middlewares.
 

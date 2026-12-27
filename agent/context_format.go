@@ -9,7 +9,7 @@ import (
 	"time"
 	"unicode"
 
-	tb "gopkg.in/telebot.v3"
+	tb "gopkg.in/telebot.v4"
 )
 
 // FormatContextMessages 将上下文消息格式化为字符串

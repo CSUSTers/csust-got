@@ -354,7 +354,7 @@ setiwant - f=<format> vf=<format> sf=<format> 设置我要Sticker
 ## 技术栈
 
 - **语言**: Go 1.27+
-- **框架**: [telebot.v3](https://github.com/tucnak/telebot)
+- **框架**: [telebot.v4](https://github.com/tucnak/telebot)
 - **数据库**: Redis
 - **AI**: OpenAI API 兼容接口
 - **容器化**: Docker & Docker Compose

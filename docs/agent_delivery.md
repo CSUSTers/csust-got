@@ -103,7 +103,7 @@ Telegram 的 Rich Markdown 与通用 Markdown 有差别，写错了大多不报�
 
 - `agent/bot_command_test.go`：shell 函数、多次调用、会被 shell 改坏或过长的提交、Runtime 不可用、旧的 `load_skill` 提交方式。
 - `agent/submit_test.go`：选项解析、正文与文件、部分失败后的补交、富文本语法检查、提醒、最后一轮、状态消息。
-- `agent/media_send_test.go`、`agent/rich_message_media_test.go`、`agent/rich_message_test.go`：文件与图片上传、请求字段、错误脱敏。
+- `agent/media_send_test.go`、`agent/rich_message_media_test.go`：文件与图片上传、请求字段、错误脱敏。
 - `agent/streaming_delivery_test.go`、`agent/format_test.go`：flood 重试、格式回退、分段、部分投递、流式去重与退避。
 - `agent/agentv3_cron_rich_test.go`：定时任务的富文本报告与续发。
 - `util/utils_test.go`：`TestUTF16Len`、`TestFloodRetryAfterIgnoresOtherErrors`。

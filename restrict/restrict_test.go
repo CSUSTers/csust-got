@@ -9,7 +9,7 @@ import (
 
 	"github.com/stretchr/testify/require"
 	"golang.org/x/time/rate"
-	. "gopkg.in/telebot.v3"
+	. "gopkg.in/telebot.v4"
 )
 
 func TestBanAndGetMessageNilReplyDoesNotPanic(t *testing.T) {

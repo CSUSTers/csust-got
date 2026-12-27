@@ -4,7 +4,7 @@ import (
 	"csust-got/config"
 
 	"go.uber.org/zap"
-	tb "gopkg.in/telebot.v3"
+	tb "gopkg.in/telebot.v4"
 )
 
 const filterTypeWhitelist = "whitelist"

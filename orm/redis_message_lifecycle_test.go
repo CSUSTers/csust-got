@@ -8,7 +8,7 @@ import (
 
 	"github.com/alicebob/miniredis/v2/server"
 	"github.com/stretchr/testify/require"
-	tb "gopkg.in/telebot.v3"
+	tb "gopkg.in/telebot.v4"
 )
 
 func lifecycleTestMessage(id int) *tb.Message {

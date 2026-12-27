@@ -10,7 +10,7 @@ import (
 	"github.com/cloudwego/eino/schema"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
-	tb "gopkg.in/telebot.v3"
+	tb "gopkg.in/telebot.v4"
 )
 
 func TestGetMessageTextWithEntities(t *testing.T) {
@@ -131,7 +131,7 @@ func TestGetReplyChainIncludesMessageTypeAndMediaMetadata(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			messages, _, err := loadReplyChain(t.Context(), nil, tt.message, 3)
+			messages, _, err := loadReplyChain(t.Context(), tt.message, 3)
 			require.NoError(t, err)
 			output := FormatContextMessagesWithXml(messages)
 			for _, expected := range tt.contains {

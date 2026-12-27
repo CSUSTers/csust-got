@@ -9,7 +9,7 @@ import (
 	"csust-got/config"
 	"csust-got/orm"
 
-	tb "gopkg.in/telebot.v3"
+	tb "gopkg.in/telebot.v4"
 )
 
 const (

@@ -376,7 +376,7 @@ setiwant - f=<format> vf=<format> sf=<format> Set sticker format
 ## Tech Stack
 
 - **Language**: Go 1.27+
-- **Framework**: [telebot.v3](https://github.com/tucnak/telebot)
+- **Framework**: [telebot.v4](https://github.com/tucnak/telebot)
 - **Database**: Redis
 - **AI**: OpenAI API Compatible Interface
 - **Containerization**: Docker & Docker Compose

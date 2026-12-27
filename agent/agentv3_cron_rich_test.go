@@ -17,6 +17,7 @@ import (
 	"github.com/cloudwego/eino/components/tool"
 	"github.com/cloudwego/eino/schema"
 	"github.com/stretchr/testify/require"
+	tb "gopkg.in/telebot.v4"
 )
 
 // submittingRunner lets the runner of the scheduled tasks hand in its answers with the command bot submit.
@@ -101,14 +102,17 @@ func TestCronRichAnswerIsReportedAndResumed(t *testing.T) {
 	require.Equal(t, cronReportMetadata(task), (*requests)[0].payload["text"])
 	require.NotContains(t, (*requests)[0].payload["text"], markdown)
 	require.NotContains(t, (*requests)[1].payload, "text")
-	require.Equal(t, markdown, (*requests)[1].payload["rich_message"].(map[string]any)["markdown"])
+	var sentRich tb.InputRichMessage
+	require.NoError(t, json.Unmarshal([]byte((*requests)[1].payload["rich_message"].(string)), &sentRich))
+	require.Equal(t, markdown, sentRich.Markdown)
 	for _, req := range *requests {
 		require.Equal(t, "-100", fmt.Sprint(req.payload["chat_id"]))
+		require.Equal(t, "77", req.payload["message_thread_id"])
 	}
-	require.Equal(t, "77", (*requests)[0].payload["message_thread_id"])
-	require.Equal(t, float64(77), (*requests)[1].payload["message_thread_id"])
-	require.Equal(t, float64(50), (*requests)[1].payload["reply_parameters"].(map[string]any)["message_id"])
-	require.Equal(t, true, (*requests)[1].payload["reply_parameters"].(map[string]any)["allow_sending_without_reply"])
+	var replyParams tb.ReplyParams
+	require.NoError(t, json.Unmarshal([]byte((*requests)[1].payload["reply_parameters"].(string)), &replyParams))
+	require.Equal(t, 50, replyParams.MessageID)
+	require.True(t, replyParams.AllowWithoutReply)
 	// Exhaust automatic attempts; explicit report_only retry must retain the cursor.
 	for range 2 {
 		f.now = task.Report.NextAttemptAt
@@ -134,7 +138,9 @@ func TestCronRichAnswerIsReportedAndResumed(t *testing.T) {
 	require.Len(t, model.capturedInputs(), 2, "report-only retry must not invoke the model")
 	for _, req := range (*requests)[1:] {
 		require.True(t, strings.HasSuffix(req.method, "/sendRichMessage"))
-		require.Equal(t, markdown, req.payload["rich_message"].(map[string]any)["markdown"])
+		var sentRich tb.InputRichMessage
+		require.NoError(t, json.Unmarshal([]byte(req.payload["rich_message"].(string)), &sentRich))
+		require.Equal(t, markdown, sentRich.Markdown)
 	}
 }
 

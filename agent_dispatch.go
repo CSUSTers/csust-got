@@ -10,7 +10,7 @@ import (
 	"strings"
 
 	"go.uber.org/zap"
-	. "gopkg.in/telebot.v3"
+	. "gopkg.in/telebot.v4"
 )
 
 var (
@@ -49,8 +49,11 @@ func dispatchCaptionCommand(ctx Context) (bool, error) {
 		return false, nil
 	}
 	cmdName, botName := match[1], match[2]
-	if botName != "" && (ctx.Bot() == nil || ctx.Bot().Me == nil || !strings.EqualFold(ctx.Bot().Me.Username, botName)) {
-		return true, nil
+	if botName != "" {
+		bot, _ := ctx.Bot().(*Bot)
+		if bot == nil || bot.Me == nil || !strings.EqualFold(bot.Me.Username, botName) {
+			return true, nil
+		}
 	}
 	if config.BotConfig == nil || config.BotConfig.Agents == nil {
 		return true, nil
@@ -99,13 +102,16 @@ func customHandler(ctx Context) error {
 
 	if text != "" && ctx.Message().ReplyTo != nil && config.BotConfig != nil && config.BotConfig.Agents != nil {
 		reply := ctx.Message().ReplyTo
-		if reply.Sender != nil && ctx.Bot() != nil && ctx.Bot().Me != nil && reply.Sender.Username == ctx.Bot().Me.Username {
-			for _, agentConfig := range *config.BotConfig.Agents {
-				if agentConfig == nil {
-					continue
-				}
-				if trigger, ok := agentConfig.TriggerOnReply(); ok {
-					return handleAgentConfig(ctx, agentConfig, agentInvocationTrigger(trigger, true))
+		if reply.Sender != nil {
+			bot, _ := ctx.Bot().(*Bot)
+			if bot != nil && bot.Me != nil && reply.Sender.Username == bot.Me.Username {
+				for _, agentConfig := range *config.BotConfig.Agents {
+					if agentConfig == nil {
+						continue
+					}
+					if trigger, ok := agentConfig.TriggerOnReply(); ok {
+						return handleAgentConfig(ctx, agentConfig, agentInvocationTrigger(trigger, true))
+					}
 				}
 			}
 		}

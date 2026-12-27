@@ -4,7 +4,7 @@ import (
 	"unicode/utf16"
 	"unicode/utf8"
 
-	tb "gopkg.in/telebot.v3"
+	tb "gopkg.in/telebot.v4"
 )
 
 const replySessionDefaultTextBudget = 6000 * 4
@@ -235,7 +235,7 @@ func replySessionEntityIsAtomic(entity tb.MessageEntity) bool {
 		tb.EntityTMention, tb.EntityHashtag, tb.EntityCashtag, tb.EntityCommand, tb.EntityCustomEmoji:
 		return true
 	default:
-		return entity.CustomEmoji != ""
+		return entity.CustomEmojiID != ""
 	}
 }
 

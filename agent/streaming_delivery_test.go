@@ -18,7 +18,7 @@ import (
 
 	"github.com/cloudwego/eino/schema"
 	"github.com/stretchr/testify/require"
-	tb "gopkg.in/telebot.v3"
+	tb "gopkg.in/telebot.v4"
 )
 
 type deliveryTelegramCall struct {
@@ -170,11 +170,13 @@ func deliveryMessageID(call deliveryTelegramCall) int {
 }
 
 func deliveryReplyTo(call deliveryTelegramCall) int {
-	var id int
-	if value, ok := call.payload["reply_to_message_id"]; ok {
-		_, _ = fmt.Sscan(fmt.Sprint(value), &id)
+	if raw, ok := call.payload["reply_parameters"].(string); ok {
+		var params tb.ReplyParams
+		if json.Unmarshal([]byte(raw), &params) == nil {
+			return params.MessageID
+		}
 	}
-	return id
+	return 0
 }
 
 func newDeliveryStreamProcessor(t *testing.T, d *deliveryTelegram, format *config.AgentOutputConfig) *streamProcessor {

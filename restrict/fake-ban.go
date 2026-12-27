@@ -10,7 +10,7 @@ import (
 	"csust-got/orm"
 	"csust-got/util"
 
-	. "gopkg.in/telebot.v3"
+	. "gopkg.in/telebot.v4"
 )
 
 // FakeBan fake ban someone.

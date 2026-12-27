@@ -28,7 +28,7 @@ import (
 	"github.com/meilisearch/meilisearch-go"
 	"github.com/samber/lo"
 	"go.uber.org/zap"
-	tb "gopkg.in/telebot.v3"
+	tb "gopkg.in/telebot.v4"
 )
 
 // GetVoiceQuery is query of get voice

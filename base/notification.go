@@ -4,7 +4,7 @@ import (
 	"csust-got/config"
 	"csust-got/util"
 
-	. "gopkg.in/telebot.v3"
+	. "gopkg.in/telebot.v4"
 )
 
 // WelcomeNewMember is handle for welcome new member.

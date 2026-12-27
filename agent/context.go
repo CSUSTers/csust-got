@@ -8,7 +8,7 @@ import (
 	"strings"
 
 	"go.uber.org/zap"
-	tb "gopkg.in/telebot.v3"
+	tb "gopkg.in/telebot.v4"
 )
 
 const (
@@ -124,12 +124,12 @@ func contextMessageFromTelegram(msg *tb.Message) *ContextMessage {
 
 // GetMessageContext 获取消息的上下文
 // 返回的消息数组按照时间顺序排列，最早的消息在前，最新的消息在后
-func GetMessageContext(bot *tb.Bot, msg *tb.Message, maxContext int) ([]*ContextMessage, error) {
-	messages, _, err := loadMessageContext(context.Background(), bot, msg, maxContext)
+func GetMessageContext(msg *tb.Message, maxContext int) ([]*ContextMessage, error) {
+	messages, _, err := loadMessageContext(context.Background(), msg, maxContext)
 	return messages, err
 }
 
-func loadMessageContext(ctx context.Context, bot *tb.Bot, msg *tb.Message, maxContext int) ([]*ContextMessage, []*tb.Message, error) {
+func loadMessageContext(ctx context.Context, msg *tb.Message, maxContext int) ([]*ContextMessage, []*tb.Message, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, nil, err
 	}
@@ -141,7 +141,7 @@ func loadMessageContext(ctx context.Context, bot *tb.Bot, msg *tb.Message, maxCo
 	// 如果存在回复链，收集回复链上的消息
 	if msg.ReplyTo != nil {
 		parent, _ := replySessionEmbeddedParent(msg.ReplyTo, msg.Chat)
-		replyChain, replyFull, err := loadReplyChain(ctx, bot, parent, maxContext+1)
+		replyChain, replyFull, err := loadReplyChain(ctx, parent, maxContext+1)
 		if err != nil {
 			log.Error("[MessageContext] Failed to get reply chain", zap.Error(err))
 		} else {
@@ -176,7 +176,7 @@ func loadMessageContext(ctx context.Context, bot *tb.Bot, msg *tb.Message, maxCo
 }
 
 // loadReplyChain 获取回复链上的所有消息，按照时间顺序排列（最早的消息在前）
-func loadReplyChain(ctx context.Context, bot *tb.Bot, msg *tb.Message, maxContext int) ([]*ContextMessage, []*tb.Message, error) {
+func loadReplyChain(ctx context.Context, msg *tb.Message, maxContext int) ([]*ContextMessage, []*tb.Message, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, nil, err
 	}

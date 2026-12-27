@@ -10,7 +10,7 @@ import (
 	"csust-got/util"
 	"csust-got/util/restrict"
 
-	. "gopkg.in/telebot.v3"
+	. "gopkg.in/telebot.v4"
 )
 
 /*

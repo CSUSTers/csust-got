@@ -6,7 +6,7 @@ import (
 	"csust-got/config"
 
 	"github.com/stretchr/testify/assert"
-	tb "gopkg.in/telebot.v3"
+	tb "gopkg.in/telebot.v4"
 )
 
 // mockTbContext is a minimal tb.Context mock for filter tests.

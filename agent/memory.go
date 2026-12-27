@@ -6,14 +6,14 @@ import (
 	"errors"
 
 	"go.uber.org/zap"
-	tb "gopkg.in/telebot.v3"
+	tb "gopkg.in/telebot.v4"
 )
 
 const defaultHistoryContext = 10
 
 // LoadHistory retrieves both the rendered text context and the underlying
 // Telegram messages in a single pass so agent v3 can recover images without N+1 Redis lookups.
-func LoadHistory(ctx context.Context, bot *tb.Bot, msg *tb.Message, maxContext int) (*RichHistory, error) {
+func LoadHistory(ctx context.Context, msg *tb.Message, maxContext int) (*RichHistory, error) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -21,7 +21,7 @@ func LoadHistory(ctx context.Context, bot *tb.Bot, msg *tb.Message, maxContext i
 		maxContext = defaultHistoryContext
 	}
 
-	contextMsgs, fullMsgs, err := loadMessageContext(ctx, bot, msg, maxContext)
+	contextMsgs, fullMsgs, err := loadMessageContext(ctx, msg, maxContext)
 	if err != nil {
 		return nil, err
 	}

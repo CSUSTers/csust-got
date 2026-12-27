@@ -27,7 +27,7 @@ import (
 	"github.com/stretchr/testify/require"
 	"go.uber.org/zap"
 	"go.uber.org/zap/zaptest/observer"
-	tb "gopkg.in/telebot.v3"
+	tb "gopkg.in/telebot.v4"
 )
 
 // avoidMidnight keeps a test within one day in Beijing: its calls would not be found under the key of the next one.
@@ -377,11 +377,15 @@ func (f *agentSessionFixture) askTokenUsage(t *testing.T, replyTo *tb.Message) s
 		}
 		req.Body = io.NopCloser(bytes.NewReader(body))
 		if strings.HasSuffix(req.URL.Path, "/sendRichMessage") && !f.failDelivery {
-			var payload telegramSendRichMessagePayload
+			var payload map[string]string
 			if err := json.Unmarshal(body, &payload); err != nil {
 				return nil, err
 			}
-			answers = append(answers, payload.RichMessage.Markdown)
+			var rich tb.InputRichMessage
+			if err := json.Unmarshal([]byte(payload["rich_message"]), &rich); err != nil {
+				return nil, err
+			}
+			answers = append(answers, rich.Markdown)
 		}
 		return transport.RoundTrip(req)
 	})

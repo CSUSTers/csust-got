@@ -9,7 +9,7 @@ import (
 	"csust-got/orm"
 	"csust-got/util"
 
-	. "gopkg.in/telebot.v3"
+	. "gopkg.in/telebot.v4"
 )
 
 // Makefile variable.
@@ -23,14 +23,15 @@ var lastBoot = time.Now().In(util.TimeZoneCST).Format(util.TimeFormat)
 
 // Info - build info.
 func Info(ctx Context) error {
+	bot := config.GetBot()
 	msg := "```\n----- Bot Info -----\n"
-	msg += fmt.Sprintf("UserName:    %s\n", config.BotConfig.Bot.Me.Username)
+	msg += fmt.Sprintf("UserName:    %s\n", bot.Me.Username)
 	msg += fmt.Sprintf("Version:     %s\n", version)
 	msg += fmt.Sprintf("Branch:      %s\n", branch)
 	msg += fmt.Sprintf("Build Time:  %s\n", buildTime)
 	msg += fmt.Sprintf("Last Boot:   %s\n", lastBoot)
 	msg += fmt.Sprintf("Go Version:  %s\n", runtime.Version())
-	if ctx.Bot().URL != DefaultApiURL {
+	if bot.URL != DefaultApiURL {
 		msg += "API Server:  CUSTOM\n"
 	} else {
 		msg += "API Server:  OFFICIAL\n"

@@ -8,7 +8,7 @@ import (
 	"csust-got/orm"
 
 	"github.com/cloudwego/eino/schema"
-	tb "gopkg.in/telebot.v3"
+	tb "gopkg.in/telebot.v4"
 )
 
 func collectAgentV3ImageRefs(tc *TurnContext, history *RichHistory, rawTurns []orm.AgentV3Turn) []orm.AgentV3ImageRef {

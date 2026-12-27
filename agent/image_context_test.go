@@ -13,7 +13,7 @@ import (
 	"github.com/cloudwego/eino/schema"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
-	tb "gopkg.in/telebot.v3"
+	tb "gopkg.in/telebot.v4"
 )
 
 var errTestImageContextBoom = errors.New("boom")
@@ -214,7 +214,7 @@ func TestLoadHistoryUsesReplyChainAndStoredMessages(t *testing.T) {
 		},
 	}
 
-	history, err := LoadHistory(t.Context(), nil, current, 10)
+	history, err := LoadHistory(t.Context(), current, 10)
 	require.NoError(t, err)
 	require.Len(t, history.FullMessages, 2)
 	assert.Equal(t, 10, history.FullMessages[0].ID)

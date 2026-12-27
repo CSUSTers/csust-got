@@ -15,10 +15,11 @@ import (
 	"strings"
 	"time"
 
-	tb "gopkg.in/telebot.v3"
+	tb "gopkg.in/telebot.v4"
 )
 
 const (
+	telegramSendRichMessageMethod  = "sendRichMessage"
 	telegramAttachPrefix           = "attach://"
 	telegramFieldChatID            = "chat_id"
 	telegramFieldRichMessage       = "rich_message"
@@ -37,10 +38,26 @@ const (
 var (
 	richWorkspaceImagePattern = regexp.MustCompile(`!\[[^\]\r\n]*\]\((workspace://[^)\s]+)(?:\s+"[^"\r\n]*")?\)`)
 
+	errTelegramRichMissingResult    = errors.New("agentv3: telegram api result missing")
 	errTelegramMultipartUnsupported = errors.New("agentv3: telegram multipart sender unavailable")
 	errTelegramMultipartAPI         = errors.New("telegram")
 	errTelegramMultipartStatus      = errors.New("telebot: unexpected HTTP status")
 )
+
+type richMultipartMessage struct {
+	Markdown string               `json:"markdown,omitempty"`
+	Media    []richMultipartMedia `json:"media,omitempty"`
+}
+
+type richMultipartMedia struct {
+	ID    string                `json:"id"`
+	Media richMultipartPhotoRef `json:"media"`
+}
+
+type richMultipartPhotoRef struct {
+	Type  string `json:"type"`
+	Media string `json:"media"`
+}
 
 type telegramMultipartFile struct {
 	FieldName string
@@ -53,43 +70,61 @@ type telegramMultipartCaller interface {
 }
 
 // sendTelegramRichAnswer sends Markdown as a rich message in reply to the question, with its images of /workspace.
-func sendTelegramRichAnswer(ctx context.Context, tc *TurnContext, raw telegramRawCaller, markdown string) (*tb.Message, error) {
+func sendTelegramRichAnswer(ctx context.Context, tc *TurnContext, sender tb.API, markdown string) (*tb.Message, error) {
 	rich, files, err := resolveTelegramRichWorkspaceMedia(ctx, tc, markdown)
 	if err != nil {
 		return nil, err
 	}
-	opts := telegramRichSendOptions{ThreadID: int64(telegramTopicID(tc.Message)), AllowWithoutReply: true}
-	if len(files) == 0 {
-		return sendTelegramRichMessageWithOptions(raw, tc.ChatID, tc.Message.ID, rich, opts)
+	topicID := telegramTopicID(tc.Message)
+	replyToID := 0
+	if tc.Message != nil {
+		replyToID = tc.Message.ID
 	}
-	return sendTelegramRichMessageMultipartWithOptions(ctx, raw, tc.ChatID, tc.Message.ID, rich, files, opts)
+	if len(files) == 0 {
+		if bot, ok := sender.(*tb.Bot); sender == nil || (ok && bot == nil) {
+			return nil, errTelegramBotUnavailable
+		}
+		opts := &tb.SendOptions{ThreadID: topicID}
+		if replyToID != 0 {
+			opts.ReplyParams = &tb.ReplyParams{MessageID: replyToID, AllowWithoutReply: true}
+		}
+		msg, err := sender.Send(tb.ChatID(tc.ChatID), &tb.InputRichMessage{Markdown: rich.Markdown}, opts)
+		if err != nil {
+			return nil, err
+		}
+		if msg == nil {
+			return nil, errTelegramRichMissingResult
+		}
+		return msg, nil
+	}
+	return sendTelegramRichMessageMultipart(ctx, sender, tc.ChatID, replyToID, topicID, rich, files)
 }
 
 // resolveTelegramRichWorkspaceMedia reads the images of /workspace and lets the Markdown refer to their uploads.
-func resolveTelegramRichWorkspaceMedia(ctx context.Context, tc *TurnContext, markdown string) (inputRichMessage, []telegramMultipartFile, error) {
+func resolveTelegramRichWorkspaceMedia(ctx context.Context, tc *TurnContext, markdown string) (richMultipartMessage, []telegramMultipartFile, error) {
 	var paths []string
 	for _, image := range richWorkspaceImagePattern.FindAllStringSubmatch(markdown, -1) {
 		path, _, err := parseWorkspaceImageURI(image[1])
 		if err != nil {
-			return inputRichMessage{}, nil, workspaceFileError(image[1], err)
+			return richMultipartMessage{}, nil, workspaceFileError(image[1], err)
 		}
 		if !slices.Contains(paths, path) {
 			paths = append(paths, path)
 		}
 	}
-	rich := inputRichMessage{Markdown: markdown}
+	rich := richMultipartMessage{Markdown: markdown}
 	if len(paths) == 0 {
 		return rich, nil, nil
 	}
 	images, err := readWorkspaceImagesFromRuntime(ctx, tc, paths, richMessageMaxWorkspaceImages, richMessageMaxSingleImageBytes, richMessageMaxTotalImageBytes)
 	if err != nil {
-		return inputRichMessage{}, nil, err
+		return richMultipartMessage{}, nil, err
 	}
 	files := make([]telegramMultipartFile, 0, len(images))
 	for i, image := range images {
 		id := "kf_" + strconv.Itoa(i+1)
 		files = append(files, telegramMultipartFile{FieldName: id, FileName: image.Name, Data: image.Data})
-		rich.Media = append(rich.Media, inputRichMessageMedia{ID: id, Media: inputRichMessagePhotoRef{Type: contextMessageTypePhoto, Media: telegramAttachPrefix + id}})
+		rich.Media = append(rich.Media, richMultipartMedia{ID: id, Media: richMultipartPhotoRef{Type: contextMessageTypePhoto, Media: telegramAttachPrefix + id}})
 	}
 	rich.Markdown = richWorkspaceImagePattern.ReplaceAllStringFunc(markdown, func(image string) string {
 		uri := richWorkspaceImagePattern.FindStringSubmatch(image)[1]
@@ -99,14 +134,14 @@ func resolveTelegramRichWorkspaceMedia(ctx context.Context, tc *TurnContext, mar
 	return rich, files, nil
 }
 
-func sendTelegramRichMessageMultipartWithOptions(
+func sendTelegramRichMessageMultipart(
 	ctx context.Context,
-	raw telegramRawCaller,
+	sender tb.API,
 	chatID int64,
 	replyToMessageID int,
-	rich inputRichMessage,
+	threadID int,
+	rich richMultipartMessage,
 	files []telegramMultipartFile,
-	opts telegramRichSendOptions,
 ) (*tb.Message, error) {
 	richJSON, err := json.Marshal(rich)
 	if err != nil {
@@ -116,13 +151,13 @@ func sendTelegramRichMessageMultipartWithOptions(
 		telegramFieldChatID:      strconv.FormatInt(chatID, 10),
 		telegramFieldRichMessage: string(richJSON),
 	}
-	if opts.ThreadID != 0 {
-		fields[telegramFieldMessageThreadID] = strconv.FormatInt(opts.ThreadID, 10)
+	if threadID != 0 {
+		fields[telegramFieldMessageThreadID] = strconv.Itoa(threadID)
 	}
 	if replyToMessageID != 0 {
-		replyJSON, err := json.Marshal(telegramReplyParameters{
-			MessageID:                replyToMessageID,
-			AllowSendingWithoutReply: opts.AllowWithoutReply,
+		replyJSON, err := json.Marshal(tb.ReplyParams{
+			MessageID:         replyToMessageID,
+			AllowWithoutReply: true,
 		})
 		if err != nil {
 			return nil, err
@@ -130,7 +165,7 @@ func sendTelegramRichMessageMultipartWithOptions(
 		fields[telegramFieldReplyParameters] = string(replyJSON)
 	}
 
-	body, err := callTelegramMultipart(ctx, raw, telegramSendRichMessageMethod, fields, files)
+	body, err := callTelegramMultipart(ctx, sender, telegramSendRichMessageMethod, fields, files)
 	if err != nil {
 		return nil, err
 	}
@@ -139,18 +174,37 @@ func sendTelegramRichMessageMultipartWithOptions(
 
 func callTelegramMultipart(
 	ctx context.Context,
-	raw telegramRawCaller,
+	sender tb.API,
 	method string,
 	fields map[string]string,
 	files []telegramMultipartFile,
 ) ([]byte, error) {
-	if caller, ok := raw.(telegramMultipartCaller); ok {
+	if caller, ok := sender.(telegramMultipartCaller); ok {
 		return caller.RawMultipart(ctx, method, fields, files)
 	}
-	if bot, ok := raw.(*tb.Bot); ok {
+	if bot, ok := sender.(*tb.Bot); ok {
 		return sendTelegramMultipartHTTP(ctx, bot, method, fields, files)
 	}
 	return nil, errTelegramMultipartUnsupported
+}
+
+func unwrapTelegramResult(body []byte) (*tb.Message, error) {
+	var response struct {
+		Result json.RawMessage `json:"result"`
+	}
+	if err := json.Unmarshal(body, &response); err != nil {
+		return nil, err
+	}
+	trimmed := strings.TrimSpace(string(response.Result))
+	if trimmed == "" || strings.EqualFold(trimmed, "null") {
+		return nil, errTelegramRichMissingResult
+	}
+
+	var message tb.Message
+	if err := json.Unmarshal(response.Result, &message); err != nil {
+		return nil, err
+	}
+	return &message, nil
 }
 
 type telegramMultipartStreamFile struct {

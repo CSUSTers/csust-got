@@ -12,7 +12,7 @@ import (
 	"github.com/cloudwego/eino/components/tool"
 	"github.com/cloudwego/eino/schema"
 	"go.uber.org/zap"
-	tb "gopkg.in/telebot.v3"
+	tb "gopkg.in/telebot.v4"
 	"io"
 	"net/http"
 	"strconv"
@@ -108,7 +108,7 @@ func updateProgressMessage(ctx context.Context, args updateProgressArgs, content
 	}
 
 	parseMode := GetParseMode(&tc.Config.Format)
-	opts := &tb.SendOptions{ParseMode: parseMode, DisableWebPagePreview: true}
+	opts := &tb.SendOptions{ParseMode: parseMode, PreviewOptions: &tb.PreviewOptions{Disabled: true}}
 
 	if tc.progressMsg == nil {
 		msg, err := util.SendMessageWithError(&tb.Chat{ID: tc.ChatID}, util.RawTgText(formatted), opts)
@@ -278,9 +278,9 @@ func (t *getContextTool) InvokableRun(ctx context.Context, argsJSON string, _ ..
 			return "", fmt.Errorf("get_context: %w", validationErr)
 		}
 		query.LimitFrom = limitFrom
-		result, err = getFilteredMessageContext(ctx, tc.Bot, tc.Message, query)
+		result, err = getFilteredMessageContext(ctx, tc.Message, query)
 	} else {
-		result.Messages, _, err = loadMessageContext(ctx, tc.Bot, tc.Message, limit)
+		result.Messages, _, err = loadMessageContext(ctx, tc.Message, limit)
 	}
 	if err != nil {
 		return "", fmt.Errorf("get_context: failed to get message context: %w", err)
@@ -910,7 +910,7 @@ func (t *getMessageTool) InvokableRun(ctx context.Context, argsJSON string, _ ..
 	}
 
 	// Fallback: search recent context for the message
-	contextMsgs, _, err := loadMessageContext(ctx, tc.Bot, tc.Message, 50)
+	contextMsgs, _, err := loadMessageContext(ctx, tc.Message, 50)
 	if err != nil {
 		zap.L().Warn("get_message: failed to get context", zap.Error(err))
 		return fmt.Sprintf("Could not retrieve message %d.", args.MessageID), nil

@@ -7,7 +7,7 @@ import (
 	"csust-got/util/urlx"
 
 	"go.uber.org/zap"
-	tb "gopkg.in/telebot.v3"
+	tb "gopkg.in/telebot.v4"
 )
 
 // RegisterInlineHandler register inline mode handler

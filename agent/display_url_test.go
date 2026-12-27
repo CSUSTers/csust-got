@@ -15,6 +15,7 @@ import (
 	"github.com/cloudwego/eino/schema"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	tb "gopkg.in/telebot.v4"
 )
 
 func TestDisplayURLMask(t *testing.T) {
@@ -96,7 +97,9 @@ func TestDisplayURLProgressPayloads(t *testing.T) {
 				assert.Equal(t, "sendMessage", calls[0].method)
 				assert.Equal(t, "editMessageText", calls[1].method)
 				for _, call := range calls {
-					assert.Equal(t, "true", fmt.Sprint(call.payload["disable_web_page_preview"]))
+					var preview tb.PreviewOptions
+					require.NoError(t, json.Unmarshal([]byte(fmt.Sprint(call.payload["link_preview_options"])), &preview))
+					assert.True(t, preview.Disabled)
 					assert.Equal(t, GetParseMode(&cfg.Format), deliveryParseMode(call))
 					text := deliveryText(call)
 					assert.NotContains(t, text, "example.com")

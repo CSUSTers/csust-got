@@ -24,7 +24,7 @@ import (
 	"github.com/cloudwego/eino/schema"
 	"go.uber.org/zap"
 	"golang.org/x/image/draw"
-	tb "gopkg.in/telebot.v3"
+	tb "gopkg.in/telebot.v4"
 
 	_ "golang.org/x/image/webp"
 )

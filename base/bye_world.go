@@ -7,7 +7,7 @@ import (
 	"csust-got/util"
 	"time"
 
-	. "gopkg.in/telebot.v3"
+	. "gopkg.in/telebot.v4"
 )
 
 // ByeWorld auto delete message.

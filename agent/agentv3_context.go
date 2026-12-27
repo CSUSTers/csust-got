@@ -23,7 +23,7 @@ import (
 	"github.com/cloudwego/eino/schema"
 	"github.com/samber/lo"
 	"go.uber.org/zap"
-	tb "gopkg.in/telebot.v3"
+	tb "gopkg.in/telebot.v4"
 )
 
 const agentV3Platform = "tg"
@@ -719,15 +719,17 @@ func agentV3MemoryLine(content string) string {
 }
 
 func agentV3ScopeFromContext(ctx tb.Context) orm.AgentV3Scope {
-	bot := agentV3DefaultBotName
-	if ctx != nil && ctx.Bot() != nil && ctx.Bot().Me != nil && ctx.Bot().Me.Username != "" {
-		bot = ctx.Bot().Me.Username
+	botName := agentV3DefaultBotName
+	if ctx != nil {
+		if bot, ok := ctx.Bot().(*tb.Bot); ok && bot != nil && bot.Me != nil && bot.Me.Username != "" {
+			botName = bot.Me.Username
+		}
 	}
 	chatID := int64(0)
 	if ctx != nil && ctx.Chat() != nil {
 		chatID = ctx.Chat().ID
 	}
-	return orm.AgentV3Scope{Bot: bot, Platform: agentV3Platform, ChatID: chatID}
+	return orm.AgentV3Scope{Bot: botName, Platform: agentV3Platform, ChatID: chatID}
 }
 
 func agentV3BotName(tc *TurnContext) string {

@@ -10,7 +10,7 @@ import (
 	"github.com/cloudwego/eino/schema"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
-	tb "gopkg.in/telebot.v3"
+	tb "gopkg.in/telebot.v4"
 )
 
 func TestGetEditInterval(t *testing.T) {
@@ -204,11 +204,11 @@ func TestStreamPostClearErrorsDeleteOldPlaceholder(t *testing.T) {
 
 type mockStreamingContext struct {
 	tb.Context
-	bot  *tb.Bot
+	bot  tb.API
 	chat *tb.Chat
 }
 
-func (m *mockStreamingContext) Bot() *tb.Bot {
+func (m *mockStreamingContext) Bot() tb.API {
 	return m.bot
 }
 
