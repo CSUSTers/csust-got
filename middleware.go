@@ -17,7 +17,7 @@ import (
 	"csust-got/util"
 
 	"go.uber.org/zap"
-	. "gopkg.in/telebot.v3"
+	. "gopkg.in/telebot.v4"
 )
 
 var chatFlagsCache sync.Map
@@ -74,6 +74,21 @@ func blockMiddleware(next HandlerFunc) HandlerFunc {
 		if ctx.Sender() != nil && config.BotConfig.BlockListConfig.Check(ctx.Sender().ID) {
 			log.Info("sender ignore by block list", zap.String("user", ctx.Sender().Username))
 			return nil
+		}
+		return next(ctx)
+	}
+}
+
+func normalizeThreadMiddleware(next HandlerFunc) HandlerFunc {
+	return func(ctx Context) error {
+		if m := ctx.Message(); m != nil && !m.TopicMessage && m.ThreadID != 0 {
+			chat := ctx.Chat()
+			if chat == nil {
+				chat = m.Chat
+			}
+			if chat != nil && (chat.Type == ChatGroup || chat.Type == ChatSuperGroup) {
+				m.ThreadID = 0
+			}
 		}
 		return next(ctx)
 	}

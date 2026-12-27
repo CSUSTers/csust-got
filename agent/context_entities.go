@@ -7,7 +7,7 @@ import (
 	"strings"
 	"unicode/utf16"
 
-	tb "gopkg.in/telebot.v3"
+	tb "gopkg.in/telebot.v4"
 )
 
 // getMessageTextWithEntities reconstructs the formatted text from a Telegram message

@@ -15,7 +15,7 @@ import (
 
 	"github.com/cloudwego/eino/components/tool"
 	"github.com/stretchr/testify/require"
-	tb "gopkg.in/telebot.v3"
+	tb "gopkg.in/telebot.v4"
 )
 
 func TestSubAgentSkillBundleMergePreservesOrderPrecedenceAndConfig(t *testing.T) {

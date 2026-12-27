@@ -14,7 +14,7 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
-	tb "gopkg.in/telebot.v3"
+	tb "gopkg.in/telebot.v4"
 )
 
 func TestGetImageToolCancelsDirectAndTelegramHTTP(t *testing.T) {
@@ -170,7 +170,7 @@ func TestGetContextToolReturnsLatestEditedContent(t *testing.T) {
 	assert.NotContains(t, output, "original wording")
 	assert.Equal(t, []int{200, 201}, contextOutputIDs(decodeContextOutput(t, output)))
 
-	history, err := GetMessageContext(nil, tc.Message, 10)
+	history, err := GetMessageContext(tc.Message, 10)
 	require.NoError(t, err)
 	require.Len(t, history, 2)
 	assert.Equal(t, 200, history[0].ID)

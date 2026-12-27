@@ -6,7 +6,7 @@ import (
 	"math/rand/v2"
 	"regexp"
 
-	. "gopkg.in/telebot.v3"
+	. "gopkg.in/telebot.v4"
 )
 
 var (

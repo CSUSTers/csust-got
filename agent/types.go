@@ -4,7 +4,7 @@ import (
 	"context"
 	"csust-got/config"
 	model "github.com/cloudwego/eino/components/model"
-	tb "gopkg.in/telebot.v3"
+	tb "gopkg.in/telebot.v4"
 	"sync"
 	"sync/atomic"
 	"text/template"

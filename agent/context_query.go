@@ -7,7 +7,7 @@ import (
 
 	"csust-got/orm"
 
-	tb "gopkg.in/telebot.v3"
+	tb "gopkg.in/telebot.v4"
 )
 
 const (
@@ -31,7 +31,7 @@ type contextQueryResult struct {
 	CandidateScope string
 }
 
-func getFilteredMessageContext(ctx context.Context, bot *tb.Bot, currentMessage *tb.Message, query contextQuery) (contextQueryResult, error) {
+func getFilteredMessageContext(ctx context.Context, currentMessage *tb.Message, query contextQuery) (contextQueryResult, error) {
 	result := contextQueryResult{Selection: query.LimitFrom, CandidateScope: "filtered_cache_and_reply_chain"}
 	if err := ctx.Err(); err != nil {
 		return result, err
@@ -77,7 +77,7 @@ func getFilteredMessageContext(ctx context.Context, bot *tb.Bot, currentMessage 
 
 	if currentMessage.ReplyTo != nil {
 		parent, _ := replySessionEmbeddedParent(currentMessage.ReplyTo, currentMessage.Chat)
-		liveReplyChain, _, err := loadReplyChain(ctx, bot, parent, int(contextStreamMaxLength)+1)
+		liveReplyChain, _, err := loadReplyChain(ctx, parent, int(contextStreamMaxLength)+1)
 		if err == nil {
 			for _, msg := range liveReplyChain {
 				messagesByID[msg.ID] = msg

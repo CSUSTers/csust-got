@@ -20,7 +20,7 @@ import (
 	"github.com/stretchr/testify/require"
 	"go.uber.org/zap"
 	"go.uber.org/zap/zapcore"
-	tb "gopkg.in/telebot.v3"
+	tb "gopkg.in/telebot.v4"
 )
 
 var errTestRichMediaRejected = errors.New("telegram: rich media rejected (400)")
@@ -31,30 +31,31 @@ type recordedMultipartCall struct {
 	files  []telegramMultipartFile
 }
 
+type recordedSendCall struct {
+	to   tb.Recipient
+	what any
+	opts []any
+}
+
 type stubTelegramRichMultipartCaller struct {
-	rawCalls []struct {
-		method  string
-		payload any
-	}
+	tb.API
+	sendCalls      []recordedSendCall
 	multipartCalls []recordedMultipartCall
-	rawBody        []byte
-	rawErr         error
+	sendMsg        *tb.Message
+	sendErr        error
 	multipartBody  []byte
 	multipartErr   error
 }
 
-func (s *stubTelegramRichMultipartCaller) Raw(method string, payload any) ([]byte, error) {
-	s.rawCalls = append(s.rawCalls, struct {
-		method  string
-		payload any
-	}{method: method, payload: payload})
-	if s.rawErr != nil {
-		return nil, s.rawErr
+func (s *stubTelegramRichMultipartCaller) Send(to tb.Recipient, what any, opts ...any) (*tb.Message, error) {
+	s.sendCalls = append(s.sendCalls, recordedSendCall{to: to, what: what, opts: opts})
+	if s.sendErr != nil {
+		return nil, s.sendErr
 	}
-	if len(s.rawBody) > 0 {
-		return s.rawBody, nil
+	if s.sendMsg != nil {
+		return s.sendMsg, nil
 	}
-	return []byte(`{"ok":true,"result":{"message_id":701,"chat":{"id":456}}}`), nil
+	return &tb.Message{ID: 701, Chat: &tb.Chat{ID: 456}}, nil
 }
 
 func (s *stubTelegramRichMultipartCaller) RawMultipart(_ context.Context, method string, fields map[string]string, files []telegramMultipartFile) ([]byte, error) {
@@ -101,24 +102,24 @@ func TestRichAnswerWithImagesOfTheWorkspace(t *testing.T) {
 
 	require.NoError(t, err)
 	assert.Equal(t, 700, sent.ID)
-	assert.Empty(t, caller.rawCalls)
+	assert.Empty(t, caller.sendCalls)
 	require.Len(t, caller.multipartCalls, 1)
 	call := caller.multipartCalls[0]
 	assert.Equal(t, telegramSendRichMessageMethod, call.method)
 	assert.Equal(t, "456", call.fields["chat_id"])
 	assert.Equal(t, "12", call.fields["message_thread_id"])
 	assert.JSONEq(t, `{"message_id":99,"allow_sending_without_reply":true}`, call.fields["reply_parameters"])
-	var rich inputRichMessage
+	var rich richMultipartMessage
 	require.NoError(t, json.Unmarshal([]byte(call.fields["rich_message"]), &rich))
-	assert.Equal(t, inputRichMessage{
+	assert.Equal(t, richMultipartMessage{
 		Markdown: "# 总结\n\n" +
 			"![](tg://photo?id=kf_1 \"00:15 封面\")\n\n" +
 			"![](tg://photo?id=kf_2)\n\n" +
 			"![](tg://photo?id=kf_1)\n\n" +
 			"![](https://example.com/a.png \"网上的图\")",
-		Media: []inputRichMessageMedia{
-			{ID: "kf_1", Media: inputRichMessagePhotoRef{Type: "photo", Media: "attach://kf_1"}},
-			{ID: "kf_2", Media: inputRichMessagePhotoRef{Type: "photo", Media: "attach://kf_2"}},
+		Media: []richMultipartMedia{
+			{ID: "kf_1", Media: richMultipartPhotoRef{Type: "photo", Media: "attach://kf_1"}},
+			{ID: "kf_2", Media: richMultipartPhotoRef{Type: "photo", Media: "attach://kf_2"}},
 		},
 	}, rich)
 	assert.Equal(t, []telegramMultipartFile{
@@ -150,7 +151,7 @@ func TestRichAnswerIsNotSentWithoutItsImages(t *testing.T) {
 			known, ok := errors.AsType[safeToolError](err)
 			require.True(t, ok, "%v", err)
 			assert.Equal(t, tt.message, known.safeToolMessage())
-			assert.Empty(t, caller.rawCalls)
+			assert.Empty(t, caller.sendCalls)
 			assert.Empty(t, caller.multipartCalls)
 		})
 	}
@@ -159,7 +160,7 @@ func TestRichAnswerIsNotSentWithoutItsImages(t *testing.T) {
 	_, err := sendTelegramRichAnswer(t.Context(), tc, caller, "![](workspace://f00.jpg)")
 	require.ErrorIs(t, err, errTestRichMediaRejected)
 	assert.Len(t, caller.multipartCalls, 1)
-	assert.Empty(t, caller.rawCalls, "a refused message is the business of the model")
+	assert.Empty(t, caller.sendCalls, "a refused message is the business of the model")
 }
 
 func TestSendTelegramMultipartHTTPAndTokenRedaction(t *testing.T) {

@@ -11,7 +11,7 @@ import (
 	"csust-got/util"
 
 	"go.uber.org/zap"
-	tb "gopkg.in/telebot.v3"
+	tb "gopkg.in/telebot.v4"
 )
 
 // TraceLastCommand shows the latest agent-v3 trace summary.

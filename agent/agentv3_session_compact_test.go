@@ -15,7 +15,7 @@ import (
 	"github.com/cloudwego/eino/components/model"
 	"github.com/cloudwego/eino/schema"
 	"github.com/stretchr/testify/require"
-	tb "gopkg.in/telebot.v3"
+	tb "gopkg.in/telebot.v4"
 )
 
 const compactSummaryText = "SUMMARY_TEXT: the user asked FIRST_INPUT and the assistant answered FIRST_FINAL"

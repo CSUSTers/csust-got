@@ -12,7 +12,7 @@ import (
 
 	"csust-got/cronjob"
 
-	tb "gopkg.in/telebot.v3"
+	tb "gopkg.in/telebot.v4"
 )
 
 var errCronMissingResult = errors.New("missing result")
@@ -181,18 +181,22 @@ func (s *agentCronService) sendReport(ctx context.Context, task cronjob.Task) (*
 		if err := s.allowed(ctx, current); err != nil {
 			return receipt, err
 		}
-		opts := &tb.SendOptions{ThreadID: int(task.ThreadID), AllowWithoutReply: true, DisableWebPagePreview: true, ParseMode: tb.ModeDefault}
+		opts := &tb.SendOptions{ThreadID: int(task.ThreadID), ParseMode: tb.ModeDefault}
 		if task.SourceMessageID != 0 {
-			opts.ReplyTo = &tb.Message{ID: task.SourceMessageID, Chat: &tb.Chat{ID: task.Scope.ChatID}}
+			opts.ReplyParams = &tb.ReplyParams{MessageID: task.SourceMessageID, AllowWithoutReply: true}
 		}
-		var message *tb.Message
+		var what any = parts[i].text
 		if parts[i].rich {
-			message, err = sendTelegramRichMessageWithOptions(bot, task.Scope.ChatID, task.SourceMessageID, inputRichMessage{Markdown: parts[i].text}, telegramRichSendOptions{ThreadID: task.ThreadID, AllowWithoutReply: true})
+			what = &tb.InputRichMessage{Markdown: parts[i].text}
 		} else {
-			message, err = bot.Send(&tb.Chat{ID: task.Scope.ChatID}, parts[i].text, opts)
+			opts.PreviewOptions = &tb.PreviewOptions{Disabled: true}
 		}
+		message, err := bot.Send(tb.ChatID(task.Scope.ChatID), what, opts)
 		if err != nil {
 			return receipt, err
+		}
+		if message == nil {
+			return receipt, errTelegramRichMissingResult
 		}
 		receipt.MessageIDs = append(receipt.MessageIDs, message.ID)
 	}

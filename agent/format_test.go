@@ -197,6 +197,45 @@ func TestFormatOutputWithReasonEscapesReservedChars(t *testing.T) {
 	}
 }
 
+func TestSplitOutputWithReasonMatchesExistingThinkBehavior(t *testing.T) {
+	useNative := true
+	noNative := false
+
+	tests := []struct {
+		name         string
+		text         string
+		nativeReason string
+		format       *config.AgentOutputConfig
+		want         outputParts
+	}{
+		{
+			name:         "native reasoning uses protocol field",
+			text:         "answer",
+			nativeReason: "native reason",
+			format:       &config.AgentOutputConfig{UseNativeReasoning: &useNative},
+			want:         outputParts{reason: "native reason", payload: "answer"},
+		},
+		{
+			name:   "think tag is split when native reasoning disabled",
+			text:   "<think>reason</think>answer",
+			format: &config.AgentOutputConfig{UseNativeReasoning: &noNative},
+			want:   outputParts{reason: "reason", payload: "answer"},
+		},
+		{
+			name:   "plain payload has no reason",
+			text:   "answer",
+			format: &config.AgentOutputConfig{UseNativeReasoning: &noNative},
+			want:   outputParts{payload: "answer"},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			assert.Equal(t, tt.want, splitOutputWithReason(tt.text, tt.nativeReason, tt.format))
+		})
+	}
+}
+
 func TestFormatOutputWithReason(t *testing.T) {
 	useNative := true
 	noNative := false

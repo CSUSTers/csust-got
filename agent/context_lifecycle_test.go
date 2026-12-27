@@ -15,7 +15,7 @@ import (
 	"github.com/cloudwego/eino/schema"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
-	tb "gopkg.in/telebot.v3"
+	tb "gopkg.in/telebot.v4"
 )
 
 func TestContextUsesDeliveredFinalInsteadOfLivePlaceholder(t *testing.T) {
@@ -40,7 +40,7 @@ func TestContextUsesDeliveredFinalInsteadOfLivePlaceholder(t *testing.T) {
 	// The inbound cache stores the embedded stale object without changing it.
 	require.NoError(t, orm.SetMessage(current))
 	require.NoError(t, orm.PushMessageToStream(current))
-	contextMessages, err := GetMessageContext(d.bot, current, 10)
+	contextMessages, err := GetMessageContext(current, 10)
 	require.NoError(t, err)
 	var answer *ContextMessage
 	for _, message := range contextMessages {
@@ -51,7 +51,7 @@ func TestContextUsesDeliveredFinalInsteadOfLivePlaceholder(t *testing.T) {
 	require.NotNil(t, answer)
 	require.Equal(t, "reliable final", answer.Text)
 	require.Contains(t, contextMessageIDs(contextMessages), 9)
-	history, err := LoadHistory(t.Context(), d.bot, current, 10)
+	history, err := LoadHistory(t.Context(), current, 10)
 	require.NoError(t, err)
 	var answerFull *tb.Message
 	for _, msg := range history.FullMessages {
@@ -82,7 +82,7 @@ func TestContextSkipsSuccessfullySentProcessAndKeepsAncestors(t *testing.T) {
 	current.ReplyTo = &process
 	require.NoError(t, orm.SetMessage(current))
 	require.NoError(t, orm.PushMessageToStream(current))
-	contextMessages, err := GetMessageContext(d.bot, current, 10)
+	contextMessages, err := GetMessageContext(current, 10)
 	require.NoError(t, err)
 	for _, message := range contextMessages {
 		require.NotEqual(t, process.ID, message.ID)
@@ -131,7 +131,7 @@ func TestContextLifecycleSurvivesActiveStreamAndRestart(t *testing.T) {
 			require.Equal(t, !final, excluded)
 			if final {
 				require.Equal(t, "persisted final", resolved.Text)
-				history, err := LoadHistory(t.Context(), d.bot, current, 10)
+				history, err := LoadHistory(t.Context(), current, 10)
 				require.NoError(t, err)
 				var found *tb.Message
 				for _, msg := range history.FullMessages {

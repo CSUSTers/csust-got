@@ -9,7 +9,7 @@ import (
 	"csust-got/orm"
 
 	"github.com/redis/go-redis/v9"
-	tb "gopkg.in/telebot.v3"
+	tb "gopkg.in/telebot.v4"
 )
 
 const replySessionAncestorLimit = 1000

@@ -22,8 +22,8 @@ import (
 	"time"
 
 	"go.uber.org/zap"
-	. "gopkg.in/telebot.v3"
-	"gopkg.in/telebot.v3/middleware"
+	. "gopkg.in/telebot.v4"
+	"gopkg.in/telebot.v4/middleware"
 )
 
 const messageStoreDrainTimeout = 5 * time.Second
@@ -151,8 +151,8 @@ func initBot() (*Bot, error) {
 	}
 
 	bot.Use(middleware.Recover(), loggerMiddleware, skipMiddleware, blockMiddleware,
-		chatFlagsMiddleware, fakeBanMiddleware, rateMiddleware, noStickerMiddleware,
-		shutdownMiddleware, messageStoreMiddleware, byeWorldMiddleware, mcMiddleware)
+		normalizeThreadMiddleware, chatFlagsMiddleware, fakeBanMiddleware, rateMiddleware,
+		noStickerMiddleware, shutdownMiddleware, messageStoreMiddleware, byeWorldMiddleware, mcMiddleware)
 
 	config.BotConfig.Bot = bot
 	log.Info("Success Authorized", zap.String("botUserName", bot.Me.Username))

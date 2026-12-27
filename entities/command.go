@@ -6,7 +6,7 @@ import (
 	"regexp"
 	"strings"
 
-	. "gopkg.in/telebot.v3"
+	. "gopkg.in/telebot.v4"
 )
 
 // BotCommand - command in message.

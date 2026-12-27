@@ -13,7 +13,7 @@ import (
 	"github.com/alicebob/miniredis/v2"
 	"github.com/redis/go-redis/v9"
 	"github.com/stretchr/testify/require"
-	. "gopkg.in/telebot.v3"
+	. "gopkg.in/telebot.v4"
 )
 
 func TestGetMessagePollTypeCacheCompatibility(t *testing.T) {
@@ -53,7 +53,7 @@ func TestGetMessageRepairsNestedPollTypesWithoutLosingFields(t *testing.T) {
 	message.Photo = &Photo{File: File{FileID: "photo-id", UniqueID: "photo-unique", FileSize: 9007199254740993}, Width: 1280, Height: 720}
 	message.ReplyTo = cachedPollMessage(9, PollQuiz)
 	message.PinnedMessage = cachedPollMessage(8, PollRegular)
-	message.ExternalReplyInfo = &ExternalReplyInfo{
+	message.ExternalReply = &ExternalReply{
 		Poll: cachedPollMessage(7, PollQuiz).Poll,
 		Chat: &Chat{ID: -200, PinnedMessage: cachedPollMessage(6, PollRegular)},
 	}
@@ -65,8 +65,8 @@ func TestGetMessageRepairsNestedPollTypesWithoutLosingFields(t *testing.T) {
 	require.Equal(t, PollRegular, got.Poll.Type)
 	require.Equal(t, PollQuiz, got.ReplyTo.Poll.Type)
 	require.Equal(t, PollRegular, got.PinnedMessage.Poll.Type)
-	require.Equal(t, PollQuiz, got.ExternalReplyInfo.Poll.Type)
-	require.Equal(t, PollRegular, got.ExternalReplyInfo.Chat.PinnedMessage.Poll.Type)
+	require.Equal(t, PollQuiz, got.ExternalReply.Poll.Type)
+	require.Equal(t, PollRegular, got.ExternalReply.Chat.PinnedMessage.Poll.Type)
 	require.Equal(t, PollQuiz, got.Chat.PinnedMessage.Poll.Type)
 	require.Equal(t, int64(9007199254740993), got.Sender.ID)
 	require.Equal(t, int64(9007199254740993), got.Photo.FileSize)

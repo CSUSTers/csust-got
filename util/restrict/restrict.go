@@ -7,7 +7,7 @@ import (
 	"time"
 
 	"go.uber.org/zap"
-	tb "gopkg.in/telebot.v3"
+	tb "gopkg.in/telebot.v4"
 )
 
 // Type is used to distinguish between ban and kill.

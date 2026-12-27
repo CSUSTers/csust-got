@@ -18,7 +18,7 @@ import (
 	"github.com/cloudwego/eino/schema"
 	"github.com/samber/lo"
 	"go.uber.org/zap"
-	tb "gopkg.in/telebot.v3"
+	tb "gopkg.in/telebot.v4"
 )
 
 const errTokenUsageDay safeDomainError = "the only argument is a day such as 2026-12-24"
@@ -103,14 +103,27 @@ func TokenUsageCommand(ctx tb.Context) error {
 	if err != nil {
 		return replyAgentV3CommandError(ctx, "token_usage", err)
 	}
-	sent, err := sendTelegramRichMessage(ctx.Bot(), ctx.Chat().ID, ctx.Message().ID, inputRichMessage{Markdown: text})
+	opts := &tb.SendOptions{ThreadID: telegramTopicID(ctx.Message())}
+	if ctx.Message().ID != 0 {
+		opts.ReplyParams = &tb.ReplyParams{MessageID: ctx.Message().ID, AllowWithoutReply: true}
+	}
+	sent, err := ctx.Bot().Send(tb.ChatID(ctx.Chat().ID), &tb.InputRichMessage{Markdown: text}, opts)
+	if err == nil && sent == nil {
+		err = errTelegramRichMissingResult
+	}
 	if err != nil {
 		zap.L().Warn("agentv3: failed to send token usage as a rich message, falling back to plain text", zap.Error(err))
 		return ctx.Reply(truncateAgentV3Text(strings.NewReplacer("**", "", "`", "").Replace(text), 4000))
 	}
 	// Telegram leaves out the text of a rich message when somebody replies to it. Stored, an agent can read it.
 	sent.Text = text
-	return orm.StoreBotMessageLifecycle(sent, ctx.Bot().Me.ID, true)
+	var botID int64
+	if bot, ok := ctx.Bot().(*tb.Bot); ok && bot != nil && bot.Me != nil {
+		botID = bot.Me.ID
+	} else if sent.Sender != nil && sent.Sender.IsBot {
+		botID = sent.Sender.ID
+	}
+	return orm.StoreBotMessageLifecycle(sent, botID, true)
 }
 
 // conversationTokenUsage reports the conversation that an agent would continue after the replied message.

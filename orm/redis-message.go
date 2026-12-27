@@ -19,7 +19,7 @@ import (
 
 	"github.com/redis/go-redis/v9"
 	"go.uber.org/zap"
-	. "gopkg.in/telebot.v3"
+	. "gopkg.in/telebot.v4"
 )
 
 // ErrInvalidCachedMessage distinguishes recoverable cache corruption from Redis failures.

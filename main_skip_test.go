@@ -8,7 +8,7 @@ import (
 	"csust-got/log"
 
 	"github.com/stretchr/testify/require"
-	. "gopkg.in/telebot.v3"
+	. "gopkg.in/telebot.v4"
 )
 
 type skipTestContext struct {

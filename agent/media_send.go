@@ -15,7 +15,7 @@ import (
 	"csust-got/util"
 
 	"go.uber.org/zap"
-	tb "gopkg.in/telebot.v3"
+	tb "gopkg.in/telebot.v4"
 )
 
 const (
@@ -147,9 +147,9 @@ func (f *submittedFile) upload(ctx context.Context, tc *TurnContext) (*tb.Messag
 		fields[telegramFieldMessageThreadID] = strconv.Itoa(topic)
 	}
 	if tc.Message.ID > 0 {
-		replyJSON, marshalErr := json.Marshal(telegramReplyParameters{
-			MessageID:                tc.Message.ID,
-			AllowSendingWithoutReply: true,
+		replyJSON, marshalErr := json.Marshal(tb.ReplyParams{
+			MessageID:         tc.Message.ID,
+			AllowWithoutReply: true,
 		})
 		if marshalErr != nil {
 			return nil, marshalErr

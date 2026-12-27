@@ -10,7 +10,7 @@ import (
 
 	"github.com/cloudwego/eino/schema"
 	"github.com/stretchr/testify/require"
-	tb "gopkg.in/telebot.v3"
+	tb "gopkg.in/telebot.v4"
 )
 
 func TestAgentV3SenderLabel(t *testing.T) {

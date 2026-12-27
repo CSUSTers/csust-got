@@ -22,7 +22,7 @@ import (
 	"github.com/cloudwego/eino/schema"
 	"github.com/samber/lo"
 	"github.com/stretchr/testify/require"
-	tb "gopkg.in/telebot.v3"
+	tb "gopkg.in/telebot.v4"
 )
 
 // submitFixture is a chat with an agent that hands in its answers with the command bot submit.

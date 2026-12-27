@@ -14,14 +14,14 @@ import (
 	"go.uber.org/zap"
 	"go.uber.org/zap/zapcore"
 	"go.uber.org/zap/zaptest/observer"
-	. "gopkg.in/telebot.v3"
+	. "gopkg.in/telebot.v4"
 )
 
 type mainTestContext struct {
 	Context
 	msg    *Message
 	chat   *Chat
-	bot    *Bot
+	bot    API
 	update Update
 }
 
@@ -41,7 +41,7 @@ func (m *mainTestContext) Sender() *User {
 	}
 	return nil
 }
-func (m *mainTestContext) Bot() *Bot      { return m.bot }
+func (m *mainTestContext) Bot() API       { return m.bot }
 func (m *mainTestContext) Update() Update { return m.update }
 
 func TestIsAllowedMessageCommand(t *testing.T) {
@@ -397,4 +397,39 @@ func TestBlockMiddlewareHonorsEnabledFlag(t *testing.T) {
 	called = false
 	require.NoError(t, mw(&mainTestContext{chat: &Chat{ID: -100, Title: "grp"}}))
 	require.False(t, called)
+}
+
+func TestNormalizeThreadMiddleware(t *testing.T) {
+	tests := []struct {
+		name         string
+		chatType     ChatType
+		topicMessage bool
+		threadID     int
+		wantThreadID int
+	}{
+		{name: "clears non-topic supergroup reply thread", chatType: ChatSuperGroup, threadID: 42, wantThreadID: 0},
+		{name: "clears non-topic group reply thread", chatType: ChatGroup, threadID: 42, wantThreadID: 0},
+		{name: "preserves forum topic thread", chatType: ChatSuperGroup, topicMessage: true, threadID: 42, wantThreadID: 42},
+		{name: "preserves private chat thread", chatType: ChatPrivate, threadID: 42, wantThreadID: 42},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			msg := &Message{
+				ID:           100,
+				Chat:         &Chat{ID: -100, Type: tt.chatType},
+				ThreadID:     tt.threadID,
+				TopicMessage: tt.topicMessage,
+			}
+			ctx := NewContext(nil, Update{ID: 1, Message: msg})
+			var gotThreadID int
+			mw := normalizeThreadMiddleware(func(c Context) error {
+				gotThreadID = c.ThreadID()
+				return nil
+			})
+			require.NoError(t, mw(ctx))
+			require.Equal(t, tt.wantThreadID, msg.ThreadID)
+			require.Equal(t, tt.wantThreadID, gotThreadID)
+		})
+	}
 }

@@ -31,7 +31,7 @@ import (
 	_ "golang.org/x/image/webp"
 
 	"go.uber.org/zap"
-	tb "gopkg.in/telebot.v3"
+	tb "gopkg.in/telebot.v4"
 	"gopkg.in/yaml.v3"
 
 	"csust-got/entities"
@@ -284,8 +284,8 @@ func GetSticker(ctx tb.Context) error {
 	if !opt.Pack {
 		filename := sanitizeFilenameStem(sticker.SetName, defaultStickerStem)
 		emoji := sticker.Emoji
-		if sticker.CustomEmoji != "" {
-			emoji += " " + sticker.CustomEmoji
+		if sticker.CustomEmojiID != "" {
+			emoji += " " + sticker.CustomEmojiID
 		}
 
 		if sticker.Video {
@@ -477,7 +477,7 @@ func sendVideoStickerAsGif(ctx tb.Context, ff *ffconv.FFConv, reader io.ReadClos
 	})
 }
 
-func convertPackSticker(ctx context.Context, bot *tb.Bot, s *tb.Sticker, outPath string, opt *stickerOpts, setReplyMsg func(string)) error {
+func convertPackSticker(ctx context.Context, bot tb.API, s *tb.Sticker, outPath string, opt *stickerOpts, setReplyMsg func(string)) error {
 	if opt.NotConvert(s) {
 		fileR, err := bot.File(&s.File)
 		if err != nil {
@@ -738,10 +738,17 @@ loop:
 
 	cpFile := tb.FromDisk(packPath)
 	setTitle := sanitizeFilenameStem(stickerSet.Title, defaultStickerStem)
+	sendOpts := &tb.SendOptions{ThreadID: ctx.ThreadID()}
+	if msg := ctx.Message(); msg != nil && msg.ID != 0 {
+		sendOpts.ReplyParams = &tb.ReplyParams{
+			MessageID:         msg.ID,
+			AllowWithoutReply: true,
+		}
+	}
 	respMsg, err := ctx.Bot().Send(ctx.Recipient(), &tb.Document{
 		FileName: fmt.Sprintf("%s-%s.zip", setName, setTitle),
 		File:     cpFile,
-	}, &tb.SendOptions{ReplyTo: ctx.Message(), AllowWithoutReply: true})
+	}, sendOpts)
 	if errors.Is(err, tb.ErrTooLarge) {
 		if fileInfo != nil {
 			return ctx.Reply(fmt.Sprintf("太...太大了...有%.2fMB辣么大", float64(fileInfo.Size())/1024/1024))
@@ -778,14 +785,34 @@ loop:
 func getFileCacheKeys(set *tb.StickerSet, opt *stickerOpts) ([]string, error) {
 	setName := set.Name
 
-	o := *opt
-	if set.Video {
-		o.Format = o.VideoFormat()
-	} else {
-		o.Format = o.StickerFormat()
+	var hasVideo, hasStatic bool
+	for i := range set.Stickers {
+		if set.Stickers[i].Video {
+			hasVideo = true
+		} else {
+			hasStatic = true
+		}
 	}
-	o.Sf = ""
-	o.Vf = ""
+	if len(set.Stickers) == 0 {
+		hasVideo = set.Format == tb.StickerVideo
+		hasStatic = !hasVideo
+	}
+
+	o := *opt
+	switch {
+	case hasVideo && hasStatic:
+		o.Format = ""
+		o.Vf = o.VideoFormat()
+		o.Sf = o.StickerFormat()
+	case hasVideo:
+		o.Format = o.VideoFormat()
+		o.Sf = ""
+		o.Vf = ""
+	default:
+		o.Format = o.StickerFormat()
+		o.Sf = ""
+		o.Vf = ""
+	}
 
 	keys := make([]string, 0, 2)
 	keys = append(keys, setName)

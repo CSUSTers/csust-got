@@ -7,7 +7,7 @@ import (
 
 	"go.uber.org/zap"
 
-	tb "gopkg.in/telebot.v3"
+	tb "gopkg.in/telebot.v4"
 )
 
 // Ban is used to ban someone.
@@ -34,9 +34,15 @@ func Ban(chat *tb.Chat, user *tb.User, hard bool, duration time.Duration) Result
 
 // only allow text or media message.
 func softBan(chat *tb.Chat, member *tb.ChatMember) bool {
-	member.Rights = tb.NoRights()
-	member.CanSendMessages = true
-	member.CanSendMedia = true
+	member.Rights = tb.Rights{
+		CanSendMessages:   true,
+		CanSendAudios:     true,
+		CanSendDocuments:  true,
+		CanSendPhotos:     true,
+		CanSendVideos:     true,
+		CanSendVideoNotes: true,
+		CanSendVoiceNotes: true,
+	}
 	return ban(chat, member)
 }
 

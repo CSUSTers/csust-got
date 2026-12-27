@@ -23,7 +23,7 @@ import (
 	"github.com/cloudwego/eino/components/tool"
 	"github.com/cloudwego/eino/schema"
 	"github.com/stretchr/testify/require"
-	tb "gopkg.in/telebot.v3"
+	tb "gopkg.in/telebot.v4"
 )
 
 const testCronPrompt = "## Context\nA self-contained scheduled task.\n## Steps\nRead the workspace status.\n## Goal\nReturn the final status."

@@ -15,7 +15,7 @@ import (
 	"csust-got/util/restrict"
 
 	"go.uber.org/zap"
-	tb "gopkg.in/telebot.v3"
+	tb "gopkg.in/telebot.v4"
 )
 
 type mcSascrfice struct {

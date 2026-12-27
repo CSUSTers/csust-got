@@ -9,7 +9,7 @@ import (
 	"csust-got/log"
 
 	"github.com/stretchr/testify/require"
-	tb "gopkg.in/telebot.v3"
+	tb "gopkg.in/telebot.v4"
 )
 
 func TestDecodeTextUTF16BEAndCodeBlockEscaping(t *testing.T) {
@@ -133,6 +133,32 @@ func TestStickerPathSafetyAndFFmpegSpecs(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, "0", webpArgs[0]["loop"])
 	require.NotContains(t, webpArgs[0], "plays")
+}
+
+func TestGetFileCacheKeysVideoAndMixedPacks(t *testing.T) {
+	videoSet := &tb.StickerSet{Name: "vidpack", Stickers: []tb.Sticker{{Video: true}}}
+	kGif, err := getFileCacheKeys(videoSet, &stickerOpts{Pack: true, Vf: "gif"})
+	require.NoError(t, err)
+	kGifFmt, err := getFileCacheKeys(videoSet, &stickerOpts{Pack: true, Format: "gif"})
+	require.NoError(t, err)
+	kMp4, err := getFileCacheKeys(videoSet, &stickerOpts{Pack: true, Vf: "mp4"})
+	require.NoError(t, err)
+	kWebm, err := getFileCacheKeys(videoSet, &stickerOpts{Pack: true, Vf: "webm"})
+	require.NoError(t, err)
+	require.Equal(t, kGif, kGifFmt)
+	require.NotEqual(t, kGif, kMp4)
+	require.NotEqual(t, kMp4, kWebm)
+	require.NotEqual(t, kGif, kWebm)
+
+	mixedSet := &tb.StickerSet{Name: "mixpack", Stickers: []tb.Sticker{{Video: true}, {Video: false}}}
+	kMix1, err := getFileCacheKeys(mixedSet, &stickerOpts{Pack: true, Vf: "gif", Sf: "png"})
+	require.NoError(t, err)
+	kMix2, err := getFileCacheKeys(mixedSet, &stickerOpts{Pack: true, Vf: "mp4", Sf: "png"})
+	require.NoError(t, err)
+	kMix3, err := getFileCacheKeys(mixedSet, &stickerOpts{Pack: true, Vf: "gif", Sf: "jpg"})
+	require.NoError(t, err)
+	require.NotEqual(t, kMix1, kMix2)
+	require.NotEqual(t, kMix1, kMix3)
 }
 
 func TestGetVoiceFilterPercentInjectionAndQuotes(t *testing.T) {

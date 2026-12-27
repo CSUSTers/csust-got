@@ -7,7 +7,7 @@ import (
 
 	"github.com/redis/go-redis/v9"
 	"go.uber.org/zap"
-	tb "gopkg.in/telebot.v3"
+	tb "gopkg.in/telebot.v4"
 )
 
 // RecordProcessMessage must be called only after a framework placeholder/progress send succeeds.

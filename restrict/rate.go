@@ -10,7 +10,7 @@ import (
 	"csust-got/util"
 
 	"golang.org/x/time/rate"
-	. "gopkg.in/telebot.v3"
+	. "gopkg.in/telebot.v4"
 )
 
 const (

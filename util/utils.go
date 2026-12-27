@@ -14,7 +14,7 @@ import (
 
 	"github.com/samber/lo"
 	"go.uber.org/zap"
-	tb "gopkg.in/telebot.v3"
+	tb "gopkg.in/telebot.v4"
 )
 
 // RawTgText marks a Telegram message string as already formatted and safe to send as-is.
@@ -68,8 +68,8 @@ func SendMessage(to tb.Recipient, what any, ops ...any) *tb.Message {
 
 // SendReply will use the bot to reply a message.
 func SendReply(to tb.Recipient, what any, replyMsg *tb.Message, ops ...any) *tb.Message {
-	ops = append([]any{&tb.SendOptions{ReplyTo: replyMsg}}, ops...)
-	return SendMessage(to, what, ops...)
+	msg, _ := SendReplyWithError(to, what, replyMsg, ops...)
+	return msg
 }
 
 // SendMessageWithError is same as SendMessage but return error.
@@ -98,8 +98,44 @@ func EditMessageWithError(m *tb.Message, what any, ops ...any) (*tb.Message, err
 
 // SendReplyWithError is same as SendReply but return error.
 func SendReplyWithError(to tb.Recipient, what any, replyMsg *tb.Message, ops ...any) (*tb.Message, error) {
-	ops = append([]any{&tb.SendOptions{ReplyTo: replyMsg}}, ops...)
+	if replyMsg != nil && replyMsg.ID != 0 {
+		ops = appendReplyOption(ops, replyMsg.ID)
+	}
 	return SendMessageWithError(to, what, ops...)
+}
+
+func appendReplyOption(ops []any, replyMsgID int) []any {
+	var replyParams *tb.ReplyParams
+	allowWithoutReply := false
+	for _, op := range ops {
+		switch v := op.(type) {
+		case *tb.SendOptions:
+			if v != nil {
+				allowWithoutReply = v.AllowWithoutReply
+				replyParams = v.ReplyParams
+			}
+		case *tb.ReplyParams:
+			replyParams = v
+		case tb.Option:
+			if v == tb.AllowWithoutReply {
+				allowWithoutReply = true
+			}
+		}
+	}
+	rp := tb.ReplyParams{MessageID: replyMsgID}
+	if replyParams != nil {
+		rp = *replyParams
+		if rp.MessageID == 0 {
+			rp.MessageID = replyMsgID
+		}
+	}
+	if allowWithoutReply {
+		rp.AllowWithoutReply = true
+	}
+	merged := make([]any, len(ops)+1)
+	copy(merged, ops)
+	merged[len(ops)] = &rp
+	return merged
 }
 
 // SendWithError sends a message to the current context recipient.

@@ -14,7 +14,7 @@ import (
 
 	"csust-got/config"
 
-	tb "gopkg.in/telebot.v3"
+	tb "gopkg.in/telebot.v4"
 )
 
 const (

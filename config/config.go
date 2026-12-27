@@ -9,7 +9,7 @@ import (
 
 	"github.com/spf13/viper"
 	"go.uber.org/zap"
-	. "gopkg.in/telebot.v3"
+	. "gopkg.in/telebot.v4"
 	"gopkg.in/yaml.v3"
 )
 
