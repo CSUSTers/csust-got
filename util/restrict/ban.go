@@ -32,16 +32,16 @@ func Ban(chat *tb.Chat, user *tb.User, hard bool, duration time.Duration) Result
 	return fail()
 }
 
-// only allow text or media message.
 func softBan(chat *tb.Chat, member *tb.ChatMember) bool {
 	member.Rights = tb.Rights{
-		CanSendMessages:   true,
-		CanSendAudios:     true,
-		CanSendDocuments:  true,
-		CanSendPhotos:     true,
-		CanSendVideos:     true,
-		CanSendVideoNotes: true,
-		CanSendVoiceNotes: true,
+		CanReactToMessages: true,
+		CanSendMessages:    true,
+		CanSendAudios:      true,
+		CanSendDocuments:   true,
+		CanSendPhotos:      true,
+		CanSendVideos:      true,
+		CanSendVideoNotes:  true,
+		CanSendVoiceNotes:  true,
 	}
 	return ban(chat, member)
 }
