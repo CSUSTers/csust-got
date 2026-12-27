@@ -801,9 +801,9 @@ func getFileCacheKeys(set *tb.StickerSet, opt *stickerOpts) ([]string, error) {
 	o := *opt
 	switch {
 	case hasVideo && hasStatic:
+		o.Vf = opt.VideoFormat()
+		o.Sf = opt.StickerFormat()
 		o.Format = ""
-		o.Vf = o.VideoFormat()
-		o.Sf = o.StickerFormat()
 	case hasVideo:
 		o.Format = o.VideoFormat()
 		o.Sf = ""

@@ -159,6 +159,25 @@ func TestGetFileCacheKeysVideoAndMixedPacks(t *testing.T) {
 	require.NoError(t, err)
 	require.NotEqual(t, kMix1, kMix2)
 	require.NotEqual(t, kMix1, kMix3)
+
+	kMixFmtGif, err := getFileCacheKeys(mixedSet, &stickerOpts{Pack: true, Format: "gif"})
+	require.NoError(t, err)
+	kMixFmtPng, err := getFileCacheKeys(mixedSet, &stickerOpts{Pack: true, Format: "png"})
+	require.NoError(t, err)
+	kMixFmtEmpty, err := getFileCacheKeys(mixedSet, &stickerOpts{Pack: true})
+	require.NoError(t, err)
+	kMixExplicitGif, err := getFileCacheKeys(mixedSet, &stickerOpts{Pack: true, Vf: "gif", Sf: "gif"})
+	require.NoError(t, err)
+	kMixExplicitPng, err := getFileCacheKeys(mixedSet, &stickerOpts{Pack: true, Vf: "png", Sf: "png"})
+	require.NoError(t, err)
+	kMixPartialOverride, err := getFileCacheKeys(mixedSet, &stickerOpts{Pack: true, Format: "png", Vf: "gif"})
+	require.NoError(t, err)
+	require.Equal(t, kMixExplicitGif, kMixFmtGif)
+	require.Equal(t, kMixExplicitPng, kMixFmtPng)
+	require.Equal(t, kMix1, kMixPartialOverride)
+	require.NotEqual(t, kMixFmtGif, kMixFmtPng)
+	require.NotEqual(t, kMixFmtGif, kMixFmtEmpty)
+	require.NotEqual(t, kMixFmtPng, kMixFmtEmpty)
 }
 
 func TestGetVoiceFilterPercentInjectionAndQuotes(t *testing.T) {
