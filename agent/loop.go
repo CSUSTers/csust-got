@@ -854,7 +854,7 @@ func safeAgentError(err error) string {
 	for _, known := range []error{
 		context.Canceled, context.DeadlineExceeded, errModelStreamIdle, errEmptyFinalResponse, errSubAgentRequest,
 		errInvalidMsgID, errNegativeRecentSeconds, errNegativeAfterMessageID, errNegativeBeforeMessageID, errInvalidLimitFrom,
-		errRuntimeEnvCapability, errRuntimeEnvResponse, errRuntimeClientUnspecified, errUnknownTool, errTelegramRichMissingResult,
+		errRuntimeEnvCapability, errRuntimeEnvProbe, errRuntimeEnvResponse, errRuntimeClientUnspecified, errUnknownTool, errTelegramRichMissingResult,
 	} {
 		if errors.Is(err, known) {
 			return known.Error()
