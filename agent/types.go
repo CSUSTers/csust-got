@@ -5,6 +5,7 @@ import (
 	"csust-got/config"
 	model "github.com/cloudwego/eino/components/model"
 	tb "gopkg.in/telebot.v4"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"text/template"
@@ -45,6 +46,8 @@ type TurnContext struct {
 	answer           telegramResponseResult     // What of the answer is in the chat
 	submitted        bool                       // The command bot submit has sent the whole answer, which ends the turn
 	botCmdCalls      atomic.Int32               // Number of bot cmd invocations executed in this turn
+	botCmdMediaMu    sync.Mutex
+	botCmdMedia      []*tb.Message // Media messages sent directly to chat by bot cmd
 }
 
 type progressStep struct {
@@ -95,6 +98,24 @@ func (tc *TurnContext) runtimeEnvironment() (map[string]string, []runtimeSkillEn
 		return nil, nil
 	}
 	return cloneAgentV3SkillEnvironment(tc.V3.runtimeEnv), tc.skills.environment()
+}
+
+func (tc *TurnContext) recordBotCmdMedia(msgs ...*tb.Message) {
+	if tc == nil || len(msgs) == 0 {
+		return
+	}
+	tc.botCmdMediaMu.Lock()
+	tc.botCmdMedia = append(tc.botCmdMedia, msgs...)
+	tc.botCmdMediaMu.Unlock()
+}
+
+func (tc *TurnContext) botCmdDeliveredMedia() []*tb.Message {
+	if tc == nil {
+		return nil
+	}
+	tc.botCmdMediaMu.Lock()
+	defer tc.botCmdMediaMu.Unlock()
+	return slices.Clone(tc.botCmdMedia)
 }
 
 // WithTurnContext stores TurnContext in a Go context.

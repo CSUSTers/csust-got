@@ -1,15 +1,18 @@
 package agentv3
 
 import (
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"path"
 	"sync"
+	"sync/atomic"
 	"testing"
 
 	"csust-got/config"
 	"csust-got/orm"
 
+	"github.com/cloudwego/eino/schema"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	tb "gopkg.in/telebot.v4"
@@ -21,12 +24,15 @@ func newBotCmdTestFixture(t *testing.T) (*TurnContext, *[]string, *sync.Mutex) {
 
 	var mu sync.Mutex
 	var telegramCalls []string
+	var nextID atomic.Int32
+	nextID.Store(776)
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		mu.Lock()
 		telegramCalls = append(telegramCalls, path.Base(r.URL.Path))
 		mu.Unlock()
+		id := nextID.Add(1)
 		w.Header().Set("Content-Type", "application/json")
-		_, _ = w.Write([]byte(`{"ok":true,"result":{"message_id":777,"chat":{"id":-100,"type":"supergroup"}}}`))
+		_, _ = fmt.Fprintf(w, `{"ok":true,"result":{"message_id":%d,"chat":{"id":-100,"type":"supergroup"},"from":{"id":999,"is_bot":true,"username":"test_bot"}}}`, id)
 	}))
 	t.Cleanup(server.Close)
 
@@ -79,13 +85,18 @@ func TestBotSlashCommandRunsAsRequesterAndBlocksPack(t *testing.T) {
 	assert.Contains(t, runBotSlashCommand(ctx, "", botCommand{args: []string{"setiwant", "pack"}}), "not allowed")
 	assert.Contains(t, runBotSlashCommand(ctx, "", botCommand{args: []string{"setiwant", "p=true"}}), "not allowed")
 	assert.Contains(t, runBotSlashCommand(ctx, "", botCommand{args: []string{"setiwant", "pf=zip"}}), "not allowed")
+	assert.Contains(t, runBotSlashCommand(ctx, "", botCommand{args: []string{"setiwant", "f=png pack"}}), "not allowed")
+	assert.Contains(t, runBotSlashCommand(ctx, "", botCommand{args: []string{"setiwant", "f=png\tpack"}}), "not allowed")
+	assert.Contains(t, runBotSlashCommand(ctx, "", botCommand{args: []string{"setiwant", "f=png\npf=zip"}}), "not allowed")
 	assert.Contains(t, runBotSlashCommand(ctx, "", botCommand{args: []string{"iwant", "pack"}}), "not allowed")
+	assert.Contains(t, runBotSlashCommand(ctx, "", botCommand{args: []string{"iwant", "555 pack"}}), "not allowed")
 
 	setOut := runBotSlashCommand(ctx, "", botCommand{args: []string{"setiwant", "f=png"}})
 	assert.Contains(t, setOut, "iwant config set")
 	saved, err := orm.GetIWantConfig(1001)
 	require.NoError(t, err)
 	assert.Equal(t, "png", saved["format"])
+	assert.Empty(t, saved["pack"])
 
 	showOut := runBotSlashCommand(ctx, "", botCommand{args: []string{"setiwant", "~show"}})
 	assert.Contains(t, showOut, "iwant config:")
@@ -122,7 +133,7 @@ func TestBotSlashCommandIwantByMessageIDOverridesSavedPackAndSendsMedia(t *testi
 		return c.Reply(&tb.Document{File: tb.File{FileID: "doc-1"}, FileName: "demo.webp"})
 	}
 
-	out := runBotSlashCommand(ctx, "", botCommand{args: []string{"iwant", "555", "f=webp"}})
+	out := runBotSlashCommand(ctx, "", botCommand{args: []string{"iwant", "555 f=webp"}})
 	assert.Contains(t, out, "Media was sent directly to the chat")
 	assert.Equal(t, "/iwant f=webp !pack", seenText)
 	assert.Equal(t, "sticker-file-id", seenReplyStickerID)
@@ -130,6 +141,10 @@ func TestBotSlashCommandIwantByMessageIDOverridesSavedPackAndSendsMedia(t *testi
 	mu.Lock()
 	assert.Equal(t, []string{"sendDocument"}, *calls)
 	mu.Unlock()
+	media := tc.botCmdDeliveredMedia()
+	require.Len(t, media, 1)
+	assert.Equal(t, 777, media[0].ID)
+	assert.False(t, tc.answer.begun(), "bot cmd media must not prematurely mark final answer as begun")
 
 	missingOut := runBotSlashCommand(ctx, "", botCommand{args: []string{"iwant", "99999"}})
 	assert.Contains(t, missingOut, "message not found")
@@ -182,4 +197,62 @@ func TestBotCmdSkillIncludesCronGuidanceOnlyWhenEnabled(t *testing.T) {
 		Cron: config.AgentV3CronConfig{RunnerAgent: "cron-runner"},
 	})
 	assert.Contains(t, withCron.Content, "cron delegate")
+}
+
+func TestBotSlashCommandMediaRegisteredInSessionReceiptAndSaved(t *testing.T) {
+	f := newAgentSessionFixture(t)
+	cfg := &config.AgentConfig{Name: "bot-cmd-media", ContextMode: "reply_chain"}
+	compiled := f.compile(t, cfg, &scriptedToolModel{turns: [][]*schema.Message{{schema.AssistantMessage("已发送", nil)}}})
+
+	tc := &TurnContext{Bot: f.bot, BotUser: f.bot.Me, Message: sessionMessage(10, 7, 0, "发语音"), ChatID: -100, Config: cfg}
+	ctx := WithTurnContext(t.Context(), tc)
+	setupAgentV3SessionTurn(tc)
+	defer closeAgentV3SessionTurn(tc)
+
+	oldVoice := botSlashCommands["getvoice"]
+	oldIWant := botSlashCommands[botCmdIWant]
+	t.Cleanup(func() {
+		botSlashCommands["getvoice"] = oldVoice
+		botSlashCommands[botCmdIWant] = oldIWant
+	})
+	botSlashCommands["getvoice"] = func(c tb.Context) error {
+		return c.Send(&tb.Voice{File: tb.File{FileID: "voice-1"}, Caption: "voice"})
+	}
+	botSlashCommands[botCmdIWant] = func(c tb.Context) error {
+		return c.Reply(&tb.Document{File: tb.File{FileID: "doc-1"}, FileName: "sticker.png"})
+	}
+
+	assert.Contains(t, runBotSlashCommand(ctx, "", botCommand{args: []string{"getvoice"}}), "Media was sent directly")
+	assert.Contains(t, runBotSlashCommand(ctx, "", botCommand{args: []string{"iwant"}}), "Media was sent directly")
+	media := tc.botCmdDeliveredMedia()
+	require.Len(t, media, 2)
+	assert.Equal(t, []int{1001, 1002}, []int{media[0].ID, media[1].ID})
+
+	messages, err := prepareAgentV3Turn(ctx, compiled, tc, nil)
+	require.NoError(t, err)
+	_, err = compiled.Agent.Generate(WithSessionCapture(ctx, tc.Session.capture), messages)
+	require.NoError(t, err)
+
+	answerMsg := &tb.Message{
+		ID:     1003,
+		Chat:   tc.Message.Chat,
+		Sender: tc.BotUser,
+		Text:   "已发送",
+	}
+	delivery := telegramResponseResult{response: "已发送", sent: answerMsg, deliveredAll: []*tb.Message{answerMsg}}
+	visible := commitAgentV3Delivery(tc, delivery, delivery.response)
+	saveAgentV3Delivery(ctx, f.bot.NewContext(tb.Update{Message: tc.Message}), tc, delivery.deliveredAll, answerMsg, visible)
+
+	primaryNode := f.node(t, 1003)
+	require.Equal(t, []int{1003, 1001, 1002}, primaryNode.ReplyMessageIDs)
+	require.Equal(t, primaryNode.Ref, f.node(t, 1001).Ref)
+	require.Equal(t, primaryNode.Ref, f.node(t, 1002).Ref)
+
+	for _, id := range []int{1001, 1002} {
+		savedMsg, getErr := orm.GetMessageContext(t.Context(), tc.ChatID, id)
+		require.NoError(t, getErr)
+		require.NotNil(t, savedMsg)
+		require.NotNil(t, savedMsg.ReplyTo)
+		assert.Equal(t, tc.Message.ID, savedMsg.ReplyTo.ID)
+	}
 }

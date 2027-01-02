@@ -6,6 +6,7 @@ import (
 	"csust-got/util"
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 	"sync"
 
@@ -377,7 +378,11 @@ func commitAgentV3Delivery(tc *TurnContext, delivery telegramResponseResult, res
 			tc.Session.capture.AppendNote(schema.AssistantMessage(agentV3PartialDeliveryNote(partial), nil))
 		}
 	}
-	commitAgentV3Session(tc, agentV3DeliveredMessages(delivery.deliveredAll, delivery.delivered))
+	delivered := agentV3DeliveredMessages(delivery.deliveredAll, delivery.delivered)
+	if len(delivered) > 0 {
+		delivered = append(slices.Clone(delivered), tc.botCmdDeliveredMedia()...)
+	}
+	commitAgentV3Session(tc, delivered)
 	return response
 }
 
@@ -398,6 +403,9 @@ func saveAgentV3Delivery(ctx context.Context, tbCtx tb.Context, tc *TurnContext,
 	} else {
 		sent.Text = response
 		_ = SaveResponse(sent, tbCtx.Message())
+	}
+	for _, msg := range tc.botCmdDeliveredMedia() {
+		_ = SaveResponse(msg, tbCtx.Message())
 	}
 	if err := saveAgentV3TurnPair(ctx, tc, extractInput(tbCtx.Message()), response, sent.ID); err != nil {
 		if tc != nil && tc.V3 != nil && tc.V3.Trace != nil {

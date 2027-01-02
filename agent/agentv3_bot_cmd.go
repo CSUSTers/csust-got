@@ -10,6 +10,7 @@ import (
 
 	"csust-got/base"
 	"csust-got/config"
+	"csust-got/entities"
 	"csust-got/orm"
 	"csust-got/util"
 
@@ -75,11 +76,25 @@ const agentV3BotCmdCronGuidance = `## Choosing between run_after and cron delega
 type botCommandContext struct {
 	tb.Context
 	text      []string
-	sentMedia bool
+	sentMedia []*tb.Message
 }
 
 func (c *botCommandContext) CaptureText(text string) {
 	c.text = append(c.text, text)
+}
+
+func (c *botCommandContext) sendOpts(opts []any) []any {
+	if c.ThreadID() == 0 {
+		return opts
+	}
+	for _, opt := range opts {
+		if opt == tb.IgnoreThread {
+			return opts
+		}
+	}
+	out := make([]any, len(opts), len(opts)+1)
+	copy(out, opts)
+	return append(out, &tb.Topic{ThreadID: c.ThreadID()})
 }
 
 func (c *botCommandContext) Send(what any, opts ...any) error {
@@ -91,10 +106,13 @@ func (c *botCommandContext) Send(what any, opts ...any) error {
 		c.CaptureText(string(text))
 		return nil
 	}
-	if err := c.Context.Send(what, opts...); err != nil {
+	sent, err := c.Bot().Send(c.Recipient(), what, c.sendOpts(opts)...)
+	if err != nil {
 		return err
 	}
-	c.sentMedia = true
+	if sent != nil {
+		c.sentMedia = append(c.sentMedia, sent)
+	}
 	return nil
 }
 
@@ -107,10 +125,17 @@ func (c *botCommandContext) Reply(what any, opts ...any) error {
 		c.CaptureText(string(text))
 		return nil
 	}
-	if err := c.Context.Reply(what, opts...); err != nil {
+	msg := c.Message()
+	if msg == nil {
+		return tb.ErrBadContext
+	}
+	sent, err := c.Bot().Reply(msg, what, c.sendOpts(opts)...)
+	if err != nil {
 		return err
 	}
-	c.sentMedia = true
+	if sent != nil {
+		c.sentMedia = append(c.sentMedia, sent)
+	}
 	return nil
 }
 
@@ -164,6 +189,15 @@ func runBotSlashCommand(ctx context.Context, _ string, command botCommand) strin
 	args := slices.Clone(command.args[1:])
 
 	if name == botCmdIWant || name == "setiwant" {
+		rawText := "/" + name
+		if len(args) > 0 {
+			rawText += " " + strings.Join(args, " ")
+		}
+		parsed, _, err := entities.CommandFromText(rawText, -1)
+		if err != nil {
+			return fmt.Sprintf("bot cmd %s: invalid arguments.", name)
+		}
+		args = slices.Clone(parsed.Args())
 		if hasDisallowedStickerPackArg(args) {
 			return "bot cmd: whole-pack sticker downloads (pack/p/pf) are not allowed here."
 		}
@@ -192,20 +226,22 @@ func runBotSlashCommand(ctx context.Context, _ string, command botCommand) strin
 
 	wrapped := &botCommandContext{Context: tc.Bot.NewContext(tb.Update{Message: &message})}
 	err := invokeBotSlashHandler(handler, wrapped)
+	tc.recordBotCmdMedia(wrapped.sentMedia...)
+	sentMedia := len(wrapped.sentMedia) > 0
 
 	zap.L().Info("agentv3: executed bot command",
 		zap.String("command", name),
 		zap.Int64("chat_id", message.Chat.ID),
 		zap.Int64("user_id", message.Sender.ID),
 		zap.Int("argc", len(args)),
-		zap.Bool("sent_media", wrapped.sentMedia),
+		zap.Bool("sent_media", sentMedia),
 		zap.Bool("ok", err == nil),
 		zap.Error(err),
 	)
 
 	if len(wrapped.text) > 0 {
 		text := strings.Join(wrapped.text, "\n")
-		if wrapped.sentMedia {
+		if sentMedia {
 			return text + "\n(Media was sent directly to the chat.)"
 		}
 		return text
@@ -216,7 +252,7 @@ func runBotSlashCommand(ctx context.Context, _ string, command botCommand) strin
 		}
 		return fmt.Sprintf("bot cmd %s failed: %s", name, safeAgentError(err))
 	}
-	if wrapped.sentMedia {
+	if sentMedia {
 		return "Done. Media was sent directly to the chat."
 	}
 	return "Done."
