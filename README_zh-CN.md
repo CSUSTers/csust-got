@@ -172,8 +172,10 @@ symlink，也不要求 YAML/frontmatter。`SKILL.md` 必须是非空 UTF-8，单
 64 KiB；每个来源最多 128 个 skill、最多 1 MiB 正文。description 取第一条
 非空、非 ATX heading 的 prose line，去除首尾空白并限制为 200 个 Unicode rune。
 
-snapshot 在启动后不可变。要刷新内容，必须重启拥有它的 Bot 或 Runtime。模型
-只能通过 `load_skill` 获取正文，不能用 generic `read` 或 `grep` 读取
+snapshot 在启动后不可变。修改 Bot-local skill 后需重启 Bot；修改或删除
+Runtime-global skill 的 `SKILL.md` 后必须先重启 Runtime、再重启 Bot（Bot
+在启动时缓存并校验 `SKILL.md` 的 SHA-256）；仅修改 Runtime-global skill 的
+`.env` 时只需重启 Runtime。模型只能通过 `load_skill` 获取正文，不能用 generic `read` 或 `grep` 读取
 `/skills`。generic read-only Runtime `/skills` 文件系统和 scripts 仍供运维人员
 与 Runtime 使用，但它们不授权或激活 skill，也不会注册 tool schema。
 

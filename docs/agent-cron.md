@@ -271,8 +271,11 @@ claim releases that capacity and polling continues to later candidates in the sa
 batch. Redis remains authoritative for shared cross-process concurrency.
 Candidate discovery selects at most one eligible task per chat per poll and scans
 past duplicates, so one chat's task backlog cannot fill the candidate batch and
-hide other eligible chats. Background tool errors are also redacted before being
-returned to the model, including through the production error-wrapper path.
+hide other eligible chats. Background tool errors are redacted before being
+returned to the model, including through the production error-wrapper path:
+already-redacted Runtime call errors (status/code/reason without secrets or
+server internals) are surfaced so the model can recover, while all other
+background tool errors remain masked as `background tool invocation failed`.
 In interactive cron tool calls (`delegate` / `cron_tasks`), validation and domain
 errors return both `code` and a specific static `message` (for example missing
 prompt sections, invalid schedule syntax, or version conflicts), while raw

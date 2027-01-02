@@ -2,7 +2,10 @@ package config
 
 import (
 	"errors"
+	"fmt"
+	"maps"
 	"regexp"
+	"slices"
 	"strings"
 	"time"
 	"unicode/utf8"
@@ -57,7 +60,8 @@ func ValidateAgentV3RuntimeEnv(env map[string]string) error {
 
 	serializedBytes := 2 // The outer JSON array.
 	first := true
-	for name, value := range env {
+	for _, name := range slices.Sorted(maps.Keys(env)) {
+		value := env[name]
 		if len(name) < 1 || len(name) > 128 || !agentV3EnvironmentName.MatchString(name) {
 			return errRuntimeEnvName
 		}
@@ -65,21 +69,18 @@ func ValidateAgentV3RuntimeEnv(env map[string]string) error {
 		switch upper {
 		case "PATH", "HOME", "SHELL", "ENV", "BASH_ENV", "SHELLOPTS", "BASHOPTS", "IFS",
 			"CDPATH", "PWD", "OLDPWD", "SHLVL", "PS4", "PROMPT_COMMAND", "GLOBIGNORE",
-			"TMPDIR", "TMP", "TEMP", "GLIBC_TUNABLES", "GCONV_PATH", "LOCPATH", "NLSPATH",
-			"HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "NO_PROXY":
-			return errRuntimeEnvReserved
+			"TMPDIR", "TMP", "TEMP", "GLIBC_TUNABLES", "GCONV_PATH", "LOCPATH", "NLSPATH":
+			return fmt.Errorf("%w: %s", errRuntimeEnvReserved, name)
 		}
 		for _, prefix := range [...]string{
 			"AGENT_RUNTIME_", "AGENT_FETCH_", "LD_", "DYLD_", "BASH_", "PROOT_", "MALLOC_",
-			"GIT_", "PYTHON", "PERL", "RUBY", "NODE_", "JAVA_", "JDK_", "_JAVA_", "SSL_",
-			"CURL_", "WGET_",
 		} {
 			if strings.HasPrefix(upper, prefix) {
-				return errRuntimeEnvReserved
+				return fmt.Errorf("%w: %s", errRuntimeEnvReserved, name)
 			}
 		}
 		if len(value) > 2048 || !utf8.ValidString(value) || strings.ContainsRune(value, '\x00') {
-			return errRuntimeEnvValue
+			return fmt.Errorf("%w: %s", errRuntimeEnvValue, name)
 		}
 		if !first {
 			serializedBytes++ // Comma between pairs.

@@ -33,7 +33,7 @@ func TestAgentV3SessionRestoresOrdinarySkillWithoutLoad(t *testing.T) {
 	var requests []runtimeBashRequest
 	runtime := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path == "/v1/status" {
-			_, _ = w.Write([]byte(`{"ok":true,"runtime_env":true,"bash_env_version":1}`))
+			_, _ = w.Write([]byte(`{"ok":true,"bash_ready":true,"runtime_env":true,"bash_env_version":1}`))
 			return
 		}
 		var req runtimeBashRequest
@@ -176,7 +176,7 @@ func TestSubAgentSkillScopeKeepsEnvironmentPrivate(t *testing.T) {
 	var requests []runtimeBashRequest
 	runtime := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path == "/v1/status" {
-			_, _ = w.Write([]byte(`{"ok":true,"runtime_env":true,"bash_env_version":1}`))
+			_, _ = w.Write([]byte(`{"ok":true,"bash_ready":true,"runtime_env":true,"bash_env_version":1}`))
 			return
 		}
 		var req runtimeBashRequest

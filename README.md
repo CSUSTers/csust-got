@@ -178,8 +178,11 @@ not recurse, follow symlinks, or require YAML/frontmatter.
 to 128 skills and 1 MiB of content. Its description is the first nonempty
 non-ATX-heading prose line, trimmed and capped at 200 Unicode runes.
 
-Snapshots are immutable after startup. Restart the owning Bot or Runtime to
-refresh them. The model obtains content only through `load_skill`, never by
+Snapshots are immutable after startup. Restart the Bot to refresh Bot-local
+skills. After modifying or removing a Runtime-global skill's `SKILL.md`,
+restart the Runtime first and then restart the Bot (the Bot verifies the
+`SKILL.md` SHA-256 captured at startup); if only a Runtime-global `.env`
+changed, restarting the Runtime alone is enough. The model obtains content only through `load_skill`, never by
 using generic `read` or `grep` on `/skills`. The generic read-only Runtime
 `/skills` filesystem and scripts remain available to operators and the Runtime,
 but they do not authorize or activate a skill and do not register tool schemas.
