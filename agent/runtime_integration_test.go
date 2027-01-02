@@ -93,8 +93,8 @@ func TestRuntimeIntegrationStatusAndSkillsSnapshot(t *testing.T) {
 	assert.True(t, status.OK)
 	assert.True(t, status.RuntimeEnv)
 	assert.Equal(t, agentV3BashEnvVersion, status.BashEnvVersion)
-	assert.Equal(t, "/workspace", status.WorkspaceRoot)
-	assert.Equal(t, "/skills", status.SkillsRoot)
+	assert.Equal(t, "/runtime/workspaces", status.WorkspaceRoot)
+	assert.Equal(t, "/runtime/skills", status.SkillsRoot)
 	if wantSandbox := strings.TrimSpace(os.Getenv("AGENT_RUNTIME_INTEGRATION_EXPECT_SANDBOX")); wantSandbox != "" {
 		assert.True(t, status.BashReady, "readiness_error=%q", status.ReadinessError)
 		assert.Equal(t, wantSandbox, status.BashSandbox)
@@ -209,7 +209,7 @@ func TestRuntimeIntegrationRefusalErrorsAndRedaction(t *testing.T) {
 	outside := callIntegrationTool(t, ctx, loop, agentV3ToolRead, map[string]any{
 		"path": "/etc/passwd",
 	})
-	assert.True(t, strings.HasPrefix(outside, "[Tool Error] HTTP 4"), "got %q", outside)
+	assert.Equal(t, "[Tool Error] HTTP 403, path_not_allowed", outside)
 	assert.NotContains(t, outside, client.AuthToken)
 
 	badAuthClient := newIntegrationRuntimeClient(t, "wrong-runtime-token-secret", "")

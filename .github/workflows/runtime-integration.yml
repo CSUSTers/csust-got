@@ -70,7 +70,6 @@ jobs:
             -e AGENT_RUNTIME_CGROUP_MODE=delegated \
             -e AGENT_RUNTIME_BASH_SANDBOX=namespace \
             -e AGENT_RUNTIME_FETCH_ENABLED=false \
-            -e AGENT_RUNTIME_REQUIRE_FETCH_FOR_READINESS=false \
             "$IMAGE"
 
           for _ in $(seq 1 60); do
