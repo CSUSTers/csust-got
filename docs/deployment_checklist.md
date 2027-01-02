@@ -100,18 +100,20 @@ Runtime 和 Broker 的源码、测试和文档都在 [`CSUSTers/agent-runtime`](
 | `deploy/agent-runtime-seccomp.json` | Compose 引用的文件 | 和 Runtime v0.3.0 里的相同 | 缺少时容器不能启动 | 换 Runtime 版本时一起更新 |
 | `deploy/apparmor/agent-runtime`、`deploy/agent-fetch-egress.nft` | 已移除 | 无 | 改用 Runtime 仓库里的 [AppArmor 策略](https://github.com/CSUSTers/agent-runtime/blob/v0.3.0/deploy/apparmor/agent-runtime)和[防火墙规则](https://github.com/CSUSTers/agent-runtime/blob/v0.3.0/deploy/agent-fetch-egress.nft)。已经加载到主机上的不受影响 | 无 |
 | `docker-compose.security-test.yml`、`scripts/agent-runtime-attack-matrix.sh` | 已移除 | 无 | 它们要从源码构建 Runtime。沙箱和 Fetch 的测试在 Runtime 仓库里 | 无 |
+| `AGENT_RUNTIME_WORKSPACE_FS_MAX_BYTES`、`AGENT_RUNTIME_LOG_FS_MAX_BYTES`（`docker-compose.yml`）；`AGENT_FETCH_AUDIT_FS_MAX_BYTES`（`docker-compose.fetch.yml`） | 已从 Compose 移除的环境变量 | 无 | Compose 不再要求填写或传入容器（Runtime 和 Broker 均不读取它们）；它们继续作为 `scripts/validate-agent-runtime-host.sh` 的宿主机检查输入 | 仅主机检查脚本需要环境变量 |
 
-不依赖 TZ，不改变 Redis 数据、工作区和环境变量。
+不依赖 TZ，不改变 Redis 数据、工作区和实际容器环境变量行为。
 
 ### 对已有部署的迁移步骤
 
-1. 更新之前执行 `git submodule deinit -f agent-runtime`，它会清空 `agent-runtime/` 里的检出，有自己的修改时先保存。
+1. 如果当前检出使用过 submodule，更新之前先执行 `git submodule deinit -f agent-runtime`（有自己的修改时先保存）；如果是更早的拆分前检出（如 `v1.18.0`–`v1.22.0`），不需要执行 `git submodule deinit`，`git pull --ff-only` 后若仓库内仍留有被忽略的 `agent-runtime/target/` 或 `agent-runtime/workspaces/`，可把 `agent-runtime/` 整体移走备份，不要直接删除（`v1.18.0` 曾把工作区放在 `agent-runtime/workspaces/`）。
 2. 执行 `git pull --ff-only`，再按 README 的“升级”一节拉取镜像并启动。以前构建的 Runtime 早于 0.3.0 时，先完成上面“Agent Runtime 0.3.0”一节的步骤。
-3. 自己改过 `build:` 或镜像标签的部署，在 `docker-compose.override.yml` 里写 `image:`。
+3. 已有部署环境中填写的三个 `*_FS_MAX_BYTES` 变量可以保留，不影响新 Compose，且运行 `scripts/validate-agent-runtime-host.sh` 时仍会用到。
+4. 自己改过 `build:` 或镜像标签的部署，在 `docker-compose.override.yml` 里写 `image:`。
 
 ### 回滚方式
 
-- 把两个镜像标签一起换回旧版本。回到从源码构建的提交时，执行 `git submodule update --init`。
+- 把两个镜像标签一起换回旧版本。回到包含 `*_FS_MAX_BYTES` 校验的旧版 Compose 时，部署环境仍须提供这三个变量；回到从源码构建的提交时，执行 `git submodule update --init`。
 
 ## PR 作者：改了部署面要做什么
 

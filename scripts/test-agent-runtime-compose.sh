@@ -36,11 +36,11 @@ export AGENT_RUNTIME_CGROUP_HOST_ROOT=/sys/fs/cgroup/agent-runtime.slice/command
 export AGENT_RUNTIME_WORKSPACE_HOST_ROOT=/mnt/agent-runtime-workspace
 export AGENT_RUNTIME_LOG_HOST_ROOT=/mnt/agent-runtime-log
 export AGENT_RUNTIME_WORKSPACE_MAX_BYTES=1073741824
-export AGENT_RUNTIME_WORKSPACE_FS_MAX_BYTES=2147483648
-export AGENT_RUNTIME_LOG_FS_MAX_BYTES=536870912
 
+unset AGENT_RUNTIME_WORKSPACE_FS_MAX_BYTES AGENT_RUNTIME_LOG_FS_MAX_BYTES
+unset AGENT_FETCH_AUDIT_FS_MAX_BYTES
 unset COMPOSE_PROFILES AGENT_FETCH_ENABLE AGENT_FETCH_AUDIT_HOST_ROOT
-unset AGENT_FETCH_AUDIT_FS_MAX_BYTES AGENT_FETCH_HMAC_SECRET_FILE
+unset AGENT_FETCH_HMAC_SECRET_FILE
 unset AGENT_FETCH_DNS_SERVERS AGENT_FETCH_EXTRA_DENY_CIDRS
 unset AGENT_FETCH_POLICY_VERSION
 
@@ -62,7 +62,6 @@ printf 'compose-static-test-key\n' >"$SECRET_FILE"
 export COMPOSE_PROFILES=agent-fetch
 export AGENT_FETCH_ENABLE=true
 export AGENT_FETCH_AUDIT_HOST_ROOT=/mnt/agent-fetch-audit
-export AGENT_FETCH_AUDIT_FS_MAX_BYTES=536870912
 export AGENT_FETCH_HMAC_SECRET_FILE="$SECRET_FILE"
 export AGENT_FETCH_DNS_SERVERS=9.9.9.9:53,149.112.112.112:53
 export AGENT_FETCH_EXTRA_DENY_CIDRS=8.8.8.0/24,2001:4860::/32
@@ -98,9 +97,7 @@ for required_name in \
   AGENT_RUNTIME_CGROUP_HOST_ROOT \
   AGENT_RUNTIME_WORKSPACE_HOST_ROOT \
   AGENT_RUNTIME_LOG_HOST_ROOT \
-  AGENT_RUNTIME_WORKSPACE_MAX_BYTES \
-  AGENT_RUNTIME_WORKSPACE_FS_MAX_BYTES \
-  AGENT_RUNTIME_LOG_FS_MAX_BYTES; do
+  AGENT_RUNTIME_WORKSPACE_MAX_BYTES; do
   if (
     export "$required_name="
     cd "$REPO_ROOT"
@@ -119,7 +116,6 @@ printf 'ok - every base deployment interpolation fails closed with a named error
 for required_name in \
   AGENT_FETCH_ENABLE \
   AGENT_FETCH_AUDIT_HOST_ROOT \
-  AGENT_FETCH_AUDIT_FS_MAX_BYTES \
   AGENT_FETCH_HMAC_SECRET_FILE \
   AGENT_FETCH_DNS_SERVERS \
   AGENT_FETCH_EXTRA_DENY_CIDRS \
@@ -212,9 +208,6 @@ check_json() {
     --arg runtime_log_host "$AGENT_RUNTIME_LOG_HOST_ROOT" \
     --arg audit_host "$AGENT_FETCH_AUDIT_HOST_ROOT" \
     --arg workspace_max "$AGENT_RUNTIME_WORKSPACE_MAX_BYTES" \
-    --arg workspace_fs_max "$AGENT_RUNTIME_WORKSPACE_FS_MAX_BYTES" \
-    --arg runtime_log_fs_max "$AGENT_RUNTIME_LOG_FS_MAX_BYTES" \
-    --arg audit_fs_max "$AGENT_FETCH_AUDIT_FS_MAX_BYTES" \
     --arg dns "$AGENT_FETCH_DNS_SERVERS" \
     --arg extra_deny "$AGENT_FETCH_EXTRA_DENY_CIDRS" \
     --arg policy_version "$AGENT_FETCH_POLICY_VERSION" \
@@ -352,11 +345,9 @@ check_json 'Bot neither mounts nor shares the Runtime skills source' '
     .target != "/runtime/skills" and .source != $runtime_skills_source)'
 check_json 'rendered services do not define SearXNG' '
   (.services | has("searxng") | not)'
-check_json 'logical and filesystem capacity ceilings are required in services' '
+check_json 'logical workspace ceiling is required and host-only filesystem ceilings stay out of containers' '
   .services["agent-runtime"].environment.AGENT_RUNTIME_WORKSPACE_MAX_BYTES == $workspace_max and
-  .services["agent-runtime"].environment.AGENT_RUNTIME_WORKSPACE_FS_MAX_BYTES == $workspace_fs_max and
-  .services["agent-runtime"].environment.AGENT_RUNTIME_LOG_FS_MAX_BYTES == $runtime_log_fs_max and
-  .services["agent-fetch-broker"].environment.AGENT_FETCH_AUDIT_FS_MAX_BYTES == $audit_fs_max'
+  all(.services[]; [(.environment // {}) | keys[] | select(endswith("_FS_MAX_BYTES"))] | length == 0)'
 check_json 'runtime command and token caps equal approved defaults' '
   .services["agent-runtime"].environment as $e |
   $e.AGENT_RUNTIME_MAX_COMMANDS_PER_NAMESPACE == "2" and

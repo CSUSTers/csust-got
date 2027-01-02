@@ -1,0 +1,96 @@
+name: Runtime Integration
+
+on:
+  workflow_call:
+
+permissions:
+  contents: read
+
+jobs:
+  runtime-integration:
+    name: Agent Runtime Integration
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Get source
+        uses: actions/checkout@v7
+
+      - name: Validate Compose files
+        run: bash scripts/test-agent-runtime-compose.sh
+
+      - name: Setup Go
+        uses: actions/setup-go@v7
+        with:
+          go-version: 1.27.x
+
+      - name: Get deps
+        run: make deps
+
+      - name: Allow unprivileged user namespaces
+        run: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+
+      - name: Start pinned agent-runtime container
+        run: |
+          set -euo pipefail
+          IMAGE=$(awk '/^[[:space:]]+image:[[:space:]]+ghcr\.io\/csusters\/agent-runtime:/ { print $2; exit }' docker-compose.yml)
+          if [ -z "$IMAGE" ]; then
+            echo "failed to find pinned agent-runtime image in docker-compose.yml" >&2
+            exit 1
+          fi
+          TOKEN=$(openssl rand -hex 32)
+          WORK_DIR="$RUNNER_TEMP/agent-runtime-integration"
+          mkdir -p "$WORK_DIR/workspaces" "$WORK_DIR/logs"
+          sudo chown 10001:10001 "$WORK_DIR/workspaces" "$WORK_DIR/logs"
+          echo "::add-mask::$TOKEN"
+          echo "AGENT_RUNTIME_INTEGRATION_ENDPOINT=http://127.0.0.1:18080" >> "$GITHUB_ENV"
+          echo "AGENT_RUNTIME_INTEGRATION_TOKEN=$TOKEN" >> "$GITHUB_ENV"
+
+          docker pull "$IMAGE"
+          docker run -d --name agent-runtime-integration \
+            --init \
+            --read-only \
+            --pids-limit 512 \
+            --memory 1g \
+            --memory-swap 1g \
+            --cpus 2 \
+            --ulimit nofile=256:4096 \
+            --cap-drop ALL \
+            --security-opt no-new-privileges:true \
+            --security-opt writable-cgroups=true \
+            --security-opt systempaths=unconfined \
+            --security-opt "seccomp=$PWD/deploy/agent-runtime-seccomp.json" \
+            --security-opt apparmor=unconfined \
+            --tmpfs /tmp:rw,exec,nosuid,nodev,size=64m,mode=1777 \
+            -p 127.0.0.1:18080:8080 \
+            -v "$WORK_DIR/workspaces:/runtime/workspaces" \
+            -v "$WORK_DIR/logs:/runtime/logs" \
+            -v "$PWD/skills:/runtime/skills:ro" \
+            -e "AGENT_RUNTIME_TOKEN=$TOKEN" \
+            -e AGENT_RUNTIME_WORKSPACE_MAX_BYTES=1073741824 \
+            -e AGENT_RUNTIME_CGROUP_MODE=delegated \
+            -e AGENT_RUNTIME_BASH_SANDBOX=namespace \
+            -e AGENT_RUNTIME_FETCH_ENABLED=false \
+            "$IMAGE"
+
+          for _ in $(seq 1 60); do
+            if curl -fsS http://127.0.0.1:18080/readyz >/dev/null 2>&1; then
+              exit 0
+            fi
+            sleep 1
+          done
+          echo "agent-runtime did not become ready in time" >&2
+          docker logs agent-runtime-integration || true
+          exit 1
+
+      - name: Run runtime integration tests
+        env:
+          AGENT_RUNTIME_INTEGRATION_EXPECT_SANDBOX: namespace
+        run: go test -v -race -tags runtime_integration -run TestRuntimeIntegration ./agent
+
+      - name: Dump runtime logs on failure
+        if: failure()
+        run: docker logs agent-runtime-integration || true
+
+      - name: Stop agent-runtime container
+        if: always()
+        run: docker rm -f agent-runtime-integration >/dev/null 2>&1 || true

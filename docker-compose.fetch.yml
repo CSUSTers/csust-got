@@ -66,7 +66,6 @@ services:
       - AGENT_FETCH_MAX_REDIRECTS=5
       - AGENT_FETCH_AUDIT_PATH=/var/log/agent-fetch/audit.jsonl
       - AGENT_FETCH_AUDIT_MAX_BYTES=10485760
-      - AGENT_FETCH_AUDIT_FS_MAX_BYTES=${AGENT_FETCH_AUDIT_FS_MAX_BYTES:?Broker audit filesystem byte ceiling is required}
       - AGENT_FETCH_POLICY_VERSION=${AGENT_FETCH_POLICY_VERSION:?Fetch policy version is required}
     volumes:
       - type: volume

@@ -64,8 +64,6 @@ services:
       - AGENT_RUNTIME_TOKEN=${AGENT_RUNTIME_TOKEN:?AGENT_RUNTIME_TOKEN must be set and non-empty}
       - AGENT_RUNTIME_WORKSPACE_ROOT=/runtime/workspaces
       - AGENT_RUNTIME_WORKSPACE_MAX_BYTES=${AGENT_RUNTIME_WORKSPACE_MAX_BYTES:?logical workspace byte ceiling is required}
-      - AGENT_RUNTIME_WORKSPACE_FS_MAX_BYTES=${AGENT_RUNTIME_WORKSPACE_FS_MAX_BYTES:?workspace filesystem byte ceiling is required}
-      - AGENT_RUNTIME_LOG_FS_MAX_BYTES=${AGENT_RUNTIME_LOG_FS_MAX_BYTES:?Runtime log filesystem byte ceiling is required}
       - AGENT_RUNTIME_SKILLS_ROOT=/runtime/skills
       - AGENT_RUNTIME_TRACE_JSONL=/runtime/logs/runtime-traces.jsonl
       - AGENT_RUNTIME_TRACE_MAX_BYTES=10485760
