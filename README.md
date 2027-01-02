@@ -46,7 +46,7 @@ cd csust-got
 
 Before starting the checked-in Compose deployment, set these required base inputs in the deployment environment:
 
-`AGENT_RUNTIME_TOKEN`, `AGENT_RUNTIME_CGROUP_PARENT`, `AGENT_RUNTIME_WORKSPACE_MAX_BYTES`, `AGENT_RUNTIME_WORKSPACE_FS_MAX_BYTES`, `AGENT_RUNTIME_LOG_FS_MAX_BYTES`, `AGENT_RUNTIME_WORKSPACE_HOST_ROOT`, `AGENT_RUNTIME_LOG_HOST_ROOT`, and `AGENT_RUNTIME_CGROUP_HOST_ROOT`.
+`AGENT_RUNTIME_TOKEN`, `AGENT_RUNTIME_CGROUP_PARENT`, `AGENT_RUNTIME_WORKSPACE_MAX_BYTES`, `AGENT_RUNTIME_WORKSPACE_HOST_ROOT`, `AGENT_RUNTIME_LOG_HOST_ROOT`, and `AGENT_RUNTIME_CGROUP_HOST_ROOT`.
 
 The host aggregate/delegated cgroup and the bounded workspace and Runtime-log mount roots must already exist. Compose does not create them. The full host validation is part of the controlled-Fetch preflight below; do not claim a host has passed it with only these base inputs.
 
@@ -115,9 +115,9 @@ agent_v3:
     fetch_enabled: true
 ```
 
-These bot configuration gates do not, by themselves, activate production egress. The base `docker-compose.yml` keeps Fetch disabled. Controlled Fetch requires the `docker-compose.fetch.yml` overlay and its `agent-fetch` profile. Keep it off unless the operator sets `AGENT_FETCH_ENABLE=true` and supplies `AGENT_FETCH_POLICY_VERSION`, `AGENT_FETCH_EXTRA_DENY_CIDRS`, `AGENT_FETCH_DNS_SERVERS`, `AGENT_FETCH_AUDIT_FS_MAX_BYTES`, `AGENT_FETCH_AUDIT_HOST_ROOT`, and `AGENT_FETCH_HMAC_SECRET_FILE`.
+These bot configuration gates do not, by themselves, activate production egress. The base `docker-compose.yml` keeps Fetch disabled. Controlled Fetch requires the `docker-compose.fetch.yml` overlay and its `agent-fetch` profile. Keep it off unless the operator sets `AGENT_FETCH_ENABLE=true` and supplies `AGENT_FETCH_POLICY_VERSION`, `AGENT_FETCH_EXTRA_DENY_CIDRS`, `AGENT_FETCH_DNS_SERVERS`, `AGENT_FETCH_AUDIT_HOST_ROOT`, and `AGENT_FETCH_HMAC_SECRET_FILE`.
 
-Before the first validator run, provide the complete Runtime and controlled-Fetch host contract. Although base Fetch is off, the validator unconditionally requires `AGENT_FETCH_AUDIT_HOST_ROOT`, `AGENT_FETCH_HMAC_SECRET_FILE`, `AGENT_FETCH_AUDIT_FS_MAX_BYTES`, `AGENT_FETCH_DNS_SERVERS`, and `AGENT_FETCH_EXTRA_DENY_CIDRS`, in addition to the Runtime inputs listed above. `AGENT_FETCH_ENABLE` and `AGENT_FETCH_POLICY_VERSION` are not validator inputs. The host aggregate/delegated cgroup and all bounded mount roots, including the Fetch audit root, must already exist. Neither Compose nor the validator creates host paths or migrates data.
+Before the first validator run, provide the complete Runtime and controlled-Fetch host contract. Although base Fetch is off, the validator unconditionally requires `AGENT_RUNTIME_WORKSPACE_FS_MAX_BYTES`, `AGENT_RUNTIME_LOG_FS_MAX_BYTES`, `AGENT_FETCH_AUDIT_FS_MAX_BYTES`, `AGENT_FETCH_AUDIT_HOST_ROOT`, `AGENT_FETCH_HMAC_SECRET_FILE`, `AGENT_FETCH_DNS_SERVERS`, and `AGENT_FETCH_EXTRA_DENY_CIDRS`, in addition to the Compose Runtime inputs listed above. The three `*_FS_MAX_BYTES` variables are host-validator inputs only: Compose does not require or pass them into containers, and neither the Runtime nor the Broker reads them. `AGENT_FETCH_ENABLE` and `AGENT_FETCH_POLICY_VERSION` are not validator inputs. The host aggregate/delegated cgroup and all bounded mount roots, including the Fetch audit root, must already exist. Neither Compose nor the validator creates host paths or migrates data.
 
 Load the [firewall rules](https://github.com/CSUSTers/agent-runtime/blob/v0.3.0/deploy/agent-fetch-egress.nft) of the Runtime repository first and add the addresses of `AGENT_FETCH_EXTRA_DENY_CIDRS` to their sets, see [its Fetch guide](https://github.com/CSUSTers/agent-runtime/blob/v0.3.0/docs/fetch.md#防火墙). Run the read-only validator as root on the target native Linux host, then start controlled Fetch only with the overlay and profile:
 

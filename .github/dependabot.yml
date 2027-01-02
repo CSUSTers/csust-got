@@ -7,3 +7,16 @@ updates:
       time: "19:00"
     open-pull-requests-limit: 10
     target-branch: dev
+  - package-ecosystem: docker-compose
+    directory: "/"
+    schedule:
+      interval: weekly
+    target-branch: dev
+    allow:
+      - dependency-name: "csusters/agent-runtime"
+      - dependency-name: "csusters/agent-fetch-broker"
+    groups:
+      agent-runtime:
+        patterns:
+          - "csusters/agent-runtime"
+          - "csusters/agent-fetch-broker"

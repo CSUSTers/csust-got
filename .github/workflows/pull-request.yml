@@ -21,3 +21,8 @@ jobs:
   go-build:
     name: Go Build
     uses: ./.github/workflows/go-build.yml
+
+
+  runtime-integration:
+    name: Runtime Integration
+    uses: ./.github/workflows/runtime-integration.yml
