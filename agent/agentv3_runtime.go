@@ -31,6 +31,7 @@ var (
 	errRuntimeSkillsInvalid           = errors.New("agent v3 runtime skills response is invalid")
 	errRuntimeSkillsTooLarge          = errors.New("agent v3 runtime skills response exceeds size limit")
 	errRuntimeEnvCapability           = errors.New("agent v3 runtime does not support Bash environment version 1")
+	errRuntimeEnvProbe                = errors.New("agent v3 runtime status probe failed")
 	errRuntimeEnvResponse             = errors.New("agent v3 runtime environment request failed")
 	errRuntimeBashSandbox             = errors.New("agent v3 runtime does not provide required Bash sandbox")
 	errRuntimeReadBytesNotSupported   = errors.New("agent v3 runtime does not support /v1/read_bytes")
@@ -458,11 +459,11 @@ func (c *RemoteRuntimeClient) checkRuntimeEnvCapability(ctx context.Context) err
 	}
 	u, err := url.JoinPath(c.Endpoint, "v1/status")
 	if err != nil {
-		return errRuntimeEnvCapability
+		return fmt.Errorf("%w: invalid runtime endpoint: %v", errRuntimeEnvProbe, err)
 	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, u, nil)
 	if err != nil {
-		return errRuntimeEnvCapability
+		return fmt.Errorf("%w: build status request: %v", errRuntimeEnvProbe, err)
 	}
 	if c.AuthToken != "" {
 		req.Header.Set("Authorization", "Bearer "+c.AuthToken)
@@ -475,19 +476,22 @@ func (c *RemoteRuntimeClient) checkRuntimeEnvCapability(ctx context.Context) err
 	safe.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
 	resp, err := safe.Do(req)
 	if err != nil {
-		return errRuntimeEnvCapability
+		return fmt.Errorf("%w: %v", errRuntimeEnvProbe, err)
 	}
 	defer func() { _ = resp.Body.Close() }()
 	if resp.StatusCode != http.StatusOK {
-		return errRuntimeEnvCapability
+		return fmt.Errorf("%w: HTTP %d", errRuntimeEnvProbe, resp.StatusCode)
 	}
 	body, err := io.ReadAll(io.LimitReader(resp.Body, 2*1024*1024+1))
 	if err != nil || len(body) > 2*1024*1024 {
-		return errRuntimeEnvCapability
+		if err == nil {
+			err = errors.New("status response exceeds size limit")
+		}
+		return fmt.Errorf("%w: read status body: %v", errRuntimeEnvProbe, err)
 	}
 	var status runtimeStatusResponse
 	if err := json.Unmarshal(body, &status); err != nil {
-		return errRuntimeEnvCapability
+		return fmt.Errorf("%w: decode status body: %v", errRuntimeEnvProbe, err)
 	}
 	if c.requiredBashSandbox != "" && status.BashSandbox != c.requiredBashSandbox {
 		return fmt.Errorf("%w %q", errRuntimeBashSandbox, c.requiredBashSandbox)
