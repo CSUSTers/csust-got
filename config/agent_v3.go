@@ -226,8 +226,11 @@ func (c *AgentV3Config) checkConfig() {
 	if c.Runtime.CommandTimeout == "" {
 		c.Runtime.CommandTimeout = agentV3DefaultCommandTimeout
 	}
-	if c.Runtime.RequestTimeout == "" {
-		c.Runtime.RequestTimeout = c.Runtime.CommandTimeout
+	if c.Runtime.RequestTimeout != "" && c.RuntimeRequestTimeout() <= c.RuntimeCommandTimeout() {
+		zap.L().Warn("agent_v3.runtime.request_timeout should exceed command_timeout",
+			zap.Duration("request_timeout", c.RuntimeRequestTimeout()),
+			zap.Duration("command_timeout", c.RuntimeCommandTimeout()),
+		)
 	}
 	if c.Runtime.MaxOutputChars <= 0 {
 		c.Runtime.MaxOutputChars = 12000

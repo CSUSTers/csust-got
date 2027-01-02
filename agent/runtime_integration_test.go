@@ -268,8 +268,10 @@ func TestRuntimeIntegrationBashSandboxEnvAndBotCommand(t *testing.T) {
 	require.NoError(t, err)
 
 	tc, loop := newIntegrationTurn(t, client, catalog, map[string]string{
-		"BASE_VAR": "from-runtime-env",
-		"LITERAL":  "$NOT_EXPANDED",
+		"BASE_VAR":    "from-runtime-env",
+		"LITERAL":     "$NOT_EXPANDED",
+		"NODE_ENV":    "production",
+		"HTTPS_PROXY": "http://proxy.invalid:8080",
 	})
 	ctx := WithTurnContext(t.Context(), tc)
 
@@ -289,10 +291,10 @@ func TestRuntimeIntegrationBashSandboxEnvAndBotCommand(t *testing.T) {
 		assert.Contains(t, loaded, "<loaded_skill name=\""+name+"\"")
 	}
 	envOut := callIntegrationTool(t, ctx, loop, agentV3ToolBash, map[string]any{
-		"command": `printf 'BASE=%s|SHARED=%s|ALPHA=%s|BETA=%s|LIT=%s\n' "$BASE_VAR" "$SHARED" "$ONLY_ALPHA" "$ONLY_BETA" "$LITERAL"`,
+		"command": `printf 'BASE=%s|SHARED=%s|ALPHA=%s|BETA=%s|LIT=%s|NODE=%s|PROXY=%s\n' "$BASE_VAR" "$SHARED" "$ONLY_ALPHA" "$ONLY_BETA" "$LITERAL" "$NODE_ENV" "$HTTPS_PROXY"`,
 	})
 	assert.Contains(t, envOut, "exit_code: 0")
-	assert.Contains(t, envOut, "BASE=from-runtime-env|SHARED=beta|ALPHA=a1|BETA=b2|LIT=$NOT_EXPANDED")
+	assert.Contains(t, envOut, "BASE=from-runtime-env|SHARED=beta|ALPHA=a1|BETA=b2|LIT=$NOT_EXPANDED|NODE=production|PROXY=http://proxy.invalid:8080")
 
 	freshTC, freshLoop := newIntegrationTurn(t, client, catalog, nil)
 	freshEnvOut := callIntegrationTool(t, WithTurnContext(t.Context(), freshTC), freshLoop, agentV3ToolBash, map[string]any{
@@ -313,7 +315,7 @@ func TestRuntimeIntegrationBashSandboxEnvAndBotCommand(t *testing.T) {
 
 	timeoutOut := callIntegrationTool(t, ctx, loop, agentV3ToolBash, map[string]any{
 		"command": "echo before-timeout; sleep 5",
-		"timeout": "1s",
+		"timeout": "1.5s",
 	})
 	assert.Contains(t, timeoutOut, "exit_code: -1")
 	assert.Contains(t, timeoutOut, "termination: timeout (the command did not finish by itself)")

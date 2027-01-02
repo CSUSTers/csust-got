@@ -7,10 +7,12 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"net/http"
 	"net/url"
 	"os"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"sync/atomic"
@@ -22,6 +24,7 @@ import (
 	"github.com/cloudwego/eino/components/tool"
 	"github.com/cloudwego/eino/schema"
 	"github.com/samber/lo"
+	"go.uber.org/zap"
 )
 
 var (
@@ -33,6 +36,10 @@ var (
 	errRuntimeEnvCapability           = errors.New("agent v3 runtime does not support Bash environment version 1")
 	errRuntimeEnvResponse             = errors.New("agent v3 runtime environment request failed")
 	errRuntimeBashSandbox             = errors.New("agent v3 runtime does not provide required Bash sandbox")
+	errRuntimeStatusProbe             = errors.New("agent v3 runtime status check failed")
+	errRuntimeBashUnavailable         = errors.New("agent v3 runtime Bash is unavailable")
+	errRuntimeSupervisorDumpable      = errors.New("agent v3 runtime supervisor is dumpable; refusing Bash")
+	errRuntimeTimeoutInvalid          = errors.New("invalid bash timeout")
 	errRuntimeReadBytesNotSupported   = errors.New("agent v3 runtime does not support /v1/read_bytes")
 	errRuntimeReadBytesTooLarge       = errors.New("agent v3 runtime rejected file exceeding max_bytes")
 	errRuntimeWriteBytesNotSupported  = errors.New("agent v3 runtime does not support /v1/write_bytes")
@@ -43,6 +50,25 @@ var (
 const agentV3RuntimeSkillsResponseMaxBytes = int64(8 * 1024 * 1024)
 const agentV3RuntimeReadBytesErrMaxBytes = int64(4 * 1024)
 const agentV3BashEnvVersion = 1
+const runtimeBashDeadlineReserve = time.Second
+
+func isRedactedRuntimeError(err error) bool {
+	for _, target := range []error{
+		errRuntimeHTTPStatus,
+		errRuntimeEnvResponse,
+		errRuntimeEnvCapability,
+		errRuntimeStatusProbe,
+		errRuntimeBashUnavailable,
+		errRuntimeSupervisorDumpable,
+		errRuntimeBashSandbox,
+		errRuntimeTimeoutInvalid,
+	} {
+		if errors.Is(err, target) {
+			return true
+		}
+	}
+	return false
+}
 
 var runtimeErrorCodePattern = regexp.MustCompile(`^[a-z][a-z0-9_]{0,63}$`)
 
@@ -425,13 +451,13 @@ func (c *RemoteRuntimeClient) Bash(ctx context.Context, req runtimeBashRequest) 
 			return out, errRuntimeEnvResponse
 		}
 	}
-	checkCapability := protected || c != nil && c.requiredBashSandbox != ""
-	if checkCapability {
-		if err := c.checkRuntimeEnvCapability(ctx); err != nil {
+	checkStatus := protected || (c != nil && c.requiredBashSandbox != "")
+	if checkStatus {
+		if err := c.checkRuntimeStatus(ctx, protected); err != nil {
 			return out, err
 		}
 	}
-	err := c.postWithProtection(ctx, "/v1/bash", req, &out, protected)
+	err := c.postWithProtection(ctx, "/v1/bash", req, &out, protected, runtimeGlobalSkillNames(req.SkillEnv))
 	if protected && (err != nil || out.BashEnvVersion != agentV3BashEnvVersion) {
 		c.envCapEndpoint.Store(nil)
 	}
@@ -449,20 +475,30 @@ func (c *RemoteRuntimeClient) Bash(ctx context.Context, req runtimeBashRequest) 
 	return out, err
 }
 
-func (c *RemoteRuntimeClient) checkRuntimeEnvCapability(ctx context.Context) error {
-	if c == nil || c.Endpoint == "" {
-		return errRuntimeEnvCapability
+func runtimeGlobalSkillNames(layers []runtimeSkillEnvLayer) []string {
+	names := make([]string, 0, len(layers))
+	for _, layer := range layers {
+		if layer.Source == agentV3SkillSourceRuntimeGlobal && layer.Name != "" && !slices.Contains(names, layer.Name) {
+			names = append(names, layer.Name)
+		}
 	}
-	if verified := c.envCapEndpoint.Load(); c.requiredBashSandbox == "" && verified != nil && *verified == c.Endpoint {
+	return names
+}
+
+func (c *RemoteRuntimeClient) checkRuntimeStatus(ctx context.Context, needEnv bool) error {
+	if c == nil || c.Endpoint == "" {
+		return errRuntimeEndpointEmpty
+	}
+	if verified := c.envCapEndpoint.Load(); needEnv && c.requiredBashSandbox == "" && verified != nil && *verified == c.Endpoint {
 		return nil
 	}
 	u, err := url.JoinPath(c.Endpoint, "v1/status")
 	if err != nil {
-		return errRuntimeEnvCapability
+		return errRuntimeStatusProbe
 	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, u, nil)
 	if err != nil {
-		return errRuntimeEnvCapability
+		return errRuntimeStatusProbe
 	}
 	if c.AuthToken != "" {
 		req.Header.Set("Authorization", "Bearer "+c.AuthToken)
@@ -475,27 +511,46 @@ func (c *RemoteRuntimeClient) checkRuntimeEnvCapability(ctx context.Context) err
 	safe.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
 	resp, err := safe.Do(req)
 	if err != nil {
-		return errRuntimeEnvCapability
+		if errors.Is(err, context.Canceled) {
+			return context.Canceled
+		}
+		if errors.Is(err, context.DeadlineExceeded) {
+			return context.DeadlineExceeded
+		}
+		return safeDetailError{cause: errRuntimeStatusProbe, msg: errRuntimeStatusProbe.Error() + ": " + agentV3NetworkRequestFailed}
 	}
 	defer func() { _ = resp.Body.Close() }()
 	if resp.StatusCode != http.StatusOK {
-		return errRuntimeEnvCapability
+		return safeDetailError{cause: errRuntimeStatusProbe, msg: fmt.Sprintf("%s: HTTP %d", errRuntimeStatusProbe.Error(), resp.StatusCode)}
 	}
 	body, err := io.ReadAll(io.LimitReader(resp.Body, 2*1024*1024+1))
 	if err != nil || len(body) > 2*1024*1024 {
-		return errRuntimeEnvCapability
+		return safeDetailError{cause: errRuntimeStatusProbe, msg: errRuntimeStatusProbe.Error() + ": invalid status response"}
 	}
 	var status runtimeStatusResponse
 	if err := json.Unmarshal(body, &status); err != nil {
+		return safeDetailError{cause: errRuntimeStatusProbe, msg: errRuntimeStatusProbe.Error() + ": invalid status response"}
+	}
+	if needEnv && (!status.RuntimeEnv || status.BashEnvVersion != agentV3BashEnvVersion) {
 		return errRuntimeEnvCapability
+	}
+	if status.SupervisorDumpable {
+		zap.L().Warn("agentv3/runtime: refusing Bash because supervisor is dumpable")
+		return errRuntimeSupervisorDumpable
+	}
+	if !status.BashReady {
+		zap.L().Warn("agentv3/runtime: Bash is unavailable",
+			zap.String("readiness_error", redactMediaSecrets(status.ReadinessError, nil, c)),
+		)
+		return errRuntimeBashUnavailable
 	}
 	if c.requiredBashSandbox != "" && status.BashSandbox != c.requiredBashSandbox {
-		return fmt.Errorf("%w %q", errRuntimeBashSandbox, c.requiredBashSandbox)
+		return safeDetailError{
+			cause: errRuntimeBashSandbox,
+			msg:   fmt.Sprintf("%s %q", errRuntimeBashSandbox.Error(), c.requiredBashSandbox),
+		}
 	}
-	if !status.OK || !status.RuntimeEnv || status.BashEnvVersion != agentV3BashEnvVersion {
-		return errRuntimeEnvCapability
-	}
-	if c.requiredBashSandbox == "" {
+	if needEnv && c.requiredBashSandbox == "" {
 		endpoint := c.Endpoint
 		c.envCapEndpoint.Store(&endpoint)
 	}
@@ -581,10 +636,10 @@ func (c *RemoteRuntimeClient) Reset(ctx context.Context, req runtimeResetRequest
 }
 
 func (c *RemoteRuntimeClient) post(ctx context.Context, path string, in any, out any) error {
-	return c.postWithProtection(ctx, path, in, out, false)
+	return c.postWithProtection(ctx, path, in, out, false, nil)
 }
 
-func (c *RemoteRuntimeClient) postWithProtection(ctx context.Context, path string, in any, out any, protected bool) error {
+func (c *RemoteRuntimeClient) postWithProtection(ctx context.Context, path string, in any, out any, protected bool, runtimeGlobalSkills []string) error {
 	if c == nil || c.Endpoint == "" {
 		return errRuntimeEndpointEmpty
 	}
@@ -616,7 +671,13 @@ func (c *RemoteRuntimeClient) postWithProtection(ctx context.Context, path strin
 	resp, err := client.Do(req)
 	if err != nil {
 		if protected {
-			return errRuntimeEnvResponse
+			if errors.Is(err, context.Canceled) {
+				return context.Canceled
+			}
+			if errors.Is(err, context.DeadlineExceeded) {
+				return context.DeadlineExceeded
+			}
+			return safeDetailError{cause: errRuntimeEnvResponse, msg: agentV3NetworkRequestFailed}
 		}
 		return err
 	}
@@ -628,6 +689,12 @@ func (c *RemoteRuntimeClient) postWithProtection(ctx context.Context, path strin
 	body, err := io.ReadAll(io.LimitReader(resp.Body, limit))
 	if err != nil {
 		if protected {
+			if errors.Is(err, context.Canceled) {
+				return context.Canceled
+			}
+			if errors.Is(err, context.DeadlineExceeded) {
+				return context.DeadlineExceeded
+			}
 			return errRuntimeEnvResponse
 		}
 		return err
@@ -637,7 +704,7 @@ func (c *RemoteRuntimeClient) postWithProtection(ctx context.Context, path strin
 	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		if protected {
-			return protectedRuntimeError(resp.StatusCode, body)
+			return protectedRuntimeError(resp.StatusCode, body, runtimeGlobalSkills)
 		}
 		return runtimeRequestError(resp.StatusCode, body, c)
 	}
@@ -670,25 +737,57 @@ func runtimeRequestError(status int, body []byte, runtime *RemoteRuntimeClient) 
 	if runtimeErrorCodePattern.MatchString(parsed.Code) {
 		message += ", " + parsed.Code
 	}
-	if status < http.StatusInternalServerError && status != http.StatusUnauthorized && status != http.StatusForbidden {
-		reason := redactMediaSecrets(strings.Join(strings.Fields(parsed.Error), " "), nil, runtime)
+	reason := redactMediaSecrets(strings.Join(strings.Fields(parsed.Error), " "), nil, runtime)
+	if status >= http.StatusInternalServerError {
 		if reason != "" {
-			message += ": " + truncateRunes(reason, 512)
+			zap.L().Warn("agentv3/runtime: server error response",
+				zap.Int("status", status),
+				zap.String("code", parsed.Code),
+				zap.String("reason", truncateRunes(reason, 512)),
+			)
 		}
+	} else if status != http.StatusUnauthorized && status != http.StatusForbidden && reason != "" {
+		message += ": " + truncateRunes(reason, 512)
 	}
 	return safeDetailError{cause: errRuntimeHTTPStatus, msg: message}
 }
 
 // protectedRuntimeError names the error code but not the message, which could repeat a secret of the request.
-func protectedRuntimeError(status int, body []byte) error {
+func protectedRuntimeError(status int, body []byte, runtimeGlobalSkills []string) error {
 	var parsed struct {
+		Error     string `json:"error"`
 		Code      string `json:"code"`
 		Retryable bool   `json:"retryable"`
 	}
-	if json.Unmarshal(body, &parsed) != nil || !runtimeErrorCodePattern.MatchString(parsed.Code) {
-		return errRuntimeEnvResponse
+	if json.Unmarshal(body, &parsed) == nil {
+		if parsed.Code == "runtime_env_skill" || strings.TrimSpace(parsed.Error) == "runtime_env_skill" {
+			zap.L().Warn("agentv3/runtime: runtime-global skill snapshot mismatch; restart bot after runtime",
+				zap.Int("status", status),
+				zap.Strings("skills", runtimeGlobalSkills),
+			)
+			if len(runtimeGlobalSkills) > 0 {
+				return safeDetailError{
+					cause: errRuntimeEnvResponse,
+					msg: fmt.Sprintf("runtime-global skill(s) %s do not match the runtime snapshot; restart the bot after restarting the runtime",
+						strings.Join(runtimeGlobalSkills, ", ")),
+				}
+			}
+			return safeDetailError{
+				cause: errRuntimeEnvResponse,
+				msg:   "runtime-global skill does not match the runtime snapshot; restart the bot after restarting the runtime",
+			}
+		}
+		if runtimeErrorCodePattern.MatchString(parsed.Code) {
+			return safeDetailError{
+				cause: errRuntimeEnvResponse,
+				msg:   fmt.Sprintf("%s: HTTP %d, code %s, retryable %t", errRuntimeEnvResponse.Error(), status, parsed.Code, parsed.Retryable),
+			}
+		}
 	}
-	return safeDetailError{cause: errRuntimeEnvResponse, msg: fmt.Sprintf("%s: HTTP %d, code %s, retryable %t", errRuntimeEnvResponse.Error(), status, parsed.Code, parsed.Retryable)}
+	return safeDetailError{
+		cause: errRuntimeEnvResponse,
+		msg:   fmt.Sprintf("%s: HTTP %d", errRuntimeEnvResponse.Error(), status),
+	}
 }
 
 func (c *RemoteRuntimeClient) get(ctx context.Context, path string, out any) error {
@@ -1021,6 +1120,67 @@ func agentV3FetchCLIGuidance() string {
 	}, " ")
 }
 
+func parseBashTimeout(raw string) (time.Duration, error) {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return 0, nil
+	}
+	if secs, err := strconv.ParseInt(s, 10, 64); err == nil {
+		if secs <= 0 || secs > math.MaxInt64/int64(time.Second) {
+			return 0, errRuntimeTimeoutInvalid
+		}
+		return time.Duration(secs) * time.Second, nil
+	}
+	d, err := time.ParseDuration(s)
+	if err != nil || d < time.Millisecond {
+		return 0, errRuntimeTimeoutInvalid
+	}
+	return d, nil
+}
+
+func resolveBashTimeout(ctx context.Context, raw string, maxCommand, reserve time.Duration) (string, bool, error) {
+	requested, err := parseBashTimeout(raw)
+	if err != nil {
+		return "", false, safeDetailError{
+			cause: errRuntimeTimeoutInvalid,
+			msg:   "invalid timeout: use a positive duration such as 500ms, 1.5s, 30s, 2m, or positive integer seconds",
+		}
+	}
+	effective := requested
+	capped := false
+	if maxCommand > 0 {
+		if effective == 0 {
+			effective = maxCommand
+		} else if effective > maxCommand {
+			effective = maxCommand
+			capped = true
+		}
+	}
+	if deadline, ok := ctx.Deadline(); ok {
+		available := time.Until(deadline) - reserve
+		if available < time.Millisecond {
+			return "", false, safeDetailError{
+				cause: errRuntimeTimeoutInvalid,
+				msg:   "not enough remaining time in this turn to run a bash command",
+			}
+		}
+		if effective == 0 || effective > available {
+			effective = available
+			if requested > 0 {
+				capped = true
+			}
+		}
+	}
+	if effective == 0 {
+		return "", false, nil
+	}
+	ms := effective.Milliseconds()
+	if ms < 1 {
+		ms = 1
+	}
+	return strconv.FormatInt(ms, 10) + "ms", capped, nil
+}
+
 func (t *remoteBashTool) InvokableRun(ctx context.Context, argsJSON string, _ ...tool.Option) (string, error) {
 	tc, err := requireAgentV3Runtime(ctx, agentV3ToolBash)
 	if err != nil {
@@ -1039,6 +1199,14 @@ func (t *remoteBashTool) InvokableRun(ctx context.Context, argsJSON string, _ ..
 		}
 		command, botDir = withBotShellFunction(command)
 	}
+	reserve := runtimeBashDeadlineReserve
+	if submits {
+		reserve = 0
+	}
+	timeout, timeoutCapped, err := resolveBashTimeout(ctx, args.Timeout, tc.RuntimeClient.CommandTimeout, reserve)
+	if err != nil {
+		return "", fmt.Errorf("bash: %w", err)
+	}
 	env, layers := agentV3RuntimeEnvironment(ctx)
 	version := 0
 	if len(env) > 0 || len(layers) > 0 {
@@ -1047,7 +1215,7 @@ func (t *remoteBashTool) InvokableRun(ctx context.Context, argsJSON string, _ ..
 	resp, err := tc.RuntimeClient.Bash(ctx, runtimeBashRequest{
 		runtimeCommonRequest: runtimeCommon(tc, args.Cwd),
 		Command:              command,
-		Timeout:              args.Timeout,
+		Timeout:              timeout,
 		BashEnvVersion:       version,
 		Env:                  env,
 		SkillEnv:             layers,
@@ -1067,6 +1235,9 @@ func (t *remoteBashTool) InvokableRun(ctx context.Context, argsJSON string, _ ..
 	}
 	var b strings.Builder
 	fmt.Fprintf(&b, "exit_code: %d\nduration_ms: %d\ntruncated: %t\n", resp.ExitCode, resp.DurationMS, resp.Truncated)
+	if timeoutCapped {
+		fmt.Fprintf(&b, "timeout_capped_to: %s\n", timeout)
+	}
 	if resp.Termination != "" && resp.Termination != "exited" {
 		fmt.Fprintf(&b, "termination: %s (the command did not finish by itself)\n", resp.Termination)
 	}

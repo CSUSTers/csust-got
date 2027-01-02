@@ -32,7 +32,7 @@ func TestAgentV3BashEnvLayersAreTurnLocalAndOrdered(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path == "/v1/status" {
 			statusCalls++
-			_, _ = w.Write([]byte(`{"ok":true,"runtime_env":true,"bash_env_version":1}`))
+			_, _ = w.Write([]byte(`{"ok":true,"bash_ready":true,"runtime_env":true,"bash_env_version":1}`))
 			return
 		}
 		var raw map[string]json.RawMessage
@@ -108,7 +108,7 @@ func TestRemoteRuntimeRequiredBashSandbox(t *testing.T) {
 			if bashCalls.Load() != 0 {
 				sandbox = "proot"
 			}
-			_, _ = w.Write([]byte(`{"ok":true,"runtime_env":true,"bash_env_version":1,"bash_sandbox":"` + sandbox + `","bash_sandbox_fallback_reason":"private-detail"}`))
+			_, _ = w.Write([]byte(`{"ok":true,"bash_ready":true,"runtime_env":true,"bash_env_version":1,"bash_sandbox":"` + sandbox + `","bash_sandbox_fallback_reason":"private-detail"}`))
 			return
 		}
 		bashCalls.Add(1)
@@ -144,12 +144,12 @@ func TestAgentV3BashEnvCapabilityAndErrorRedaction(t *testing.T) {
 		wantError  string
 	}{
 		{"old status", `{"ok":true}`, 200, `{"stdout":"ignored"}`, false, "does not support"},
-		{"wrong status version", `{"ok":true,"runtime_env":true,"bash_env_version":2}`, 200, `{"stdout":"ignored"}`, false, "does not support"},
-		{"missing response version", `{"ok":true,"runtime_env":true,"bash_env_version":1}`, 200, `{"stdout":"ok"}`, true, "does not support"},
-		{"bad status body", `{"ok":true,"runtime_env":true,"bash_env_version":1}`, 400, secret, true, "request failed"},
-		{"error code", `{"ok":true,"runtime_env":true,"bash_env_version":1}`, 429, `{"code":"too_many_commands","retryable":true,"error":"` + secret + `"}`, true, "HTTP 429, code too_many_commands, retryable true"},
-		{"invalid error code", `{"ok":true,"runtime_env":true,"bash_env_version":1}`, 400, `{"code":"Not a code: ` + secret + `"}`, true, "request failed"},
-		{"runtime error", `{"ok":true,"runtime_env":true,"bash_env_version":1}`, 200, `{"bash_env_version":1,"error":"` + secret + `"}`, true, "request failed"},
+		{"wrong status version", `{"ok":true,"bash_ready":true,"runtime_env":true,"bash_env_version":2}`, 200, `{"stdout":"ignored"}`, false, "does not support"},
+		{"missing response version", `{"ok":true,"bash_ready":true,"runtime_env":true,"bash_env_version":1}`, 200, `{"stdout":"ok"}`, true, "does not support"},
+		{"bad status body", `{"ok":true,"bash_ready":true,"runtime_env":true,"bash_env_version":1}`, 400, secret, true, "HTTP 400"},
+		{"error code", `{"ok":true,"bash_ready":true,"runtime_env":true,"bash_env_version":1}`, 429, `{"code":"too_many_commands","retryable":true,"error":"` + secret + `"}`, true, "HTTP 429, code too_many_commands, retryable true"},
+		{"invalid error code", `{"ok":true,"bash_ready":true,"runtime_env":true,"bash_env_version":1}`, 400, `{"code":"Not a code: ` + secret + `"}`, true, "HTTP 400"},
+		{"runtime error", `{"ok":true,"bash_ready":true,"runtime_env":true,"bash_env_version":1}`, 200, `{"bash_env_version":1,"error":"` + secret + `"}`, true, "request failed"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			bashCalls := 0
@@ -194,7 +194,7 @@ func TestAgentV3BashEnvRejectsOversizedResponseWithValidPrefix(t *testing.T) {
 	require.Len(t, prefix, 2*1024*1024)
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path == "/v1/status" {
-			_, _ = w.Write([]byte(`{"ok":true,"runtime_env":true,"bash_env_version":1}`))
+			_, _ = w.Write([]byte(`{"ok":true,"bash_ready":true,"runtime_env":true,"bash_env_version":1}`))
 			return
 		}
 		_, _ = w.Write([]byte(prefix + secret))
@@ -217,7 +217,7 @@ func TestAgentV3BashEnvDoesNotFollowRedirects(t *testing.T) {
 					http.Redirect(w, r, target.URL, http.StatusTemporaryRedirect)
 					return
 				}
-				_, _ = w.Write([]byte(`{"ok":true,"runtime_env":true,"bash_env_version":1}`))
+				_, _ = w.Write([]byte(`{"ok":true,"bash_ready":true,"runtime_env":true,"bash_env_version":1}`))
 			}))
 			defer srv.Close()
 			client := &RemoteRuntimeClient{Endpoint: srv.URL, HTTPClient: srv.Client(), AuthToken: "token"}
@@ -302,7 +302,7 @@ func TestAgentV3BashEnvCapabilityCacheInvalidatesOnErrorAndEndpointChange(t *tes
 	srv1 := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path == "/v1/status" {
 			statusCalls.Add(1)
-			_, _ = w.Write([]byte(`{"ok":true,"runtime_env":true,"bash_env_version":1}`))
+			_, _ = w.Write([]byte(`{"ok":true,"bash_ready":true,"runtime_env":true,"bash_env_version":1}`))
 			return
 		}
 		bashCalls.Add(1)
@@ -317,7 +317,7 @@ func TestAgentV3BashEnvCapabilityCacheInvalidatesOnErrorAndEndpointChange(t *tes
 	srv2 := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path == "/v1/status" {
 			srv2StatusCalls.Add(1)
-			_, _ = w.Write([]byte(`{"ok":true,"runtime_env":true,"bash_env_version":1}`))
+			_, _ = w.Write([]byte(`{"ok":true,"bash_ready":true,"runtime_env":true,"bash_env_version":1}`))
 			return
 		}
 		_, _ = w.Write([]byte(`{"bash_env_version":1,"exit_code":0,"stdout":"ok2"}`))

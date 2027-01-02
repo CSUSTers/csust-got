@@ -469,30 +469,50 @@ func TestValidateAgentV3RuntimeEnvRejectsInvalidNamesAndValues(t *testing.T) {
 		"PATH", "HOME", "SHELL", "ENV", "BASH_ENV", "SHELLOPTS", "BASHOPTS", "IFS",
 		"CDPATH", "PWD", "OLDPWD", "SHLVL", "PS4", "PROMPT_COMMAND", "GLOBIGNORE",
 		"TMPDIR", "TMP", "TEMP", "GLIBC_TUNABLES", "GCONV_PATH", "LOCPATH", "NLSPATH",
-		"HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "NO_PROXY",
 	}
 	for _, name := range reserved {
 		t.Run("reserved "+name, func(t *testing.T) {
-			require.ErrorContains(t, ValidateAgentV3RuntimeEnv(map[string]string{strings.ToLower(name): "secret-value"}), "runtime_env_reserved")
+			lower := strings.ToLower(name)
+			err := ValidateAgentV3RuntimeEnv(map[string]string{lower: "secret-value"})
+			require.ErrorContains(t, err, "runtime_env_reserved: "+lower)
+			require.NotContains(t, err.Error(), "secret-value")
 		})
 	}
 	for _, prefix := range []string{
 		"AGENT_RUNTIME_", "AGENT_FETCH_", "LD_", "DYLD_", "BASH_", "PROOT_", "MALLOC_",
-		"GIT_", "PYTHON", "PERL", "RUBY", "NODE_", "JAVA_", "JDK_", "_JAVA_", "SSL_",
-		"CURL_", "WGET_",
 	} {
 		t.Run("prefix "+prefix, func(t *testing.T) {
-			require.ErrorContains(t, ValidateAgentV3RuntimeEnv(map[string]string{strings.ToLower(prefix) + "X": "secret-value"}), "runtime_env_reserved")
+			lower := strings.ToLower(prefix) + "x"
+			err := ValidateAgentV3RuntimeEnv(map[string]string{lower: "secret-value"})
+			require.ErrorContains(t, err, "runtime_env_reserved: "+lower)
+			require.NotContains(t, err.Error(), "secret-value")
 		})
 	}
-	for _, name := range []string{"PYTHO", "GIT", "NODE", "SSL", "TEMP_FILE"} {
+	for _, name := range []string{
+		"NODE_ENV", "GIT_AUTHOR_NAME", "PYTHONUNBUFFERED", "SSL_CERT_FILE",
+		"HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "NO_PROXY",
+		"CURL_CA_BUNDLE", "WGET_OPTS", "JAVA_OPTS", "TEMP_FILE",
+	} {
 		require.NoError(t, ValidateAgentV3RuntimeEnv(map[string]string{name: "literal"}))
 	}
 	for _, value := range []string{strings.Repeat("a", 2049), strings.Repeat("界", 683), "before\x00after", string([]byte{0xff})} {
 		err := ValidateAgentV3RuntimeEnv(map[string]string{"CREDENTIAL": value})
-		require.ErrorContains(t, err, "runtime_env_value")
+		require.ErrorContains(t, err, "runtime_env_value: CREDENTIAL")
 		require.NotContains(t, err.Error(), value)
 	}
+	sortedErr := ValidateAgentV3RuntimeEnv(map[string]string{"PATH": "a", "BASH_ENV": "b", "LD_PRELOAD": "c"})
+	require.Equal(t, "runtime_env_reserved: BASH_ENV", sortedErr.Error())
+}
+
+func TestAgentV3RuntimeRequestTimeoutDefaultExceedsCommandTimeout(t *testing.T) {
+	cfg := &AgentV3Config{Runtime: AgentV3RuntimeConfig{CommandTimeout: "60s"}}
+	cfg.checkConfig()
+	require.Equal(t, 60*time.Second, cfg.RuntimeCommandTimeout())
+	require.Equal(t, 60*time.Second+AgentV3RuntimeQueueAllowance, cfg.RuntimeRequestTimeout())
+
+	explicit := &AgentV3Config{Runtime: AgentV3RuntimeConfig{CommandTimeout: "60s", RequestTimeout: "90s"}}
+	explicit.checkConfig()
+	require.Equal(t, 90*time.Second, explicit.RuntimeRequestTimeout())
 }
 
 func TestAgentContextMode(t *testing.T) {

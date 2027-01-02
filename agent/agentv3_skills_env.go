@@ -92,7 +92,7 @@ func parseAgentV3SkillDotenv(data []byte) (map[string]string, error) {
 		values[name] = value
 	}
 	if err := config.ValidateAgentV3RuntimeEnv(values); err != nil {
-		return nil, errAgentV3SkillEnvInvalid
+		return nil, fmt.Errorf("%w: %w", errAgentV3SkillEnvInvalid, err)
 	}
 	return values, nil
 }

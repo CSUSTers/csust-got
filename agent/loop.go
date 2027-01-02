@@ -806,7 +806,7 @@ func (a *CustomAgent) executeToolCall(ctx context.Context, tc schema.ToolCall) *
 			zap.String("error", message),
 			zap.String("error_type", fmt.Sprintf("%T", err)),
 		)
-		if turn != nil && turn.Background {
+		if turn != nil && turn.Background && !isRedactedRuntimeError(err) {
 			message = "background tool invocation failed"
 		}
 		result = "[Tool Error] " + message
@@ -854,7 +854,7 @@ func safeAgentError(err error) string {
 	for _, known := range []error{
 		context.Canceled, context.DeadlineExceeded, errModelStreamIdle, errEmptyFinalResponse, errSubAgentRequest,
 		errInvalidMsgID, errNegativeRecentSeconds, errNegativeAfterMessageID, errNegativeBeforeMessageID, errInvalidLimitFrom,
-		errRuntimeEnvCapability, errRuntimeEnvResponse, errRuntimeClientUnspecified, errUnknownTool, errTelegramRichMissingResult,
+		errRuntimeEnvCapability, errRuntimeEnvResponse, errRuntimeBashSandbox, errRuntimeStatusProbe, errRuntimeBashUnavailable, errRuntimeSupervisorDumpable, errRuntimeClientUnspecified, errUnknownTool, errTelegramRichMissingResult,
 	} {
 		if errors.Is(err, known) {
 			return known.Error()
@@ -876,7 +876,7 @@ func safeAgentError(err error) string {
 		return toolErr.safeToolMessage()
 	}
 	if _, ok := errors.AsType[net.Error](err); ok {
-		return "network request failed"
+		return agentV3NetworkRequestFailed
 	}
 	if _, ok := errors.AsType[*json.SyntaxError](err); ok {
 		return "invalid JSON"

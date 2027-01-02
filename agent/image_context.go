@@ -486,7 +486,7 @@ func safeTelegramPhotoError(err error, bot *tb.Bot) error {
 			}
 		}
 	case isNetErr:
-		message = "network request failed"
+		message = agentV3NetworkRequestFailed
 	}
 	message = telegramPhotoErrorURL.ReplaceAllString(message, "[redacted URL]")
 	if bot != nil {

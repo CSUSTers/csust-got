@@ -67,7 +67,9 @@ Runtime 启动时按内置默认值、JSON、显式环境变量的顺序逐项�
 
 | 键名 / 路径 | 类型 | 默认值 | 不配置时的行为 | 需要挂载 / 环境变量 / TZ |
 | --- | --- | --- | --- | --- |
-| `agent_v3.runtime.request_timeout` | Bot 配置项 | `command_timeout` 加 40 秒（以前等于 `command_timeout`） | 使用默认值。明确写了 `120s` 的部署要改成 `160s`，否则排过队的长命令会被 Bot 提前断开 | 无 |
+| `agent_v3.runtime.command_timeout` | Bot 配置项 | `120s` | 作为 `bash` 工具 `timeout` 的上限与默认值（统一按毫秒发送，同时不超过本轮剩余时间减 1 秒） | 无 |
+| `agent_v3.runtime.request_timeout` | Bot 配置项 | `command_timeout` 加 40 秒（以前等于 `command_timeout`） | 使用默认值。明确配置且不大于 `command_timeout` 时启动会写警告；以前写了 `120s` 的部署要改成 `160s`，否则排过队的长命令会被 Bot 提前断开 | 无 |
+| `agent_v3.runtime.env` 与 bot-local skill `.env` 保留名单 | Bot 校验规则 | 与 Runtime 0.3.0 一致（放开 `NODE_*`、`GIT_*`、`PYTHON*`、`SSL_*`、`HTTP_PROXY` 等应用变量） | 仅禁止 22 个保留名（`PATH`、`HOME`、`SHELL`、`ENV`、`BASH_ENV`、`SHELLOPTS`、`BASHOPTS`、`IFS`、`CDPATH`、`PWD`、`OLDPWD`、`SHLVL`、`PS4`、`PROMPT_COMMAND`、`GLOBIGNORE`、`TMPDIR`、`TMP`、`TEMP`、`GLIBC_TUNABLES`、`GCONV_PATH`、`LOCPATH`、`NLSPATH`）及 7 个保留前缀（`AGENT_RUNTIME_`、`AGENT_FETCH_`、`LD_`、`DYLD_`、`BASH_`、`PROOT_`、`MALLOC_`）；命中时启动报错并写明变量名（不含变量值） | 无 |
 | `AGENT_RUNTIME_MAX_COMMANDS_PER_NAMESPACE` | Runtime 环境变量 | 不限制，Compose 设为 `2` | 一个聊天可以占满全部命令名额 | 环境变量 |
 | `AGENT_RUNTIME_TRACE_MAX_BYTES` | Runtime 环境变量 | `52428800`，Compose 设为 `10485760` | 达到大小就轮转，保留 5 个旧文件，合计要放得进日志目录 | 环境变量 |
 | `AGENT_FETCH_AUDIT_MAX_BYTES` | Broker 环境变量 | `0`，Compose 设为 `10485760` | 审计文件一直变大，写满之后 Broker 拒绝所有请求 | 环境变量 |
@@ -78,16 +80,16 @@ Runtime 启动时按内置默认值、JSON、显式环境变量的顺序逐项�
 
 ### 对已有部署的迁移步骤
 
-1. **先升级 Bot。** 这个版本的 Bot 同时支持新旧 Runtime。旧 Bot 不接受 Runtime 0.3.0 的 `/v1/skills`（`schema_version` 是 2），所以共用一个 Runtime 的所有 Bot 都要先升级。
+1. **先升级 Bot。** 这个版本的 Bot 同时支持新旧 Runtime。旧 Bot 不接受 Runtime 0.3.0 的 `/v1/skills`（`schema_version` 是 2），所以共用一个 Runtime 的所有 Bot 都要先升级。新放开的环境变量（如 `NODE_ENV`、`GIT_*`、`PYTHON*`、`SSL_*`、`HTTP_PROXY`）须等 Runtime 升级到 0.3.0 后再写入配置，否则旧 Runtime 仍会拒绝。
 2. 确认主机内核至少是 5.14，再按上面“Bash 沙箱”一节更新安全选项和 AppArmor 策略。以前回退到 `proot` 的主机，先解决命名空间的问题，或者明确设置 `AGENT_RUNTIME_BASH_SANDBOX`。
 3. 备份工作区，再同时更新 Runtime 和 Broker，两者必须是同一个版本。
-4. 检查 `GET /v1/status`：`ok` 为真，`skills_skipped` 为空，`bash_sandbox` 是预期的后端。
+4. 检查 `GET /v1/status`：`ok` 为真，`skills_skipped` 为空，`bash_sandbox` 是预期的后端。如果之前配置了 `command_timeout` 小于 Runtime 上限，注意升级后由 Runtime 按 `command_timeout` 主动结束命令（而非客户端先断连）。
 
 命令超时、内存不足或被取消时，Bash 工具的结果里多一行 `termination`，并保留已有的输出。
 
 ### 回滚方式
 
-- 换回旧的 Runtime、Broker 和 AppArmor 策略，工作区可以直接使用，Bot 不用回滚。0.2.x 的 Broker 仍然需要 `AGENT_FETCH_ENABLED=true` 和不为空的 `AGENT_FETCH_DENY_CIDRS`，Compose 里保留了这两项。
+- 换回旧的 Runtime、Broker 和 AppArmor 策略，工作区可以直接使用，Bot 不用回滚；若已在配置中使用了 0.3.0 新放开的环境变量，回滚 Runtime 到 0.2.x 前需先移除这些变量。0.2.x 的 Broker 仍然需要 `AGENT_FETCH_ENABLED=true` 和不为空的 `AGENT_FETCH_DENY_CIDRS`，Compose 里保留了这两项。
 
 ## Runtime 改用发布的镜像
 
