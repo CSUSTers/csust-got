@@ -253,8 +253,18 @@ func TestRemoteBashToolTimeoutValidationAndCapping(t *testing.T) {
 		ID:       "6",
 		Function: schema.FunctionCall{Name: agentV3ToolBash, Arguments: `{"command":"true"}`},
 	})
-	assert.Contains(t, out.Content, "timeout_capped_to:")
+	assert.NotContains(t, out.Content, "timeout_capped_to:")
 	parsedSent, err := time.ParseDuration(gotReq.Timeout)
+	require.NoError(t, err)
+	assert.Greater(t, parsedSent, 2*time.Second)
+	assert.LessOrEqual(t, parsedSent, 4*time.Second)
+
+	out = loop.executeToolCall(boundedCtx, schema.ToolCall{
+		ID:       "7",
+		Function: schema.FunctionCall{Name: agentV3ToolBash, Arguments: `{"command":"true","timeout":"30s"}`},
+	})
+	assert.Contains(t, out.Content, "timeout_capped_to:")
+	parsedSent, err = time.ParseDuration(gotReq.Timeout)
 	require.NoError(t, err)
 	assert.Greater(t, parsedSent, 2*time.Second)
 	assert.LessOrEqual(t, parsedSent, 4*time.Second)

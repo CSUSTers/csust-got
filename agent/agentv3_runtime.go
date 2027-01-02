@@ -1166,7 +1166,7 @@ func resolveBashTimeout(ctx context.Context, raw string, maxCommand, reserve tim
 		}
 		if effective == 0 || effective > available {
 			effective = available
-			if requested > 0 || maxCommand > 0 {
+			if requested > 0 {
 				capped = true
 			}
 		}
