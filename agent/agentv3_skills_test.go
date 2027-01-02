@@ -618,16 +618,17 @@ func TestAgentV3SkillEnvironmentRejectsFIFOAfterCheckWithoutBlocking(t *testing.
 func TestBuildAgentV3BuiltinSkillsAndPromptBlock(t *testing.T) {
 	withAgentV3Config(t, &config.AgentV3Config{Enable: true})
 	skills := buildAgentV3BuiltinSkillSnapshot(richAgentV3ChatConfig(), &config.AgentV3Config{}).Skills
-	require.Len(t, skills, 2)
-	assert.Equal(t, "submit", skills[0].Name)
-	assert.Contains(t, skills[0].Description, "--rich")
-	assert.Contains(t, skills[0].Content, "## Rich Markdown")
-	assert.Equal(t, "token-usage", skills[1].Name)
+	require.Len(t, skills, 3)
+	assert.Equal(t, "cmd", skills[0].Name)
+	assert.Equal(t, "submit", skills[1].Name)
+	assert.Contains(t, skills[1].Description, "--rich")
+	assert.Contains(t, skills[1].Content, "## Rich Markdown")
+	assert.Equal(t, "token-usage", skills[2].Name)
 	plain := buildAgentV3BuiltinSkillSnapshot(nonRichAgentV3ChatConfig(), &config.AgentV3Config{}).Skills
-	require.Len(t, plain, 2)
-	assert.NotContains(t, plain[0].Description+plain[0].Content, "--rich")
+	require.Len(t, plain, 3)
+	assert.NotContains(t, plain[1].Description+plain[1].Content, "--rich")
 	disabled := false
-	assert.Len(t, buildAgentV3BuiltinSkillSnapshot(nil, &config.AgentV3Config{Session: config.AgentV3SessionConfig{Enable: &disabled}}).Skills, 2)
+	assert.Len(t, buildAgentV3BuiltinSkillSnapshot(nil, &config.AgentV3Config{Session: config.AgentV3SessionConfig{Enable: &disabled}}).Skills, 3)
 	assert.Empty(t, buildAgentV3BuiltinSkillSnapshot(richAgentV3ChatConfig(), &config.AgentV3Config{Skills: config.AgentV3SkillsConfig{InjectBuiltin: &disabled}}).Skills)
 
 	assert.Empty(t, buildAgentV3SkillPromptBlock(nil))

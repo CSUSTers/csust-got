@@ -144,7 +144,7 @@ agent_v3:
     # Bot-local skill 目录（容器内路径）。使用时把宿主机目录只读挂载进来，如 /app/skills，再填写此项。
     root: ""
     # Bot-local 每个技能可放置 .env，启动时冻结；load_skill 后仅本轮后续 Bash 生效。
-    inject_builtin: true # 内置 skill：submit（主 agent 在 bash 里用 bot submit 提交答案，见 docs/agent_delivery.md）、token-usage、searxng；默认 true
+    inject_builtin: true # 内置 skill：submit（主 agent 在 bash 里用 bot submit 提交答案，见 docs/agent_delivery.md）、cmd（调用白名单 bot 命令，见 docs/agent_bot_commands.md）、token-usage、searxng；默认 true
     runtime_global: false # true 时启动阶段从 Runtime 读取它挂载的 skill；Runtime 不可用会使 Bot 启动失败
     searxng:
       enable: false

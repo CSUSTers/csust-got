@@ -12,7 +12,10 @@ func buildAgentV3BuiltinSkillSnapshot(chatCfg *config.AgentConfig, cfg *config.A
 		return emptyAgentV3SkillSnapshot(agentV3SkillSourceBuiltin)
 	}
 
-	descriptors := []agentV3SkillDescriptor{agentV3SubmitSkill(chatCfg, cfg)}
+	descriptors := []agentV3SkillDescriptor{
+		agentV3SubmitSkill(chatCfg, cfg),
+		agentV3BotCmdSkill(cfg),
+	}
 	if cfg.Skills.SearXNG.Enable {
 		descriptors = append(descriptors, agentV3SkillDescriptor{
 			Name:        agentV3SearXNGSkillName,

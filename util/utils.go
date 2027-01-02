@@ -138,13 +138,41 @@ func appendReplyOption(ops []any, replyMsgID int) []any {
 	return merged
 }
 
+// TextCapturer can be implemented by a wrapped tb.Context to capture text replies instead of sending them.
+type TextCapturer interface {
+	CaptureText(text string)
+}
+
+func captureContextText(ctx tb.Context, what any) bool {
+	capturer, ok := ctx.(TextCapturer)
+	if !ok {
+		return false
+	}
+	switch text := what.(type) {
+	case string:
+		capturer.CaptureText(text)
+		return true
+	case RawTgText:
+		capturer.CaptureText(string(text))
+		return true
+	default:
+		return false
+	}
+}
+
 // SendWithError sends a message to the current context recipient.
 func SendWithError(ctx tb.Context, what any, ops ...any) (*tb.Message, error) {
+	if captureContextText(ctx, what) {
+		return nil, nil
+	}
 	return SendMessageWithError(ctx.Recipient(), what, ops...)
 }
 
 // ReplyWithError replies to the current context message.
 func ReplyWithError(ctx tb.Context, what any, ops ...any) (*tb.Message, error) {
+	if captureContextText(ctx, what) {
+		return nil, nil
+	}
 	return SendReplyWithError(ctx.Chat(), what, ctx.Message(), ops...)
 }
 
