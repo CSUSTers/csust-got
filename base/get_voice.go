@@ -573,6 +573,11 @@ func handleVoiceError(ctx tb.Context, err error, indexName string) error {
 		errorMsg = "连接语音API服务器失败"
 	}
 
+	if capturer, ok := ctx.(util.TextCapturer); ok {
+		capturer.CaptureText(errorMsg)
+		return err
+	}
+
 	var gameTag string
 	if gameName != "" {
 		gameTag = "#" + html.EscapeString(strings.ReplaceAll(gameName, " ", "_")) + " "

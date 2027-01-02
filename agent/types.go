@@ -44,6 +44,7 @@ type TurnContext struct {
 	placeholderVer   atomic.Uint64              // Bumped when a non-stream writer overwrites progressMsg.
 	answer           telegramResponseResult     // What of the answer is in the chat
 	submitted        bool                       // The command bot submit has sent the whole answer, which ends the turn
+	botCmdCalls      atomic.Int32               // Number of bot cmd invocations executed in this turn
 }
 
 type progressStep struct {

@@ -157,7 +157,7 @@ func TestSeveralBotCommands(t *testing.T) {
 	f := newSubmitFixture(t, false, nil)
 	calls, results := f.ask(t, 0, bashCall("1", "bot dance"), bashCall("2", "bot submit <<'ANSWER'\n一\nANSWER\nbot submit <<'ANSWER'\n二\nANSWER"))
 	require.Equal(t, []string{"sendMessage (topic 9) 一"}, calls)
-	require.Equal(t, []string{`bot: there is no command "dance". Commands: submit, token-usage.`, "Submitted.\n\nNot run: the answer is already submitted."}, results)
+	require.Equal(t, []string{`bot: there is no command "dance". Commands: cmd, submit, token-usage.`, "Submitted.\n\nNot run: the answer is already submitted."}, results)
 }
 
 func TestAnswerWithoutAShell(t *testing.T) {
